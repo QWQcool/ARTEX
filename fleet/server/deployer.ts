@@ -6,6 +6,7 @@ import type { ArtexClient } from './artex-client.js';
 import type { FleetConfig } from './config.js';
 import { generateArtexPassword, generateRandomSecret, sha256File } from './crypto.js';
 import type { FleetDB } from './db.js';
+import { assignTargetsToNodes, inferTaskScope, parseTargetsText } from './phase3.js';
 import { runPreflight } from './preflight.js';
 import { SSHConnection, shellQuote } from './ssh.js';
 import {
@@ -18,6 +19,7 @@ import {
 } from './templates.js';
 import type { TunnelManager } from './tunnel.js';
 import type {
+  BatchDispatchParams,
   DeployParams,
   JobKind,
   JobNodeRecord,
@@ -25,6 +27,7 @@ import type {
   JobStepState,
   NodePublic,
   NodeSecrets,
+  ParsedTarget,
 } from './types.js';
 
 export type JobStreamEvent =
@@ -969,7 +972,7 @@ export class FleetOrchestrator {
       'sync_cluster',
       { node_ids: nodes.map((n) => n.id) },
       nodes,
-      () => singleStepTemplate('sync_cluster', '采集节点任务与漏洞数据'),
+      () => singleStepTemplate('sync_cluster', '采集节点任务、漏洞、审批与 Token 数据'),
       5,
       async (jobId, node, steps) => {
         this.updateStep(jobId, node.id, steps, 'sync_cluster', 'running');
@@ -982,12 +985,15 @@ export class FleetOrchestrator {
             tasks: snap.tasks,
             findings: snap.findings,
             finding_stats: snap.finding_stats,
+            pending_intercepts: snap.pending_intercepts,
+            token_usage: snap.token_usage,
+            llm_pool: snap.llm_pool,
             sync_error: '',
           });
           this.log(
             jobId,
             node.id,
-            `[sync_cluster] 同步成功: ${snap.tasks.length} 个任务, ${snap.findings.length} 条 Findings`,
+            `[sync_cluster] 同步成功: ${snap.tasks.length} 个任务, ${snap.findings.length} 条 Findings, ${snap.pending_intercepts.length} 条待审批`,
           );
           this.updateStep(
             jobId,
@@ -999,17 +1005,248 @@ export class FleetOrchestrator {
           );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          const prev = this.db.listSnapshots().find((s) => s.node_id === node.id);
           this.db.upsertSnapshot({
             node_id: node.id,
             synced_at: nowIso(),
-            stats: {},
-            tasks: [],
-            findings: [],
-            finding_stats: {},
+            stats: prev?.stats ?? {},
+            tasks: prev?.tasks ?? [],
+            findings: prev?.findings ?? [],
+            finding_stats: prev?.finding_stats ?? {},
+            pending_intercepts: [],
+            token_usage: prev?.token_usage ?? {},
+            llm_pool: prev?.llm_pool ?? {},
             sync_error: msg,
           });
           throw err;
         }
+      },
+    );
+  }
+
+  async syncClusterQuiet(nodeIds?: string[]): Promise<void> {
+    const allNodes = nodeIds && nodeIds.length > 0 ? this.resolveNodes(nodeIds) : this.db.listNodes();
+    const nodes = allNodes.filter((n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt);
+    if (nodes.length === 0) return;
+
+    await runWithConcurrency(nodes, 4, async (node) => {
+      try {
+        const snap = await this.artexClient.fetchClusterSnapshot(node);
+        this.db.upsertSnapshot({
+          node_id: node.id,
+          synced_at: nowIso(),
+          stats: snap.stats,
+          tasks: snap.tasks,
+          findings: snap.findings,
+          finding_stats: snap.finding_stats,
+          pending_intercepts: snap.pending_intercepts,
+          token_usage: snap.token_usage,
+          llm_pool: snap.llm_pool,
+          sync_error: '',
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const prev = this.db.listSnapshots().find((s) => s.node_id === node.id);
+        this.db.upsertSnapshot({
+          node_id: node.id,
+          synced_at: nowIso(),
+          stats: prev?.stats ?? {},
+          tasks: prev?.tasks ?? [],
+          findings: prev?.findings ?? [],
+          finding_stats: prev?.finding_stats ?? {},
+          pending_intercepts: [],
+          token_usage: prev?.token_usage ?? {},
+          llm_pool: prev?.llm_pool ?? {},
+          sync_error: msg,
+        });
+      }
+    });
+  }
+
+  startBatchDispatchJob(params: BatchDispatchParams): JobRecord {
+    const targets = parseTargetsText(params.targets_text || '');
+    if (targets.length === 0) throw new Error('请至少输入一个有效目标');
+
+    const allNodes =
+      params.node_ids && params.node_ids.length > 0
+        ? this.resolveNodes(params.node_ids)
+        : this.db.listNodes().filter((n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt);
+
+    const activeCounts: Record<string, number> = {};
+    for (const snap of this.db.listSnapshots()) {
+      activeCounts[snap.node_id] = snap.tasks.filter((t) =>
+        ['running', 'queued'].includes(String(t.status || '').toLowerCase()),
+      ).length;
+    }
+
+    const assignments = assignTargetsToNodes(
+      targets,
+      allNodes,
+      params.strategy || 'least_busy',
+      activeCounts,
+      params.tag_filter,
+    );
+    if (assignments.length === 0) {
+      throw new Error('没有符合条件的目标节点可执行分发');
+    }
+
+    const grouped = new Map<string, { node: NodePublic; targets: ParsedTarget[] }>();
+    for (const a of assignments) {
+      let bucket = grouped.get(a.node.id);
+      if (!bucket) {
+        bucket = { node: a.node, targets: [] };
+        grouped.set(a.node.id, bucket);
+      }
+      bucket.targets.push(a.target);
+    }
+    const targetNodes = Array.from(grouped.values()).map((b) => b.node);
+
+    return this.createAndLaunch(
+      'dispatch',
+      {
+        strategy: params.strategy,
+        total_targets: assignments.length,
+        scope_mode: params.scope_mode,
+      },
+      targetNodes,
+      () => singleStepTemplate('dispatch', '下发渗透任务与 Scope'),
+      5,
+      async (jobId, node, steps) => {
+        this.updateStep(jobId, node.id, steps, 'dispatch', 'running');
+        const list = grouped.get(node.id)?.targets || [];
+        let okCount = 0;
+        let failCount = 0;
+
+        for (const t of list) {
+          const fill = (tpl: string) => tpl.replace(/\{target\}/g, t.target);
+          const taskName = t.name || (params.name_template ? fill(params.name_template) : t.target);
+          const description = fill(params.description_template || 'Assess target {target}');
+          const goal = t.goal || fill(params.goal_template || 'Perform thorough authorized security assessment on {target} and collect verified evidence.');
+
+          const body: Record<string, unknown> = {
+            name: taskName,
+            description,
+            goal,
+          };
+          if (params.timeout_seconds && params.timeout_seconds > 0) {
+            body.timeout_seconds = params.timeout_seconds;
+          }
+          if (params.target_gate !== undefined) {
+            body.target_gate = params.target_gate;
+          }
+          if (params.seed_first_intent !== undefined) {
+            body.seed_first_intent = params.seed_first_intent;
+          }
+          if (params.llm_rotate !== undefined) {
+            body.llm_rotate = params.llm_rotate;
+          }
+          if (params.coverage_enabled !== undefined) {
+            body.coverage_enabled = params.coverage_enabled;
+          }
+
+          try {
+            const created = await this.artexClient.createTask(node, body);
+            const remoteId = String(created.id ?? '');
+            const scope = inferTaskScope(t.target, params.scope_mode || 'auto');
+            if (remoteId && scope) {
+              await this.artexClient
+                .addTaskScope(node, remoteId, scope.kind, scope.value, 'ArtexFleet batch dispatch')
+                .catch((scopeErr) => {
+                  this.log(
+                    jobId,
+                    node.id,
+                    `[warn] 任务 #${remoteId} (${t.target}) 添加 Scope (${scope.kind}:${scope.value}) 失败: ${scopeErr instanceof Error ? scopeErr.message : String(scopeErr)}`,
+                  );
+                });
+            }
+            this.db.addDispatchRecord({
+              job_id: jobId,
+              node_id: node.id,
+              node_name: node.name,
+              target: t.target,
+              remote_task_id: remoteId,
+              status: 'success',
+              error: '',
+            });
+            okCount++;
+            this.log(
+              jobId,
+              node.id,
+              `[dispatch] 已创建任务 #${remoteId || '?'} -> ${t.target}${scope ? ` (scope=${scope.kind}:${scope.value})` : ''}`,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.db.addDispatchRecord({
+              job_id: jobId,
+              node_id: node.id,
+              node_name: node.name,
+              target: t.target,
+              remote_task_id: '',
+              status: 'failed',
+              error: msg,
+            });
+            failCount++;
+            this.log(jobId, node.id, `[dispatch] 目标 ${t.target} 下发失败: ${msg}`);
+          }
+        }
+
+        if (failCount > 0 && okCount === 0) {
+          throw new Error(`${failCount} 个目标全部下发失败`);
+        }
+        this.updateStep(jobId, node.id, steps, 'dispatch', 'success', `${okCount} ok / ${failCount} fail`);
+        void this.syncClusterQuiet([node.id]);
+      },
+    );
+  }
+
+  startBatchTaskControlJob(
+    items: Array<{ node_id: string; task_ids: string[] }>,
+    action: 'pause' | 'resume',
+  ): JobRecord {
+    const validItems = items.filter((i) => i.task_ids.length > 0 && this.db.getNode(i.node_id));
+    if (validItems.length === 0) throw new Error('请至少选择一个有效任务');
+    const itemMap = new Map(validItems.map((i) => [i.node_id, i.task_ids]));
+    const nodes = this.resolveNodes(validItems.map((i) => i.node_id));
+
+    return this.createAndLaunch(
+      'task_control',
+      { action, items: validItems },
+      nodes,
+      () => singleStepTemplate('task_control', action === 'pause' ? '批量暂停任务' : '批量恢复任务'),
+      5,
+      async (jobId, node, steps) => {
+        this.updateStep(jobId, node.id, steps, 'task_control', 'running');
+        const taskIds = itemMap.get(node.id) || [];
+        const results = await this.artexClient.controlTasksBatch(node, taskIds, action);
+        for (const r of results) {
+          this.log(
+            jobId,
+            node.id,
+            `[task_control] task=${String(r.id)} ok=${String(r.ok)} status=${String(r.status || '')} ${r.error ? `err=${String(r.error)}` : ''}`,
+          );
+        }
+        this.updateStep(jobId, node.id, steps, 'task_control', 'success', `${results.length} tasks`);
+        void this.syncClusterQuiet([node.id]);
+      },
+    );
+  }
+
+  startLLMPoolResetJob(nodeIds: string[]): JobRecord {
+    const nodes = this.resolveNodes(nodeIds);
+    if (nodes.length === 0) throw new Error('请至少选择一个节点');
+
+    return this.createAndLaunch(
+      'llm_pool_reset',
+      { node_ids: nodeIds },
+      nodes,
+      () => singleStepTemplate('llm_pool_reset', '重置 LLM 熔断器'),
+      5,
+      async (jobId, node, steps) => {
+        this.updateStep(jobId, node.id, steps, 'llm_pool_reset', 'running');
+        await this.artexClient.resetLLMPool(node, 0);
+        this.log(jobId, node.id, '[llm_pool_reset] 已清空所有 LLM Profile 熔断状态');
+        this.updateStep(jobId, node.id, steps, 'llm_pool_reset', 'success', 'reset');
+        void this.syncClusterQuiet([node.id]);
       },
     );
   }

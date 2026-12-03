@@ -6,8 +6,17 @@ import type { ArtexClient } from './artex-client.js';
 import type { FleetConfig } from './config.js';
 import type { FleetDB } from './db.js';
 import type { FleetOrchestrator } from './deployer.js';
+import {
+  assignTargetsToNodes,
+  deduplicateFindings,
+  inferTaskScope,
+  parseTargetsText,
+  renderClusterHtmlReport,
+  renderClusterMarkdownReport,
+} from './phase3.js';
 import { runPreflight } from './preflight.js';
 import { SSHConnection, shellQuote } from './ssh.js';
+import type { AutoSyncScheduler } from './scheduler.js';
 import {
   composeArgs,
   parseBulkNodesText,
@@ -16,7 +25,13 @@ import {
   renderSelinuxOverlayYaml,
 } from './templates.js';
 import type { TunnelManager } from './tunnel.js';
-import type { DeployParams, LLMTemplateInput, NodeInput } from './types.js';
+import type {
+  BatchDispatchParams,
+  DeployParams,
+  FleetSettings,
+  LLMTemplateInput,
+  NodeInput,
+} from './types.js';
 
 function signPanelToken(secret: string): string {
   const payload = Buffer.from(
@@ -56,10 +71,11 @@ export interface RouterDeps {
   tunnels: TunnelManager;
   artexClient: ArtexClient;
   orchestrator: FleetOrchestrator;
+  scheduler?: AutoSyncScheduler;
 }
 
 export function createApiApp(deps: RouterDeps): express.Express {
-  const { config, db, masterKey, tunnels, artexClient, orchestrator } = deps;
+  const { config, db, masterKey, tunnels, artexClient, orchestrator, scheduler } = deps;
   const app = express();
   app.use(express.json({ limit: '10mb' }));
 
@@ -607,8 +623,306 @@ export function createApiApp(deps: RouterDeps): express.Express {
     res.json({ ok: true });
   });
 
+  // ── Phase 3: Settings, Batch Dispatch, Intercept Inbox, Telemetry ─────────
+  app.get('/api/settings/fleet', (_req, res) => {
+    res.json({
+      settings: db.getFleetSettings(),
+      auto_sync: scheduler?.getStatus() ?? null,
+    });
+  });
+
+  app.put('/api/settings/fleet', (req, res) => {
+    const body = req.body as Partial<FleetSettings>;
+    const settings = db.saveFleetSettings(body);
+    scheduler?.reconfigure();
+    res.json({
+      settings,
+      auto_sync: scheduler?.getStatus() ?? null,
+    });
+  });
+
+  app.post('/api/dispatch/preview', (req, res) => {
+    try {
+      const body = req.body as Partial<BatchDispatchParams>;
+      const targets = parseTargetsText(body.targets_text || '');
+      const candidateNodes =
+        Array.isArray(body.node_ids) && body.node_ids.length > 0
+          ? body.node_ids.map((id) => db.getNode(id)).filter((n): n is NonNullable<typeof n> => Boolean(n))
+          : db
+              .listNodes()
+              .filter((n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt);
+
+      const activeCounts: Record<string, number> = {};
+      for (const snap of db.listSnapshots()) {
+        activeCounts[snap.node_id] = snap.tasks.filter((t) =>
+          ['running', 'queued'].includes(String(t.status || '').toLowerCase()),
+        ).length;
+      }
+
+      const assignments = assignTargetsToNodes(
+        targets,
+        candidateNodes,
+        body.strategy || 'least_busy',
+        activeCounts,
+        body.tag_filter,
+      );
+
+      res.json({
+        targets_count: targets.length,
+        nodes_count: candidateNodes.length,
+        assignments: assignments.map((a) => {
+          const scope = inferTaskScope(a.target.target, body.scope_mode || 'auto');
+          return {
+            node_id: a.node.id,
+            node_name: a.node.name,
+            target: a.target.target,
+            name: a.target.name || (body.name_template ? body.name_template.replace(/\{target\}/g, a.target.target) : a.target.target),
+            scope_preview: scope ? `${scope.kind}:${scope.value}` : '无',
+          };
+        }),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/jobs/dispatch', (req, res) => {
+    try {
+      const job = orchestrator.startBatchDispatchJob(req.body as BatchDispatchParams);
+      res.status(202).json({ job });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/dispatch/history', (req, res) => {
+    const limit = Math.max(1, Math.min(300, Number(req.query.limit) || 100));
+    res.json({ records: db.listDispatchRecords(limit) });
+  });
+
+  app.post('/api/jobs/tasks/control', (req, res) => {
+    try {
+      const action = req.body?.action as 'pause' | 'resume';
+      const items = Array.isArray(req.body?.items)
+        ? (req.body.items as Array<{ node_id: string; task_ids: string[] }>)
+        : [];
+      if (action !== 'pause' && action !== 'resume') {
+        res.status(400).json({ error: 'action 必须为 pause 或 resume' });
+        return;
+      }
+      const job = orchestrator.startBatchTaskControlJob(items, action);
+      res.status(202).json({ job });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/intercepts/pending', async (req, res) => {
+    if (req.query.refresh === '1') {
+      await orchestrator.syncClusterQuiet();
+    }
+    const nodes = db.listNodes();
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    const snapshots = db.listSnapshots();
+    const pending: Array<Record<string, unknown>> = [];
+
+    for (const snap of snapshots) {
+      const node = nodeMap.get(snap.node_id);
+      for (const item of snap.pending_intercepts || []) {
+        pending.push({
+          ...item,
+          _node_id: snap.node_id,
+          _node_name: node?.name || snap.node_id,
+          _node_host: node?.host || '',
+        });
+      }
+    }
+
+    pending.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+    res.json({ pending, auto_sync: scheduler?.getStatus() ?? null });
+  });
+
+  app.post('/api/intercepts/decide', async (req, res) => {
+    try {
+      const nodeId = String(req.body?.node_id || '');
+      const pendingId = Number(req.body?.pending_id);
+      const decision = req.body?.decision as 'allowed' | 'denied';
+      if (!nodeId || !Number.isInteger(pendingId) || pendingId <= 0 || (decision !== 'allowed' && decision !== 'denied')) {
+        res.status(400).json({ error: '无效的审批参数' });
+        return;
+      }
+      const node = db.getNode(nodeId);
+      if (!node) {
+        res.status(404).json({ error: '节点不存在' });
+        return;
+      }
+      const result = await artexClient.decideIntercept(node, pendingId, decision);
+      void orchestrator.syncClusterQuiet([node.id]);
+      res.json({ ok: true, result });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/intercepts/batch-decide', async (req, res) => {
+    try {
+      const decision = req.body?.decision as 'allowed' | 'denied';
+      const items = Array.isArray(req.body?.items)
+        ? (req.body.items as Array<{ node_id: string; pending_id: number }>)
+        : [];
+      if ((decision !== 'allowed' && decision !== 'denied') || items.length === 0) {
+        res.status(400).json({ error: '请选择待审批条目并指定 allowed/denied' });
+        return;
+      }
+
+      const byNode = new Map<string, number[]>();
+      for (const it of items) {
+        const pid = Number(it.pending_id);
+        if (!it.node_id || !Number.isInteger(pid) || pid <= 0) continue;
+        const arr = byNode.get(it.node_id) || [];
+        arr.push(pid);
+        byNode.set(it.node_id, arr);
+      }
+
+      const results: Array<{ node_id: string; ok: boolean; count: number; error?: string }> = [];
+      await Promise.all(
+        Array.from(byNode.entries()).map(async ([nodeId, ids]) => {
+          const node = db.getNode(nodeId);
+          if (!node) {
+            results.push({ node_id: nodeId, ok: false, count: ids.length, error: '节点不存在' });
+            return;
+          }
+          try {
+            await artexClient.batchDecideIntercepts(node, ids, decision);
+            results.push({ node_id: nodeId, ok: true, count: ids.length });
+          } catch (err) {
+            results.push({
+              node_id: nodeId,
+              ok: false,
+              count: ids.length,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }),
+      );
+
+      void orchestrator.syncClusterQuiet(Array.from(byNode.keys()));
+      res.json({ results });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/cluster/telemetry', (_req, res) => {
+    const nodes = db.listNodes();
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    const snapshots = db.listSnapshots();
+
+    const byNode: Array<Record<string, unknown>> = [];
+    const pools: Array<Record<string, unknown>> = [];
+    const totals = {
+      calls: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      total_tokens: 0,
+      cost_eur: 0,
+      tripped_providers: 0,
+      degraded_providers: 0,
+    };
+
+    for (const snap of snapshots) {
+      const node = nodeMap.get(snap.node_id);
+      const nodeName = node?.name || snap.node_id;
+      const byProfile = Array.isArray((snap.token_usage as { by_profile?: unknown })?.by_profile)
+        ? ((snap.token_usage as { by_profile: Array<Record<string, unknown>> }).by_profile)
+        : [];
+
+      let nodeCalls = 0;
+      let nodeIn = 0;
+      let nodeOut = 0;
+      let nodeCost = 0;
+      for (const p of byProfile) {
+        const calls = Number(p.calls || 0);
+        const inp = Number(p.input_tokens || 0);
+        const out = Number(p.output_tokens || 0);
+        const cr = Number(p.cache_read_tokens || 0);
+        const cw = Number(p.cache_write_tokens || 0);
+        const cost = Number(p.cost_eur || 0);
+        nodeCalls += calls;
+        nodeIn += inp;
+        nodeOut += out;
+        nodeCost += cost;
+        totals.calls += calls;
+        totals.input_tokens += inp;
+        totals.output_tokens += out;
+        totals.cache_read_tokens += cr;
+        totals.cache_write_tokens += cw;
+        totals.cost_eur += cost;
+      }
+      totals.total_tokens += nodeIn + nodeOut;
+
+      byNode.push({
+        node_id: snap.node_id,
+        node_name: nodeName,
+        synced_at: snap.synced_at,
+        calls: nodeCalls,
+        input_tokens: nodeIn,
+        output_tokens: nodeOut,
+        total_tokens: nodeIn + nodeOut,
+        cost_eur: nodeCost,
+        by_profile: byProfile,
+      });
+
+      const poolObj = snap.llm_pool as {
+        enabled?: boolean;
+        bind_fallback?: boolean;
+        chain?: Array<Record<string, unknown>>;
+      };
+      const chain = Array.isArray(poolObj?.chain) ? poolObj.chain : [];
+      for (const m of chain) {
+        if (m.state === 'tripped') totals.tripped_providers++;
+        if (m.state === 'degraded') totals.degraded_providers++;
+      }
+      pools.push({
+        node_id: snap.node_id,
+        node_name: nodeName,
+        enabled: Boolean(poolObj?.enabled),
+        bind_fallback: Boolean(poolObj?.bind_fallback),
+        chain,
+      });
+    }
+
+    res.json({ totals, by_node: byNode, pools });
+  });
+
+  app.post('/api/jobs/llm-pool/reset', (req, res) => {
+    try {
+      const nodeIds = Array.isArray(req.body?.node_ids) ? (req.body.node_ids as string[]) : [];
+      const job = orchestrator.startLLMPoolResetJob(nodeIds);
+      res.status(202).json({ job });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/nodes/:id/findings/:findingId', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    try {
+      const finding = await artexClient.getFindingDetail(node, req.params.findingId);
+      res.json({ finding });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // ── Cluster Aggregation & Export ──────────────────────────────────────────
-  app.get('/api/cluster/summary', (_req, res) => {
+  const buildClusterState = () => {
     const nodes = db.listNodes();
     const nodeMap = new Map(nodes.map((n) => [n.id, n]));
     const snapshots = db.listSnapshots();
@@ -616,11 +930,32 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const tasks: Array<Record<string, unknown>> = [];
     const findings: Array<Record<string, unknown>> = [];
     const severityCounts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+    let pendingInterceptsCount = 0;
+    let totalTokens = 0;
+    let totalCostEur = 0;
+    let trippedProvidersCount = 0;
 
     for (const snap of snapshots) {
       const node = nodeMap.get(snap.node_id);
       const nodeName = node?.name || snap.node_id;
       const nodeHost = node?.host || '';
+
+      pendingInterceptsCount += (snap.pending_intercepts || []).length;
+
+      const byProfile = Array.isArray((snap.token_usage as { by_profile?: unknown })?.by_profile)
+        ? ((snap.token_usage as { by_profile: Array<Record<string, unknown>> }).by_profile)
+        : [];
+      for (const p of byProfile) {
+        totalTokens += Number(p.input_tokens || 0) + Number(p.output_tokens || 0);
+        totalCostEur += Number(p.cost_eur || 0);
+      }
+
+      const chain = Array.isArray((snap.llm_pool as { chain?: unknown })?.chain)
+        ? ((snap.llm_pool as { chain: Array<Record<string, unknown>> }).chain)
+        : [];
+      for (const m of chain) {
+        if (m.state === 'tripped') trippedProvidersCount++;
+      }
 
       for (const t of snap.tasks) {
         tasks.push({ ...t, _node_id: snap.node_id, _node_name: nodeName, _node_host: nodeHost });
@@ -636,57 +971,102 @@ export function createApiApp(deps: RouterDeps): express.Express {
       }
     }
 
+    const dedupedFindings = deduplicateFindings(findings);
+    return {
+      nodes,
+      nodeMap,
+      snapshots,
+      tasks,
+      findings,
+      dedupedFindings,
+      severityCounts,
+      pendingInterceptsCount,
+      totalTokens,
+      totalCostEur,
+      trippedProvidersCount,
+    };
+  };
+
+  app.get('/api/cluster/summary', (_req, res) => {
+    const state = buildClusterState();
     res.json({
-      snapshots: snapshots.map((s) => ({
+      snapshots: state.snapshots.map((s) => ({
         node_id: s.node_id,
-        node_name: nodeMap.get(s.node_id)?.name || s.node_id,
+        node_name: state.nodeMap.get(s.node_id)?.name || s.node_id,
         synced_at: s.synced_at,
         stats: s.stats,
         finding_stats: s.finding_stats,
         task_count: s.tasks.length,
         finding_count: s.findings.length,
+        pending_intercepts_count: (s.pending_intercepts || []).length,
         sync_error: s.sync_error,
       })),
       totals: {
-        nodes_synced: snapshots.filter((s) => !s.sync_error).length,
-        tasks: tasks.length,
-        findings: findings.length,
-        severity: severityCounts,
+        nodes_synced: state.snapshots.filter((s) => !s.sync_error).length,
+        tasks: state.tasks.length,
+        findings: state.findings.length,
+        deduped_findings: state.dedupedFindings.length,
+        pending_intercepts: state.pendingInterceptsCount,
+        total_tokens: state.totalTokens,
+        cost_eur: state.totalCostEur,
+        tripped_providers: state.trippedProvidersCount,
+        severity: state.severityCounts,
       },
-      tasks,
-      findings,
+      auto_sync: scheduler?.getStatus() ?? null,
+      tasks: state.tasks,
+      findings: state.findings,
+      deduped_findings: state.dedupedFindings,
     });
   });
 
   app.get('/api/cluster/export', (req, res) => {
     const format = String(req.query.format || 'json').toLowerCase();
-    const nodes = db.listNodes();
-    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
-    const snapshots = db.listSnapshots();
+    const dedup = req.query.dedup === '1';
+    const state = buildClusterState();
+    const chosenFindings = dedup ? state.dedupedFindings : state.findings;
+    const generatedAt = new Date().toISOString();
 
-    const findings: Array<Record<string, unknown>> = [];
-    const tasks: Array<Record<string, unknown>> = [];
+    if (format === 'md' || format === 'markdown') {
+      const md = renderClusterMarkdownReport({
+        generatedAt,
+        nodesSynced: state.snapshots.filter((s) => !s.sync_error).length,
+        tasks: state.tasks,
+        findings: chosenFindings,
+        severityCounts: state.severityCounts,
+        deduplicated: dedup,
+      });
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="artex-cluster-report.md"');
+      res.send(md);
+      return;
+    }
 
-    for (const snap of snapshots) {
-      const node = nodeMap.get(snap.node_id);
-      const nodeName = node?.name || snap.node_id;
-      const nodeHost = node?.host || '';
-      for (const t of snap.tasks) {
-        tasks.push({ node_name: nodeName, node_host: nodeHost, ...t });
-      }
-      for (const f of snap.findings) {
-        findings.push({ node_name: nodeName, node_host: nodeHost, ...f });
-      }
+    if (format === 'html') {
+      const html = renderClusterHtmlReport({
+        generatedAt,
+        nodesSynced: state.snapshots.filter((s) => !s.sync_error).length,
+        tasks: state.tasks,
+        findings: chosenFindings,
+        severityCounts: state.severityCounts,
+        deduplicated: dedup,
+      });
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="artex-cluster-report.html"');
+      res.send(html);
+      return;
     }
 
     if (format === 'csv') {
       const header = ['node_name', 'node_host', 'finding_id', 'severity', 'title', 'vuln_class', 'status', 'url'];
       const rows = [header.join(',')];
-      for (const f of findings) {
+      for (const f of chosenFindings) {
+        const nodeLabel = Array.isArray(f._sources)
+          ? (f._sources as Array<{ node_name: string }>).map((s) => s.node_name).join('; ')
+          : f._node_name;
         rows.push(
           [
-            f.node_name,
-            f.node_host,
+            nodeLabel,
+            f._node_host ?? '',
             f.finding_id ?? f.id ?? '',
             f.severity ?? '',
             f.title ?? f.name ?? '',
@@ -706,7 +1086,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="artex-cluster-export.json"');
-    res.send(JSON.stringify({ exported_at: new Date().toISOString(), tasks, findings }, null, 2));
+    res.send(JSON.stringify({ exported_at: generatedAt, deduplicated: dedup, tasks: state.tasks, findings: chosenFindings }, null, 2));
   });
 
   // ── Serve Built Frontend SPA ──────────────────────────────────────────────

@@ -14,7 +14,10 @@ export type JobKind =
   | 'sync_llm'
   | 'sync_skills'
   | 'backup'
-  | 'sync_cluster';
+  | 'sync_cluster'
+  | 'dispatch'
+  | 'task_control'
+  | 'llm_pool_reset';
 
 export type JobStatus = 'running' | 'completed' | 'partial' | 'failed';
 export type JobNodeStatus = 'pending' | 'running' | 'success' | 'failed';
@@ -193,7 +196,54 @@ export interface NodeSnapshotRecord {
   tasks: Array<Record<string, unknown>>;
   findings: Array<Record<string, unknown>>;
   finding_stats: Record<string, unknown>;
+  pending_intercepts: Array<Record<string, unknown>>;
+  token_usage: Record<string, unknown>;
+  llm_pool: Record<string, unknown>;
   sync_error: string;
+}
+
+export type DispatchStrategy = 'least_busy' | 'round_robin' | 'by_tag' | 'broadcast';
+export type ScopeKindMode = 'auto' | 'subdomain' | 'root_domain' | 'ip' | 'cidr' | 'none';
+
+export interface ParsedTarget {
+  raw: string;
+  target: string;
+  name?: string;
+  goal?: string;
+}
+
+export interface BatchDispatchParams {
+  targets_text: string;
+  node_ids?: string[];
+  tag_filter?: string;
+  strategy: DispatchStrategy;
+  name_template?: string;
+  description_template: string;
+  goal_template: string;
+  scope_mode: ScopeKindMode;
+  timeout_seconds?: number;
+  target_gate?: boolean;
+  seed_first_intent?: boolean;
+  llm_rotate?: boolean;
+  coverage_enabled?: boolean;
+}
+
+export interface DispatchRecord {
+  id: string;
+  job_id: string;
+  node_id: string;
+  node_name: string;
+  target: string;
+  remote_task_id: string;
+  status: 'success' | 'failed';
+  error: string;
+  created_at: string;
+}
+
+export interface FleetSettings {
+  auto_sync_enabled: boolean;
+  auto_sync_interval_sec: number;
+  notify_webhook_url: string;
 }
 
 export interface DeployParams {

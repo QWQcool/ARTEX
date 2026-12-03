@@ -8,7 +8,9 @@ import type {
   AuthType,
   BackupRecord,
   DeployMode,
+  DispatchRecord,
   DockerInfo,
+  FleetSettings,
   JobKind,
   JobNodeRecord,
   JobNodeStatus,
@@ -155,9 +157,44 @@ export class FleetDB {
         tasks_json TEXT NOT NULL DEFAULT '[]',
         findings_json TEXT NOT NULL DEFAULT '[]',
         finding_stats_json TEXT NOT NULL DEFAULT '{}',
+        pending_intercepts_json TEXT NOT NULL DEFAULT '[]',
+        token_usage_json TEXT NOT NULL DEFAULT '{}',
+        llm_pool_json TEXT NOT NULL DEFAULT '{}',
         sync_error TEXT NOT NULL DEFAULT ''
       );
+
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dispatch_records (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        node_name TEXT NOT NULL,
+        target TEXT NOT NULL,
+        remote_task_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL,
+        error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_dispatch_records_created_at ON dispatch_records(created_at DESC);
     `);
+
+    const cols = this.db.prepare('PRAGMA table_info(node_snapshots)').all() as Array<{ name: string }>;
+    const existingCols = new Set(cols.map((c) => c.name));
+    if (!existingCols.has('pending_intercepts_json')) {
+      this.db.exec("ALTER TABLE node_snapshots ADD COLUMN pending_intercepts_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!existingCols.has('token_usage_json')) {
+      this.db.exec("ALTER TABLE node_snapshots ADD COLUMN token_usage_json TEXT NOT NULL DEFAULT '{}'");
+    }
+    if (!existingCols.has('llm_pool_json')) {
+      this.db.exec("ALTER TABLE node_snapshots ADD COLUMN llm_pool_json TEXT NOT NULL DEFAULT '{}'");
+    }
   }
 
   close(): void {
@@ -684,14 +721,20 @@ export class FleetDB {
   upsertSnapshot(snapshot: NodeSnapshotRecord): void {
     this.db
       .prepare(
-        `INSERT INTO node_snapshots (node_id, synced_at, stats_json, tasks_json, findings_json, finding_stats_json, sync_error)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO node_snapshots (
+           node_id, synced_at, stats_json, tasks_json, findings_json, finding_stats_json,
+           pending_intercepts_json, token_usage_json, llm_pool_json, sync_error
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(node_id) DO UPDATE SET
            synced_at = excluded.synced_at,
            stats_json = excluded.stats_json,
            tasks_json = excluded.tasks_json,
            findings_json = excluded.findings_json,
            finding_stats_json = excluded.finding_stats_json,
+           pending_intercepts_json = excluded.pending_intercepts_json,
+           token_usage_json = excluded.token_usage_json,
+           llm_pool_json = excluded.llm_pool_json,
            sync_error = excluded.sync_error`,
       )
       .run(
@@ -701,6 +744,9 @@ export class FleetDB {
         JSON.stringify(snapshot.tasks),
         JSON.stringify(snapshot.findings),
         JSON.stringify(snapshot.finding_stats),
+        JSON.stringify(snapshot.pending_intercepts ?? []),
+        JSON.stringify(snapshot.token_usage ?? {}),
+        JSON.stringify(snapshot.llm_pool ?? {}),
         snapshot.sync_error,
       );
   }
@@ -714,7 +760,85 @@ export class FleetDB {
       tasks: parseJsonObject<Array<Record<string, unknown>>>(r.tasks_json, []),
       findings: parseJsonObject<Array<Record<string, unknown>>>(r.findings_json, []),
       finding_stats: parseJsonObject<Record<string, unknown>>(r.finding_stats_json, {}),
+      pending_intercepts: parseJsonObject<Array<Record<string, unknown>>>(r.pending_intercepts_json, []),
+      token_usage: parseJsonObject<Record<string, unknown>>(r.token_usage_json, {}),
+      llm_pool: parseJsonObject<Record<string, unknown>>(r.llm_pool_json, {}),
       sync_error: String(r.sync_error || ''),
+    }));
+  }
+
+  getFleetSettings(): FleetSettings {
+    const rows = this.db.prepare('SELECT key, value FROM settings').all() as Array<{ key: string; value: string }>;
+    const map = new Map(rows.map((r) => [r.key, r.value]));
+    const interval = Number.parseInt(map.get('auto_sync_interval_sec') || '30', 10);
+    return {
+      auto_sync_enabled: map.get('auto_sync_enabled') !== 'false',
+      auto_sync_interval_sec: Number.isFinite(interval) && interval >= 10 ? Math.min(3600, interval) : 30,
+      notify_webhook_url: map.get('notify_webhook_url') || '',
+    };
+  }
+
+  saveFleetSettings(patch: Partial<FleetSettings>): FleetSettings {
+    const current = this.getFleetSettings();
+    const next: FleetSettings = {
+      auto_sync_enabled: patch.auto_sync_enabled ?? current.auto_sync_enabled,
+      auto_sync_interval_sec:
+        patch.auto_sync_interval_sec !== undefined
+          ? Math.max(10, Math.min(3600, Math.round(patch.auto_sync_interval_sec)))
+          : current.auto_sync_interval_sec,
+      notify_webhook_url:
+        patch.notify_webhook_url !== undefined
+          ? patch.notify_webhook_url.trim()
+          : current.notify_webhook_url,
+    };
+
+    const ts = nowIso();
+    const stmt = this.db.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    );
+    stmt.run('auto_sync_enabled', next.auto_sync_enabled ? 'true' : 'false', ts);
+    stmt.run('auto_sync_interval_sec', String(next.auto_sync_interval_sec), ts);
+    stmt.run('notify_webhook_url', next.notify_webhook_url, ts);
+    return next;
+  }
+
+  addDispatchRecord(record: Omit<DispatchRecord, 'id' | 'created_at'>): DispatchRecord {
+    const id = crypto.randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO dispatch_records (id, job_id, node_id, node_name, target, remote_task_id, status, error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        record.job_id,
+        record.node_id,
+        record.node_name,
+        record.target,
+        record.remote_task_id,
+        record.status,
+        record.error,
+        ts,
+      );
+    return { id, ...record, created_at: ts };
+  }
+
+  listDispatchRecords(limit = 100): DispatchRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM dispatch_records ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Row[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      job_id: String(r.job_id),
+      node_id: String(r.node_id),
+      node_name: String(r.node_name),
+      target: String(r.target),
+      remote_task_id: String(r.remote_task_id || ''),
+      status: r.status as 'success' | 'failed',
+      error: String(r.error || ''),
+      created_at: String(r.created_at),
     }));
   }
 }

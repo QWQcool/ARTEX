@@ -9,15 +9,19 @@ import {
   Lock,
   Network,
   Rocket,
+  Send,
   Server,
+  ShieldCheck,
   Wrench,
   X,
 } from 'lucide-react';
 import { apiFetch, onUnauthorized, setPanelToken } from './api';
 import { Modal } from './components/Modal';
 import { ClusterDataPage } from './pages/ClusterDataPage';
+import { CommandCenterPage } from './pages/CommandCenterPage';
 import { DashboardPage, type NavTab } from './pages/DashboardPage';
 import { DeployPage } from './pages/DeployPage';
+import { DispatchPage } from './pages/DispatchPage';
 import { NodesPage } from './pages/NodesPage';
 import { OperationsPage } from './pages/OperationsPage';
 import type {
@@ -178,10 +182,19 @@ export const App: React.FC = () => {
     }
   };
 
-  const navItems: Array<{ id: NavTab; label: string; icon: React.FC<{ className?: string }> }> = [
+  const pendingCount = cluster?.totals.pending_intercepts ?? 0;
+
+  const navItems: Array<{
+    id: NavTab;
+    label: string;
+    icon: React.FC<{ className?: string }>;
+    badge?: number;
+  }> = [
     { id: 'dashboard', label: '集群总览', icon: LayoutDashboard },
     { id: 'nodes', label: '服务器管理', icon: Server },
     { id: 'deploy', label: '批量部署', icon: Rocket },
+    { id: 'dispatch', label: '任务分发', icon: Send },
+    { id: 'command', label: '审批与监控', icon: ShieldCheck, badge: pendingCount },
     { id: 'ops', label: '运维与同步', icon: Wrench },
     { id: 'cluster', label: '数据汇总', icon: Database },
   ];
@@ -211,14 +224,21 @@ export const App: React.FC = () => {
                 type="button"
                 key={item.id}
                 onClick={() => setTab(item.id)}
-                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors ${
                   active
                     ? 'bg-violet-600/20 text-violet-300 border border-violet-500/30'
                     : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'
                 }`}
               >
-                <Icon className="w-4 h-4" />
-                {item.label}
+                <span className="flex items-center gap-3">
+                  <Icon className="w-4 h-4" />
+                  {item.label}
+                </span>
+                {item.badge !== undefined && item.badge > 0 && (
+                  <span className="px-1.5 py-0.5 text-[10px] rounded-full bg-rose-500 text-white font-bold">
+                    {item.badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -245,6 +265,21 @@ export const App: React.FC = () => {
             {navItems.find((i) => i.id === tab)?.label}
           </div>
           <div className="flex items-center gap-3 text-xs">
+            {pendingCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setTab('command')}
+                className="px-2.5 py-1 rounded-full bg-rose-500/15 border border-rose-500/40 text-rose-300 flex items-center gap-1.5 hover:bg-rose-500/25"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                {pendingCount} 待人工审批
+              </button>
+            )}
+            {cluster?.auto_sync?.enabled && (
+              <span className="px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
+                自动巡检: {cluster.auto_sync.interval_sec}s
+              </span>
+            )}
             {tunnels.length > 0 && (
               <div className="px-2.5 py-1 rounded-full bg-violet-500/15 border border-violet-500/30 text-violet-300 flex items-center gap-1.5">
                 <Network className="w-3.5 h-3.5" />
@@ -305,6 +340,14 @@ export const App: React.FC = () => {
             />
           )}
 
+          {tab === 'dispatch' && (
+            <DispatchPage nodes={nodes} onRefresh={refreshAll} notify={notify} />
+          )}
+
+          {tab === 'command' && (
+            <CommandCenterPage onRefresh={refreshAll} notify={notify} />
+          )}
+
           {tab === 'ops' && (
             <OperationsPage
               nodes={nodes}
@@ -321,6 +364,8 @@ export const App: React.FC = () => {
               cluster={cluster}
               syncing={syncingCluster}
               onSyncCluster={handleSyncCluster}
+              onRefresh={refreshAll}
+              notify={notify}
             />
           )}
         </main>

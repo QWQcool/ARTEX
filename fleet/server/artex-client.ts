@@ -241,11 +241,176 @@ export class ArtexClient {
     return data;
   }
 
+  async createTask(
+    node: NodePublic,
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<Record<string, unknown>>(
+      node,
+      'POST',
+      '/api/tasks',
+      { token, body: payload, timeoutMs: 20000 },
+    );
+    if (status < 200 || status >= 300) {
+      throw new Error(`POST /api/tasks 失败 (${status}): ${String(data?.error || JSON.stringify(data))}`);
+    }
+    return data;
+  }
+
+  async addTaskScope(
+    node: NodePublic,
+    taskId: string,
+    kind: string,
+    value: string,
+    reason = 'Added by ArtexFleet',
+  ): Promise<void> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<Record<string, unknown>>(
+      node,
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/scope`,
+      { token, body: { kind, value, reason } },
+    );
+    if (status < 200 || status >= 300) {
+      throw new Error(
+        `POST /api/tasks/${taskId}/scope 失败 (${status}): ${String(data?.error || JSON.stringify(data))}`,
+      );
+    }
+  }
+
+  async controlTasksBatch(
+    node: NodePublic,
+    taskIds: string[],
+    action: 'pause' | 'resume',
+  ): Promise<Array<Record<string, unknown>>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{ items?: Array<Record<string, unknown>>; error?: string }>(
+      node,
+      'POST',
+      '/api/tasks/control/batch',
+      { token, body: { task_ids: taskIds, action } },
+    );
+    if (status < 200 || status >= 300) {
+      throw new Error(`POST /api/tasks/control/batch 失败 (${status}): ${data?.error || ''}`);
+    }
+    return data.items || [];
+  }
+
+  async listPendingIntercepts(node: NodePublic): Promise<Array<Record<string, unknown>>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{ pending?: Array<Record<string, unknown>>; error?: string }>(
+      node,
+      'GET',
+      '/api/intercept/pending',
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/intercept/pending 失败 (${status}): ${data?.error || ''}`);
+    }
+    return data.pending || [];
+  }
+
+  async decideIntercept(
+    node: NodePublic,
+    pendingId: number,
+    decision: 'allowed' | 'denied',
+  ): Promise<Record<string, unknown>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<Record<string, unknown>>(
+      node,
+      'POST',
+      `/api/intercept/pending/${pendingId}/decide`,
+      { token, body: { decision } },
+    );
+    if (status < 200 || status >= 300) {
+      throw new Error(`审批失败 (${status}): ${String(data?.error || JSON.stringify(data))}`);
+    }
+    return data;
+  }
+
+  async batchDecideIntercepts(
+    node: NodePublic,
+    ids: number[],
+    decision: 'allowed' | 'denied',
+  ): Promise<Record<string, unknown>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<Record<string, unknown>>(
+      node,
+      'POST',
+      '/api/intercept/pending/batch-decide',
+      { token, body: { ids, decision } },
+    );
+    if (status < 200 || status >= 300) {
+      throw new Error(`批量审批失败 (${status}): ${String(data?.error || JSON.stringify(data))}`);
+    }
+    return data;
+  }
+
+  async getTokenUsage(node: NodePublic, days = 30): Promise<Record<string, unknown>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<Record<string, unknown>>(
+      node,
+      'GET',
+      `/api/tokens/usage?days=${days}`,
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/tokens/usage 失败 (${status})`);
+    }
+    return data;
+  }
+
+  async getLLMPoolStatus(node: NodePublic): Promise<Record<string, unknown>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<Record<string, unknown>>(
+      node,
+      'GET',
+      '/api/llm/pool',
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/llm/pool 失败 (${status})`);
+    }
+    return data;
+  }
+
+  async resetLLMPool(node: NodePublic, id = 0): Promise<Record<string, unknown>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<Record<string, unknown>>(
+      node,
+      'POST',
+      '/api/llm/pool/reset',
+      { token, body: { id } },
+    );
+    if (status < 200 || status >= 300) {
+      throw new Error(`POST /api/llm/pool/reset 失败 (${status})`);
+    }
+    return data;
+  }
+
+  async getFindingDetail(node: NodePublic, findingId: string): Promise<Record<string, unknown>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<Record<string, unknown>>(
+      node,
+      'GET',
+      `/api/exploration/findings/${encodeURIComponent(findingId)}`,
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/exploration/findings/${findingId} 失败 (${status})`);
+    }
+    return data;
+  }
+
   async fetchClusterSnapshot(node: NodePublic): Promise<{
     stats: Record<string, unknown>;
     tasks: Array<Record<string, unknown>>;
     findings: Array<Record<string, unknown>>;
     finding_stats: Record<string, unknown>;
+    pending_intercepts: Array<Record<string, unknown>>;
+    token_usage: Record<string, unknown>;
+    llm_pool: Record<string, unknown>;
   }> {
     const [stats, tasks, findings, finding_stats] = await Promise.all([
       this.getStats(node),
@@ -253,6 +418,21 @@ export class ArtexClient {
       this.listFindings(node),
       this.findingStats(node),
     ]);
-    return { stats, tasks, findings, finding_stats };
+
+    const [pendingRes, usageRes, poolRes] = await Promise.allSettled([
+      this.listPendingIntercepts(node),
+      this.getTokenUsage(node, 30),
+      this.getLLMPoolStatus(node),
+    ]);
+
+    return {
+      stats,
+      tasks,
+      findings,
+      finding_stats,
+      pending_intercepts: pendingRes.status === 'fulfilled' ? pendingRes.value : [],
+      token_usage: usageRes.status === 'fulfilled' ? usageRes.value : {},
+      llm_pool: poolRes.status === 'fulfilled' ? poolRes.value : {},
+    };
   }
 }

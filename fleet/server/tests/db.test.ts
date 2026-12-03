@@ -90,6 +90,9 @@ test('FleetDB manages nodes, secrets encryption, templates, jobs, backups, and s
       tasks: [{ id: '1', status: 'done' }],
       findings: [{ finding_id: 1, severity: 'high' }],
       finding_stats: { total: 1 },
+      pending_intercepts: [],
+      token_usage: {},
+      llm_pool: {},
       sync_error: '',
     });
     assert.equal(db.listSnapshots().length, 1);

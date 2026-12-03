@@ -2,18 +2,21 @@ import React from 'react';
 import {
   Activity,
   AlertTriangle,
+  Cpu,
   ExternalLink,
   Network,
   Play,
   RefreshCw,
   Rocket,
+  Send,
   Server,
   ShieldAlert,
+  ShieldCheck,
 } from 'lucide-react';
 import { StatusBadge } from '../components/StatusBadge';
 import type { ClusterSummary, JobRecord, NodePublic, TunnelInfo } from '../types';
 
-export type NavTab = 'dashboard' | 'nodes' | 'deploy' | 'ops' | 'cluster';
+export type NavTab = 'dashboard' | 'nodes' | 'deploy' | 'dispatch' | 'command' | 'ops' | 'cluster';
 
 interface DashboardPageProps {
   nodes: NodePublic[];
@@ -45,14 +48,21 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     { label: '服务器总数', value: nodes.length, icon: Server, color: 'text-sky-400' },
     { label: 'ARTEX 运行中', value: runningCount, icon: Activity, color: 'text-emerald-400' },
     { label: '异常节点', value: errorCount, icon: AlertTriangle, color: 'text-rose-400' },
-    { label: '活跃 SSH 隧道', value: tunnels.length, icon: Network, color: 'text-violet-400' },
+    { label: '待人工审批', value: cluster?.totals.pending_intercepts ?? 0, icon: ShieldCheck, color: 'text-rose-400' },
     { label: '集群任务总数', value: cluster?.totals.tasks ?? 0, icon: Play, color: 'text-indigo-400' },
     { label: '集群漏洞汇总', value: cluster?.totals.findings ?? 0, icon: ShieldAlert, color: 'text-amber-400' },
+    {
+      label: '30日 Tokens',
+      value: (cluster?.totals.total_tokens ?? 0).toLocaleString(),
+      icon: Cpu,
+      color: 'text-violet-400',
+    },
+    { label: '活跃 SSH 隧道', value: tunnels.length, icon: Network, color: 'text-cyan-400' },
   ];
 
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
+      <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-3">
         {cards.map((c) => {
           const Icon = c.icon;
           return (
@@ -64,7 +74,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 <span>{c.label}</span>
                 <Icon className={`w-4 h-4 ${c.color}`} />
               </div>
-              <div className="text-2xl font-bold text-slate-100 mt-2">{c.value}</div>
+              <div className="text-xl font-bold text-slate-100 mt-2">{c.value}</div>
             </div>
           );
         })}
@@ -76,7 +86,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           onClick={() => onNavigate('nodes')}
           className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-100 text-sm font-medium rounded-lg border border-slate-700 flex items-center gap-2 transition-colors"
         >
-          <Server className="w-4 h-4 text-sky-400" /> 添加 / 批量导入服务器
+          <Server className="w-4 h-4 text-sky-400" /> 添加 / 导入服务器
         </button>
         <button
           type="button"
@@ -87,11 +97,25 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         </button>
         <button
           type="button"
+          onClick={() => onNavigate('dispatch')}
+          className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-100 text-sm font-medium rounded-lg border border-slate-700 flex items-center gap-2 transition-colors"
+        >
+          <Send className="w-4 h-4 text-indigo-400" /> 批量分发任务
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('command')}
+          className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-100 text-sm font-medium rounded-lg border border-slate-700 flex items-center gap-2 transition-colors"
+        >
+          <ShieldCheck className="w-4 h-4 text-rose-400" /> 审批收件箱 ({cluster?.totals.pending_intercepts ?? 0})
+        </button>
+        <button
+          type="button"
           onClick={onPreflightAll}
           disabled={nodes.length === 0}
           className="px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-100 text-sm font-medium rounded-lg border border-slate-700 flex items-center gap-2 transition-colors"
         >
-          <RefreshCw className="w-4 h-4 text-emerald-400" /> 批量环境探测
+          <RefreshCw className="w-4 h-4 text-emerald-400" /> 批量探测
         </button>
         <button
           type="button"

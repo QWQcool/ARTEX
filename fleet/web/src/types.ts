@@ -146,6 +146,113 @@ export interface HealthInfo {
   };
 }
 
+export type DispatchStrategy = 'least_busy' | 'round_robin' | 'by_tag' | 'broadcast';
+export type ScopeKindMode = 'auto' | 'subdomain' | 'root_domain' | 'ip' | 'cidr' | 'none';
+
+export interface AutoSyncStatus {
+  enabled: boolean;
+  interval_sec: number;
+  webhook_configured: boolean;
+  running: boolean;
+  last_run_at: string;
+  last_error: string;
+}
+
+export interface FleetSettings {
+  auto_sync_enabled: boolean;
+  auto_sync_interval_sec: number;
+  notify_webhook_url: string;
+}
+
+export interface DispatchPreview {
+  targets_count: number;
+  nodes_count: number;
+  assignments: Array<{
+    node_id: string;
+    node_name: string;
+    target: string;
+    name: string;
+    scope_preview: string;
+  }>;
+}
+
+export interface DispatchRecord {
+  id: string;
+  job_id: string;
+  node_id: string;
+  node_name: string;
+  target: string;
+  remote_task_id: string;
+  status: 'success' | 'failed';
+  error: string;
+  created_at: string;
+}
+
+export interface PendingInterceptItem {
+  id: number;
+  task_id?: string | null;
+  agent_name: string;
+  tool_name: string;
+  tool_input: unknown;
+  status: string;
+  decision_source: string;
+  reason: string;
+  created_at: string;
+  risk?: {
+    level?: string;
+    score?: number;
+    reasons?: string[];
+  };
+  _node_id: string;
+  _node_name: string;
+  _node_host: string;
+}
+
+export interface ClusterTelemetry {
+  totals: {
+    calls: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    total_tokens: number;
+    cost_eur: number;
+    tripped_providers: number;
+    degraded_providers: number;
+  };
+  by_node: Array<{
+    node_id: string;
+    node_name: string;
+    synced_at: string;
+    calls: number;
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    cost_eur: number;
+    by_profile: Array<Record<string, unknown>>;
+  }>;
+  pools: Array<{
+    node_id: string;
+    node_name: string;
+    enabled: boolean;
+    bind_fallback: boolean;
+    chain: Array<{
+      profile_id: string;
+      name: string;
+      model: string;
+      format: string;
+      priority: number;
+      active: boolean;
+      excluded: boolean;
+      state: 'ok' | 'degraded' | 'tripped' | string;
+      fails: number;
+      trips: number;
+      cooldown_secs?: number;
+      last_error?: string;
+    }>;
+  }>;
+}
+
 export interface ClusterSummary {
   snapshots: Array<{
     node_id: string;
@@ -155,12 +262,18 @@ export interface ClusterSummary {
     finding_stats: Record<string, unknown>;
     task_count: number;
     finding_count: number;
+    pending_intercepts_count?: number;
     sync_error: string;
   }>;
   totals: {
     nodes_synced: number;
     tasks: number;
     findings: number;
+    deduped_findings?: number;
+    pending_intercepts?: number;
+    total_tokens?: number;
+    cost_eur?: number;
+    tripped_providers?: number;
     severity: {
       critical: number;
       high: number;
@@ -169,8 +282,10 @@ export interface ClusterSummary {
       info: number;
     };
   };
+  auto_sync?: AutoSyncStatus | null;
   tasks: Array<Record<string, unknown>>;
   findings: Array<Record<string, unknown>>;
+  deduped_findings?: Array<Record<string, unknown>>;
 }
 
 export type JobStreamEvent =

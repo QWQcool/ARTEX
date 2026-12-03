@@ -6,6 +6,7 @@ import { loadOrCreateMasterKey } from './crypto.js';
 import { FleetDB } from './db.js';
 import { FleetOrchestrator } from './deployer.js';
 import { createApiApp } from './routes.js';
+import { AutoSyncScheduler } from './scheduler.js';
 import { TunnelManager } from './tunnel.js';
 
 function main(): void {
@@ -19,6 +20,7 @@ function main(): void {
   const tunnels = new TunnelManager(db);
   const artexClient = new ArtexClient(db, tunnels);
   const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+  const scheduler = new AutoSyncScheduler(db, orchestrator);
 
   const app = createApiApp({
     config,
@@ -27,6 +29,7 @@ function main(): void {
     tunnels,
     artexClient,
     orchestrator,
+    scheduler,
   });
 
   const server = app.listen(config.port, config.host, () => {
@@ -36,10 +39,12 @@ function main(): void {
     if (config.adminPassword) {
       console.log('[ArtexFleet] Panel admin password gate: ENABLED');
     }
+    scheduler.start();
   });
 
   const shutdown = () => {
     console.log('\n[ArtexFleet] Shutting down...');
+    scheduler.stop();
     tunnels.closeAll();
     server.close(() => {
       db.close();
