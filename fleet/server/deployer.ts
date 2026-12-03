@@ -13,6 +13,7 @@ import {
   composeArgs,
   extractSetupToken,
   renderArtexEnv,
+  renderBackupArchiveCommand,
   renderDockerInstallScript,
   renderImageComposeYaml,
   renderSelinuxOverlayYaml,
@@ -922,13 +923,7 @@ export class FleetOrchestrator {
 
           this.log(jobId, node.id, '[backup] 打包 postgres.sql + keys/ + data/ + skills/ + .env...');
           await conn.execChecked(
-            `cd ${shellQuote(deployDir)} && \
-             ITEMS="" && \
-             for d in data keys skills .env docker-compose.yml docker-compose.selinux.yml; do \
-               [ -e "$d" ] && ITEMS="$ITEMS $d"; \
-             done && \
-             tar -czf ${shellQuote(remoteArchive)} -C ${shellQuote(remoteStage)} postgres.sql -C ${shellQuote(deployDir)} $ITEMS && \
-             chmod 644 ${shellQuote(remoteArchive)}`,
+            renderBackupArchiveCommand(deployDir, remoteStage, remoteArchive),
             execOpts(300000),
           );
 

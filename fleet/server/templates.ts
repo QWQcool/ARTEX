@@ -1,3 +1,4 @@
+import { shellQuote } from './ssh.js';
 import type { NodeInput } from './types.js';
 
 export interface BulkParseError {
@@ -436,4 +437,24 @@ export function extractSetupToken(logs: string): string | null {
     lastMatch = m[1];
   }
   return lastMatch;
+}
+
+export function renderBackupArchiveCommand(
+  deployDir: string,
+  remoteStage: string,
+  remoteArchive: string,
+): string {
+  const deployQ = shellQuote(deployDir);
+  const stageQ = shellQuote(remoteStage);
+  const archiveQ = shellQuote(remoteArchive);
+  return [
+    'set -e',
+    `cd ${deployQ}`,
+    'ITEMS="postgres.sql"',
+    'for d in data keys skills .env docker-compose.yml docker-compose.selinux.yml; do',
+    `  if [ -e "$d" ]; then cp -a "$d" ${stageQ}/; ITEMS="$ITEMS $d"; fi`,
+    'done',
+    `tar -czf ${archiveQ} -C ${stageQ} $ITEMS`,
+    `chmod 644 ${archiveQ}`,
+  ].join('\n');
 }

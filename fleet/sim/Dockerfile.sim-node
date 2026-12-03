@@ -1,6 +1,6 @@
 FROM docker:27-dind
 
-RUN apk add --no-cache \
+RUN apk add --no-cache --upgrade \
       openssh \
       bash \
       curl \
@@ -8,7 +8,9 @@ RUN apk add --no-cache \
       sudo \
       shadow \
       ca-certificates \
-      iproute2 \
+      iproute2
+
+RUN set -eu \
     && echo 'root:artexsim123' | chpasswd \
     && useradd -m -s /bin/bash ops \
     && echo 'ops:artexsim123' | chpasswd \
@@ -17,8 +19,8 @@ RUN apk add --no-cache \
     && sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config \
     && sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config \
     && sed -i 's/^#*AllowTcpForwarding.*/AllowTcpForwarding yes/' /etc/ssh/sshd_config \
-    && grep -q '^AllowTcpForwarding' /etc/ssh/sshd_config || echo 'AllowTcpForwarding yes' >> /etc/ssh/sshd_config \
-    && grep -q '^GatewayPorts' /etc/ssh/sshd_config || echo 'GatewayPorts no' >> /etc/ssh/sshd_config
+    && if ! grep -q '^AllowTcpForwarding' /etc/ssh/sshd_config; then echo 'AllowTcpForwarding yes' >> /etc/ssh/sshd_config; fi \
+    && if ! grep -q '^GatewayPorts' /etc/ssh/sshd_config; then echo 'GatewayPorts no' >> /etc/ssh/sshd_config; fi
 
 COPY entrypoint.sh /usr/local/bin/sim-entrypoint.sh
 RUN chmod +x /usr/local/bin/sim-entrypoint.sh

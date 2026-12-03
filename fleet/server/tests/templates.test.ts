@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   composeArgs,
   extractSetupToken,
   parseBulkNodesText,
   renderArtexEnv,
+  renderBackupArchiveCommand,
   renderImageComposeYaml,
 } from '../templates.js';
 
@@ -88,4 +92,28 @@ test('extractSetupToken strips ANSI and picks latest token', () => {
   ].join('\r\n');
   assert.equal(extractSetupToken(logs), '99998888777766665555444433332222');
   assert.equal(extractSetupToken('no token here'), null);
+});
+
+test('Dockerfile.sim-node uses apk --upgrade and avoids masking apk errors with ungrouped ||', () => {
+  const dockerfilePath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../../../sim/Dockerfile.sim-node',
+  );
+  const dockerfile = fs.readFileSync(dockerfilePath, 'utf8');
+  assert.ok(dockerfile.includes('apk add --no-cache --upgrade'));
+  assert.doesNotMatch(dockerfile, /&&\s*grep\s+-q[^\n]*\|\|\s*echo/);
+});
+
+test('renderBackupArchiveCommand uses if-guard and single -C for BusyBox tar compatibility', () => {
+  const cmd = renderBackupArchiveCommand('/opt/artex', '/tmp/stage dir', '/tmp/out.tar.gz');
+  const lines = cmd.split('\n');
+  assert.equal(lines[0], 'set -e');
+  assert.ok(cmd.includes('ITEMS="postgres.sql"'));
+  assert.ok(cmd.includes("if [ -e \"$d\" ]; then cp -a \"$d\" '/tmp/stage dir'/; ITEMS=\"$ITEMS $d\"; fi"));
+  assert.doesNotMatch(cmd, /\[ -e "\$d" \]\s*&&/);
+  const tarLine = lines.find((l) => l.startsWith('tar -czf '));
+  assert.ok(tarLine, 'Missing tar -czf line');
+  assert.equal((tarLine.match(/(?:^|\s)-C(?:\s|$)/g) || []).length, 1);
+  assert.ok(tarLine.includes("-C '/tmp/stage dir' $ITEMS"));
+  assert.ok(cmd.includes("chmod 644 '/tmp/out.tar.gz'"));
 });

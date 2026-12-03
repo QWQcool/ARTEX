@@ -3,7 +3,7 @@ import type { TunnelManager } from './tunnel.js';
 import type { LLMTemplatePublic, NodePublic } from './types.js';
 
 export interface ArtexProfileDTO {
-  id: number;
+  id: number | string;
   name: string;
   format: string;
   base_url?: string;
@@ -14,6 +14,32 @@ export interface ArtexProfileDTO {
   streaming?: boolean;
   context_window_k?: number;
   max_tokens?: number;
+}
+
+export function buildSaveLLMProfilePayload(
+  template: LLMTemplatePublic & { api_key: string },
+  existingId?: number | string,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    name: template.name,
+    format: template.format,
+    base_url: template.base_url,
+    proxy: template.proxy,
+    model: template.model,
+    api_key: template.api_key,
+    is_default: template.is_default,
+    priority: template.priority,
+    streaming: template.streaming,
+    context_window_k: template.context_window_k,
+    max_tokens: template.max_tokens,
+  };
+  if (existingId !== undefined && existingId !== null && String(existingId).trim() !== '') {
+    const numericId = typeof existingId === 'number' ? existingId : Number(String(existingId).trim());
+    if (Number.isSafeInteger(numericId) && numericId > 0) {
+      payload.id = numericId;
+    }
+  }
+  return payload;
 }
 
 export class ArtexClient {
@@ -163,25 +189,10 @@ export class ArtexClient {
   async saveLLMProfile(
     node: NodePublic,
     template: LLMTemplatePublic & { api_key: string },
-    existingId?: number,
+    existingId?: number | string,
   ): Promise<void> {
     const token = await this.ensureJWT(node);
-    const payload: Record<string, unknown> = {
-      name: template.name,
-      format: template.format,
-      base_url: template.base_url,
-      proxy: template.proxy,
-      model: template.model,
-      api_key: template.api_key,
-      is_default: template.is_default,
-      priority: template.priority,
-      streaming: template.streaming,
-      context_window_k: template.context_window_k,
-      max_tokens: template.max_tokens,
-    };
-    if (existingId && existingId > 0) {
-      payload.id = existingId;
-    }
+    const payload = buildSaveLLMProfilePayload(template, existingId);
 
     const { status, data } = await this.request<{ error?: string }>(
       node,
