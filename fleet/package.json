@@ -1,0 +1,31 @@
+{
+  "name": "artex-fleet",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone batch deployment and fleet management console for distributed ARTEX servers",
+  "scripts": {
+    "dev": "node -e \"import('node:child_process').then(({spawn})=>{const s=spawn('npm',['run','dev:server'],{stdio:'inherit',shell:true});const w=spawn('npm',['run','dev:web'],{stdio:'inherit',shell:true});process.on('SIGINT',()=>{s.kill();w.kill();process.exit(0);});})\"",
+    "dev:server": "tsx watch server/index.ts",
+    "dev:web": "npm --prefix web run dev",
+    "build": "npm run build:server && npm run build:web",
+    "build:server": "tsc -p tsconfig.json",
+    "build:web": "npm --prefix web run build",
+    "start": "node dist/server/index.js",
+    "test": "npm run build:server && node --test dist/server/tests/*.test.js",
+    "sim:up": "docker compose -f sim/docker-compose.sim.yml up -d --build",
+    "sim:down": "docker compose -f sim/docker-compose.sim.yml down",
+    "sim:seed": "node sim/seed-sim-nodes.mjs"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "ssh2": "^1.16.0"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^24.0.0",
+    "@types/ssh2": "^1.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

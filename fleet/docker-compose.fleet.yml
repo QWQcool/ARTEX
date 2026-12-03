@@ -1,0 +1,22 @@
+services:
+  artex-fleet:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: artex-fleet:local
+    ports:
+      - "${FLEET_BIND_ADDR:-127.0.0.1}:${FLEET_PORT:-9090}:9090"
+    environment:
+      FLEET_HOST: "0.0.0.0"
+      FLEET_PORT: "9090"
+      FLEET_DATA_DIR: /app/data
+      FLEET_DEFAULT_SKILLS_DIR: /app/skills
+      FLEET_ADMIN_PASSWORD: ${FLEET_ADMIN_PASSWORD:-}
+      FLEET_MASTER_KEY: ${FLEET_MASTER_KEY:-}
+      FLEET_DEFAULT_IMAGE_PREFIX: ${FLEET_DEFAULT_IMAGE_PREFIX:-ghcr.io/qwqcool/artex}
+      FLEET_DEFAULT_GIT_REPO: ${FLEET_DEFAULT_GIT_REPO:-https://github.com/QWQcool/ARTEX.git}
+      FLEET_DEFAULT_GIT_BRANCH: ${FLEET_DEFAULT_GIT_BRANCH:-main}
+    volumes:
+      - ./data:/app/data
+      - ../skills:/app/skills:ro
+    restart: unless-stopped

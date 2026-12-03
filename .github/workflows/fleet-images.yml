@@ -1,0 +1,98 @@
+name: Build & Publish Fleet GHCR Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag to publish (e.g. latest or v0.7.1-fleet)"
+        required: false
+        default: "latest"
+      platforms:
+        description: "Target platforms (linux/amd64 or linux/amd64,linux/arm64)"
+        required: false
+        default: "linux/amd64"
+  push:
+    tags:
+      - "fleet-*"
+
+jobs:
+  resolve-meta:
+    runs-on: ubuntu-latest
+    outputs:
+      owner_lc: ${{ steps.meta.outputs.owner_lc }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - id: meta
+        run: |
+          echo "owner_lc=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag || 'latest' }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-panel:
+    needs: resolve-meta
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ github.event.inputs.platforms || 'linux/amd64' }}
+          push: true
+          tags: |
+            ghcr.io/${{ needs.resolve-meta.outputs.owner_lc }}/artex:${{ needs.resolve-meta.outputs.tag }}
+            ghcr.io/${{ needs.resolve-meta.outputs.owner_lc }}/artex:latest
+          build-args: |
+            ARTEX_VERSION=${{ needs.resolve-meta.outputs.tag }}
+            ARTEX_REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  build-sandbox:
+    needs: resolve-meta
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - { name: runner, dockerfile: Dockerfile.runner }
+          - { name: worker, dockerfile: Dockerfile.worker }
+          - { name: egress-proxy, dockerfile: Dockerfile.egress-proxy }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ github.event.inputs.platforms || 'linux/amd64' }}
+          push: true
+          tags: |
+            ghcr.io/${{ needs.resolve-meta.outputs.owner_lc }}/artex-${{ matrix.name }}:${{ needs.resolve-meta.outputs.tag }}
+            ghcr.io/${{ needs.resolve-meta.outputs.owner_lc }}/artex-${{ matrix.name }}:latest
+          build-args: |
+            ARTEX_VERSION=${{ needs.resolve-meta.outputs.tag }}
+            ARTEX_REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

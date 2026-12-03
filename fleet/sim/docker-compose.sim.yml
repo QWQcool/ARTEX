@@ -1,0 +1,41 @@
+services:
+  sim-node-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.sim-node
+    hostname: sim-node-1
+    privileged: true
+    ports:
+      - "127.0.0.1:2221:22"
+    volumes:
+      - sim1-docker:/var/lib/docker
+    restart: unless-stopped
+
+  sim-node-2:
+    build:
+      context: .
+      dockerfile: Dockerfile.sim-node
+    hostname: sim-node-2
+    privileged: true
+    ports:
+      - "127.0.0.1:2222:22"
+    volumes:
+      - sim2-docker:/var/lib/docker
+    restart: unless-stopped
+
+  sim-node-3:
+    build:
+      context: .
+      dockerfile: Dockerfile.sim-node
+    hostname: sim-node-3
+    privileged: true
+    ports:
+      - "127.0.0.1:2223:22"
+    volumes:
+      - sim3-docker:/var/lib/docker
+    restart: unless-stopped
+
+volumes:
+  sim1-docker:
+  sim2-docker:
+  sim3-docker:

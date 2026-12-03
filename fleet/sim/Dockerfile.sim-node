@@ -1,0 +1,27 @@
+FROM docker:27-dind
+
+RUN apk add --no-cache \
+      openssh \
+      bash \
+      curl \
+      git \
+      sudo \
+      shadow \
+      ca-certificates \
+      iproute2 \
+    && echo 'root:artexsim123' | chpasswd \
+    && useradd -m -s /bin/bash ops \
+    && echo 'ops:artexsim123' | chpasswd \
+    && echo 'ops ALL=(ALL) ALL' > /etc/sudoers.d/ops \
+    && chmod 0440 /etc/sudoers.d/ops \
+    && sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config \
+    && sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config \
+    && sed -i 's/^#*AllowTcpForwarding.*/AllowTcpForwarding yes/' /etc/ssh/sshd_config \
+    && grep -q '^AllowTcpForwarding' /etc/ssh/sshd_config || echo 'AllowTcpForwarding yes' >> /etc/ssh/sshd_config \
+    && grep -q '^GatewayPorts' /etc/ssh/sshd_config || echo 'GatewayPorts no' >> /etc/ssh/sshd_config
+
+COPY entrypoint.sh /usr/local/bin/sim-entrypoint.sh
+RUN chmod +x /usr/local/bin/sim-entrypoint.sh
+
+EXPOSE 22
+ENTRYPOINT ["/usr/local/bin/sim-entrypoint.sh"]
