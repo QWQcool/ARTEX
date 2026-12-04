@@ -80,6 +80,7 @@ test('renderImageComposeYaml includes all 4 ARTEX images and build-only profile'
   assert.ok(yaml.includes('image: ghcr.io/qwqcool/artex-egress-proxy:${ARTEX_IMAGE_TAG:-v1.0.0}'));
   assert.ok(yaml.includes('profiles: ["build-only"]'));
   assert.ok(yaml.includes('POSTGRES_HOST_AUTH_METHOD: scram-sha-256'));
+  assert.ok(yaml.includes('ARTEX_TASK_DNS: ${ARTEX_TASK_DNS:-}'));
 
   assert.equal(composeArgs(false), '-f docker-compose.yml');
   assert.equal(composeArgs(true), '-f docker-compose.yml -f docker-compose.selinux.yml');

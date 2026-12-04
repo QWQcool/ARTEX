@@ -319,7 +319,7 @@ export const CommandCenterPage: React.FC<CommandCenterPageProps> = ({
                                 p._node_id,
                                 p.task_id
                                   ? `/function/tasks/detail/?id=${encodeURIComponent(String(p.task_id))}&tab=intercept`
-                                  : '/function/intercept/',
+                                  : '/system/intercept/approvals/',
                               )
                             }
                             className={`px-2.5 py-1.5 text-xs flex items-center gap-1 ${BTN_SECONDARY}`}

@@ -38,8 +38,8 @@ export const NodeConsoleWorkspace: React.FC<NodeConsoleWorkspaceProps> = ({
       : []),
     { label: '任务列表', path: '/function/tasks/' },
     { label: '漏洞发现', path: '/function/findings/' },
-    { label: '拦截审批', path: '/function/intercept/' },
-    { label: 'LLM 与配置', path: '/function/llm/' },
+    { label: '拦截审批', path: '/system/intercept/approvals/' },
+    { label: 'LLM 与配置', path: '/system/llm/' },
   ];
 
   return (
