@@ -264,7 +264,8 @@ export class ArtexClient {
     if (node.access_mode === 'direct') {
       const explicit = (node.artex_url || '').trim().replace(/\/+$/, '');
       if (explicit) return explicit;
-      return `http://${node.host}:${node.artex_port}`;
+      const host = node.host.includes(':') && !node.host.startsWith('[') ? `[${node.host}]` : node.host;
+      return `http://${host}:${node.artex_port}`;
     }
     const info = await this.tunnels.ensureTunnel(node.id);
     return info.url;
@@ -487,7 +488,7 @@ export class ArtexClient {
     };
   }
 
-  async getLLMRecordDetail(node: NodePublic, recordId: number): Promise<TaskLLMRecordItem> {
+  async getLLMRecordDetail(node: NodePublic, recordId: number): Promise<TaskLLMRecordItem | null> {
     const token = await this.ensureJWT(node);
     const { status, data } = await this.request<TaskLLMRecordItem & { error?: string }>(
       node,
@@ -495,6 +496,7 @@ export class ArtexClient {
       `/api/llm/records/${recordId}`,
       { token, timeoutMs: 25000 },
     );
+    if (status === 404) return null;
     if (status !== 200) {
       throw new Error(`GET /api/llm/records/${recordId} 失败 (${status}): ${data?.error || ''}`);
     }

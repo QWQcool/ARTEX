@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Cpu,
@@ -100,15 +100,17 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
     }
   }, []);
 
+  const taskRequest = useRef(0);
   const loadTaskLLMs = useCallback(async () => {
+    const request = ++taskRequest.current;
     setLoadingTasks(true);
     try {
       const res = await apiFetch<{ tasks: ClusterTaskLLMRow[] }>('/api/cluster/task-llm');
-      setTaskRows(res.tasks || []);
+      if (request === taskRequest.current) setTaskRows(res.tasks || []);
     } catch {
       // ignore initial empty state
     } finally {
-      setLoadingTasks(false);
+      if (request === taskRequest.current) setLoadingTasks(false);
     }
   }, []);
 

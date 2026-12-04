@@ -8,6 +8,7 @@ import { normalizeHeartbeatSeconds, normalizeTargetGatePair, type FleetDB } from
 import { hydrateLazyActivityDetails, runWithConcurrency, type FleetOrchestrator } from './deployer.js';
 import {
   buildMultiGroupDispatchPlan,
+  csvEscape,
   deduplicateFindings,
   extractCredentialsAndKeys,
   extractImportantHighlights,
@@ -47,7 +48,6 @@ import {
   renderArtexNginxConfig,
   renderImageComposeYaml,
   renderSelinuxOverlayYaml,
-  sanitizeNginxSuffix,
 } from './templates.js';
 import type { TunnelManager } from './tunnel.js';
 import type {
@@ -60,6 +60,7 @@ import type {
   DeployParams,
   FileBatchDedupSummary,
   FileDispatchBatchConfig,
+  FileDispatchBatchRecord,
   FileDispatchBatchStatus,
   FleetSettingsPatch,
   GatewayProtocol,
@@ -144,12 +145,34 @@ function verifyPanelToken(token: string, secret: string): boolean {
   }
 }
 
-function csvEscape(v: unknown): string {
-  const s = v === null || v === undefined ? '' : String(v);
-  if (/[",\n\r]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`;
+function matchesTask(value: unknown, taskId: string): boolean {
+  return taskId.trim() !== '' && (typeof value === 'string' || Number.isSafeInteger(value)) && String(value) === taskId;
+}
+
+function parseTaskModelSelection(body: {
+  llm_template_ids?: string[];
+  llm_profile_ids?: Array<number | string>;
+  active_llm_profile_id?: number | string | null;
+  llm_rotate?: boolean;
+}) {
+  const templates = body.llm_template_ids ?? [];
+  const profiles = body.llm_profile_ids ?? [];
+  const validId = (id: unknown) => (typeof id === 'number' || typeof id === 'string') &&
+    /^[1-9]\d*$/.test(String(id)) && Number.isSafeInteger(Number(id));
+  // An explicit empty chain restores the default pool. Malformed requests must not reset a task.
+  if ((!Array.isArray(body.llm_template_ids) && !Array.isArray(body.llm_profile_ids)) ||
+      !Array.isArray(templates) || !Array.isArray(profiles) || (templates.length && profiles.length) ||
+      templates.some((id) => typeof id !== 'string' || !id.trim()) ||
+      !profiles.every(validId) ||
+      (body.active_llm_profile_id != null && !validId(body.active_llm_profile_id)) ||
+      (body.llm_rotate !== undefined && typeof body.llm_rotate !== 'boolean')) {
+    return null;
   }
-  return s;
+  return {
+    templateIds: [...new Set(templates.map((id) => id.trim()))],
+    profileIds: [...new Set(profiles.map(Number))],
+    activeId: body.active_llm_profile_id == null ? undefined : Number(body.active_llm_profile_id),
+  };
 }
 
 export interface RouterDeps {
@@ -230,7 +253,14 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
       const reqPath = req.path;
       const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
-      const targetBasePath = nodeProxies.getTargetBasePath(proxiedNodeId);
+      let targetBasePath = nodeProxies.getTargetBasePath(proxiedNodeId);
+      if (targetBasePath === undefined) {
+        // Signed proxy cookies survive a Fleet restart, while the target cache does not.
+        const node = db.getNode(proxiedNodeId);
+        const direct = node?.access_mode === 'direct' && node.artex_url;
+        const normalized = direct && normalizeArtexBaseUrl(direct);
+        targetBasePath = normalized && normalized.ok ? normalized.basePath : '';
+      }
       const matchesTargetPrefix =
         Boolean(targetBasePath) &&
         (reqPath === targetBasePath || reqPath.startsWith(`${targetBasePath}/`));
@@ -239,7 +269,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
         : reqPath;
 
       if (effectiveReqPath === '/' && secFetchDest === 'iframe') {
-        res.redirect(302, '/function/tasks/');
+        res.redirect(302, '/function/tasks/' + req.url.slice(reqPath.length));
         return;
       }
 
@@ -420,7 +450,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       return;
     }
 
-    const created = parsed.items.map((item) => db.createNode(item));
+    const created = db.withWriteTransaction(() => parsed.items.map((item) => db.createNode(item)));
     res.status(201).json({ created, errors: parsed.errors });
   });
 
@@ -434,10 +464,18 @@ export function createApiApp(deps: RouterDeps): express.Express {
       }
       patch.artex_url = norm.url;
     }
+    const previous = db.getNode(req.params.id);
     const updated = db.updateNode(req.params.id, patch);
     if (!updated) {
       res.status(404).json({ error: '节点不存在' });
       return;
+    }
+    const tunnelChanged = previous?.host !== updated.host || previous.ssh_port !== updated.ssh_port ||
+      previous.ssh_user !== updated.ssh_user || previous.artex_port !== updated.artex_port ||
+      previous.access_mode !== updated.access_mode;
+    if (tunnelChanged) tunnels.closeTunnel(req.params.id);
+    if (tunnelChanged || previous?.artex_url !== updated.artex_url || patch.artex_password !== undefined) {
+      nodeProxies?.closeProxy(req.params.id);
     }
     res.json({ node: updated });
   });
@@ -689,13 +727,19 @@ export function createApiApp(deps: RouterDeps): express.Express {
         ? renderImageComposeYaml({ imagePrefix, imageTag })
         : `# 源码模式将克隆 ${body.git_repo || config.defaultGitRepo} (${body.git_branch || config.defaultGitBranch})\n# 并使用仓库内置的 docker-compose.yml 本地构建 4 个镜像`;
 
-    const nginxPreview = body.expose_nginx_random_path
-      ? renderArtexNginxConfig({
-          suffix: sanitizeNginxSuffix(body.nginx_path_prefix) || 'a1b2c3d4e5f6g7',
+    let nginxPreview = '';
+    if (body.expose_nginx_random_path) {
+      try {
+        nginxPreview = renderArtexNginxConfig({
+          suffix: body.nginx_path_prefix?.trim() || 'a1b2c3d4e5f6g7',
           artexPort: body.artex_port ?? 8787,
-          nginxPort: body.nginx_port ?? 80,
-        })
-      : '';
+          nginxPort: body.nginx_port,
+        });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+        return;
+      }
+    }
 
     res.json({
       env_preview: envPreview,
@@ -1311,7 +1355,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
     parseScopeFromFile: boolean;
     dedupTargets: boolean;
     maxPendingQueue?: number;
-  }) => {
+  }, generatedFiles: string[]) => {
     const itemsInput: Array<{
       attachment_id: string;
       file_name: string;
@@ -1338,10 +1382,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
       if (opts.dedupTargets && buf) {
         const canonicalRes = extractCanonicalTargetsFromBuffer(att.original_name, buf, opts.scopeMode);
         if (canonicalRes.parsed && canonicalRes.targets.length > 0) {
-          dedupSummary.original_targets += canonicalRes.targets.length;
+          dedupSummary.original_targets += canonicalRes.rawCount;
           const existingSet = db.findExistingAssetTargets(canonicalRes.targets.map((t) => t.key));
           const fresh: CanonicalAssetTarget[] = [];
-          let dupCount = 0;
+          let dupCount = canonicalRes.rawCount - canonicalRes.targets.length;
           for (const t of canonicalRes.targets) {
             if (existingSet.has(t.key) || batchSeenKeys.has(t.key)) {
               dupCount++;
@@ -1362,13 +1406,14 @@ export function createApiApp(deps: RouterDeps): express.Express {
             const generated = buildDeduplicatedAssetFile(att.original_name, fresh);
             const newId = crypto.randomUUID();
             const dir = path.join(config.attachmentsDir, newId);
-            fs.mkdirSync(dir, { recursive: true });
+            fs.mkdirSync(dir);
             const targetPath = path.join(dir, sanitizeFilename(generated.fileName));
+            generatedFiles.push(targetPath);
             fs.writeFileSync(targetPath, generated.buffer);
             const sha256 = crypto.createHash('sha256').update(generated.buffer).digest('hex');
             const dedupAtt = db.addAttachment({
               id: newId,
-              template_id: att.template_id,
+              template_id: '',
               original_name: generated.fileName,
               stored_path: targetPath,
               mime_type: generated.mimeType,
@@ -1419,16 +1464,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       });
     }
 
-    const cap = opts.maxPendingQueue ? Math.floor(opts.maxPendingQueue) : 0;
-    if (cap > 0 && itemsInput.length > 0) {
-      const currentPending = db.countPendingFileDispatchItems();
-      if (currentPending + itemsInput.length > cap) {
-        const remainingSlots = Math.max(0, cap - currentPending);
-        throw new Error(
-          `待发缓冲队列上限为 ${cap} 份（当前排队 ${currentPending} 份，还可入队 ${remainingSlots} 份）`,
-        );
-      }
-    }
+    if (itemsInput.length) db.checkFileQueueCapacity(itemsInput.length, opts.maxPendingQueue);
 
     return { itemsInput, dedupSummary };
   };
@@ -1471,6 +1507,31 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
   };
 
+  const enqueueFiles = (
+    options: Parameters<typeof prepareFileBatchItemsWithDedup>[0],
+    save: (items: ReturnType<typeof prepareFileBatchItemsWithDedup>['itemsInput']) => FileDispatchBatchRecord,
+  ) => {
+    const generatedFiles: string[] = [];
+    try {
+      return db.withWriteTransaction(() => {
+        const { itemsInput, dedupSummary } = prepareFileBatchItemsWithDedup(options, generatedFiles);
+        if (!itemsInput.length) return { batch: null, dedupSummary };
+        const batch = save(itemsInput);
+        if (options.dedupTargets) {
+          commitRecordedTargetsForBatch(batch.items.slice(-itemsInput.length), batch.id, itemsInput);
+        }
+        return { batch, dedupSummary };
+      });
+    } catch (err) {
+      // Only these newly created UUID directories belong to the rolled-back transaction.
+      for (const file of generatedFiles) {
+        fs.rmSync(file, { force: true });
+        fs.rmdirSync(path.dirname(file));
+      }
+      throw err;
+    }
+  };
+
   app.post('/api/dispatch/attachments/inspect', (req, res) => {
     try {
       const attachmentIds = Array.isArray(req.body?.attachment_ids)
@@ -1502,7 +1563,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
           if (canon.parsed && canon.targets.length > 0) {
             const existingSet = db.findExistingAssetTargets(canon.targets.map((t) => t.key));
             let newCount = 0;
-            let dupCount = 0;
+            let dupCount = canon.rawCount - canon.targets.length;
             const dupSamples: string[] = [];
             for (const t of canon.targets) {
               if (existingSet.has(t.key) || batchSeen.has(t.key)) {
@@ -1513,7 +1574,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
                 newCount++;
               }
             }
-            baseRes.total_targets = canon.targets.length;
+            baseRes.total_targets = canon.rawCount;
             baseRes.new_targets_count = newCount;
             baseRes.duplicate_targets_count = dupCount;
             baseRes.duplicate_samples = dupSamples;
@@ -1607,20 +1668,23 @@ export function createApiApp(deps: RouterDeps): express.Express {
       };
 
       const dedupTargets = Boolean(body.dedup_targets);
-      const maxPendingQueue =
-        typeof body.max_pending_queue === 'number' && body.max_pending_queue > 0
-          ? Math.floor(body.max_pending_queue)
-          : 0;
-
-      const { itemsInput, dedupSummary } = prepareFileBatchItemsWithDedup({
+      const { batch, dedupSummary } = enqueueFiles({
         attIds,
         scopeMode: configBatch.scope_mode,
         parseScopeFromFile: configBatch.parse_scope_from_file,
         dedupTargets,
-        maxPendingQueue,
-      });
+        maxPendingQueue: body.max_pending_queue,
+      }, (items) => db.createFileDispatchBatch({
+        label: body.label?.trim() || `${tpl?.name || '附件清单'} (${items.length} 个文件)`,
+        template_id: tpl?.id || body.template_id || '',
+        template_name: body.template_name || tpl?.name || '',
+        config: configBatch,
+        paused_as_idle: Boolean(body.paused_as_idle),
+        auto_watch: Boolean(body.auto_watch),
+        items,
+      }));
 
-      if (itemsInput.length === 0) {
+      if (!batch) {
         if (dedupTargets && dedupSummary.skipped_files.length > 0) {
           res.status(400).json({
             error: '所选附件中的目标已全部历史去重跳过，无新增可派发目标',
@@ -1632,24 +1696,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
         return;
       }
 
-      const batch = db.createFileDispatchBatch({
-        label: body.label?.trim() || `${tpl?.name || '附件清单'} (${itemsInput.length} 个文件)`,
-        template_id: tpl?.id || body.template_id || '',
-        template_name: body.template_name || tpl?.name || '',
-        config: configBatch,
-        paused_as_idle: Boolean(body.paused_as_idle),
-        auto_watch: Boolean(body.auto_watch),
-        items: itemsInput,
-      });
-
-      if (dedupTargets) {
-        commitRecordedTargetsForBatch(batch.items, batch.id, itemsInput);
-      }
-
       db.addLog({
         level: 'info',
         category: 'dispatch',
-        title: `创建 1:1 附件分发批次「${batch.label}」(${itemsInput.length} 个文件)`,
+        title: `创建 1:1 附件分发批次「${batch.label}」(${batch.items.length} 个文件)`,
         detail: `auto_watch=${batch.auto_watch ? '开' : '关'} · paused_as_idle=${batch.paused_as_idle ? '开' : '关'}${
           dedupTargets ? ` · dedup=开(新:${dedupSummary.new_targets}/跳过:${dedupSummary.skipped_targets})` : ''
         }`,
@@ -1695,20 +1745,19 @@ export function createApiApp(deps: RouterDeps): express.Express {
       }
 
       const dedupTargets = body.dedup_targets !== undefined ? Boolean(body.dedup_targets) : true;
-      const maxPendingQueue =
-        typeof body.max_pending_queue === 'number' && body.max_pending_queue > 0
-          ? Math.floor(body.max_pending_queue)
-          : 0;
-
-      const { itemsInput, dedupSummary } = prepareFileBatchItemsWithDedup({
+      const { batch: updatedBatch, dedupSummary } = enqueueFiles({
         attIds,
         scopeMode: existingBatch.config.scope_mode,
         parseScopeFromFile: existingBatch.config.parse_scope_from_file,
         dedupTargets,
-        maxPendingQueue,
+        maxPendingQueue: body.max_pending_queue,
+      }, (items) => {
+        const updated = db.appendFileDispatchItems(existingBatch.id, items);
+        if (!updated) throw new Error('文件分发批次不存在');
+        return updated;
       });
 
-      if (itemsInput.length === 0) {
+      if (!updatedBatch) {
         if (dedupTargets && dedupSummary.skipped_files.length > 0) {
           res.status(400).json({
             error: '追加附件中的目标已全部历史去重跳过，无新增可入队目标',
@@ -1720,17 +1769,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
         return;
       }
 
-      const beforeIds = new Set(existingBatch.items.map((i) => i.id));
-      const updatedBatch = db.appendFileDispatchItems(existingBatch.id, itemsInput)!;
-      if (dedupTargets) {
-        const addedItems = updatedBatch.items.filter((i) => !beforeIds.has(i.id));
-        commitRecordedTargetsForBatch(addedItems, updatedBatch.id, itemsInput);
-      }
-
       db.addLog({
         level: 'info',
         category: 'dispatch',
-        title: `向队列「${updatedBatch.label || updatedBatch.id.slice(0, 8)}」追加 ${itemsInput.length} 个文件`,
+        title: `向队列「${updatedBatch.label || updatedBatch.id.slice(0, 8)}」追加 ${updatedBatch.items.length - existingBatch.items.length} 个文件`,
         detail: dedupTargets
           ? `新目标 ${dedupSummary.new_targets} 条 · 去重跳过 ${dedupSummary.skipped_targets} 条`
           : '',
@@ -1773,7 +1815,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   app.get('/api/dispatch/asset-pool/export', (req, res) => {
     const format = String(req.query.format || 'xlsx').toLowerCase() === 'csv' ? 'csv' : 'xlsx';
-    const items = db.listAllAssetTargets(10000);
+    const items = db.listAllAssetTargets();
     const headers = ['target', 'scope_kind', 'source_file', 'batch_id', 'first_seen_at'];
     const rows = items.map((it) => [
       it.display_value,
@@ -1791,7 +1833,13 @@ export function createApiApp(deps: RouterDeps): express.Express {
       return;
     }
 
-    const buf = buildSimpleXlsxBuffer('AuthorizedAssets', headers, rows);
+    let buf: Buffer;
+    try {
+      buf = buildSimpleXlsxBuffer('AuthorizedAssets', headers, rows);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
     res.setHeader(
       'Content-Type',
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -1862,6 +1910,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
   app.delete('/api/dispatch/file-batches/:id', (req, res) => {
     const ok = db.deleteFileDispatchBatch(req.params.id);
     if (!ok) {
+      if (db.getFileDispatchBatch(req.params.id)) {
+        res.status(409).json({ error: '批次正在分发，请等待当前分发完成' });
+        return;
+      }
       res.status(404).json({ error: '文件分发批次不存在' });
       return;
     }
@@ -2541,9 +2593,29 @@ export function createApiApp(deps: RouterDeps): express.Express {
   });
 
   // ── Centralized Agent Sessions & Broadcast ────────────────────────────────
+  app.use('/api/sessions', (req, res, next) => {
+    for (const key of ['node_id', 'task_id']) {
+      const value = req.query[key];
+      if (value !== undefined && (typeof value !== 'string' || !value.trim())) {
+        res.status(400).json({ error: `无效的 ${key}` });
+        return;
+      }
+    }
+    next();
+  });
+
+  app.param('taskId', (_req, res, next, id: string) => {
+    if (!id.trim() || id !== id.trim() || ['.', '..', 'active'].includes(id)) {
+      res.status(400).json({ error: '请指定具体的任务 ID' });
+      return;
+    }
+    next();
+  });
+
   app.get('/api/sessions/index', (req, res) => {
     const nodeId = typeof req.query.node_id === 'string' ? req.query.node_id : undefined;
-    res.json({ sessions: db.listSessionIndex({ nodeId }) });
+    const taskId = typeof req.query.task_id === 'string' ? req.query.task_id : undefined;
+    res.json({ sessions: db.listSessionIndex({ nodeId, taskId }) });
   });
 
   app.get('/api/sessions/highlights', (req, res) => {
@@ -2615,14 +2687,11 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const suffix = taskId ? `-task-${sanitizeReportFilePart(taskId)}` : '';
 
     if (format === 'json') {
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="artex-cluster-credentials${suffix}.json"`);
+      res.attachment(`artex-cluster-credentials${suffix}.json`).type('application/json');
     } else if (format === 'md') {
-      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="artex-cluster-credentials${suffix}.md"`);
+      res.attachment(`artex-cluster-credentials${suffix}.md`).type('text/markdown');
     } else {
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="artex-cluster-credentials${suffix}.csv"`);
+      res.attachment(`artex-cluster-credentials${suffix}.csv`).type('text/csv');
     }
     res.send(output);
   });
@@ -2673,17 +2742,16 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const node = db.getNode(nodeId);
     const idx = db.listSessionIndex({ nodeId }).find((s) => s.task_id === taskId);
     const nodeName = node?.name || idx?.node_name || nodeId;
+    const filename = `session-${sanitizeReportFilePart(nodeName)}-task-${sanitizeReportFilePart(taskId)}`;
 
     if (format === 'json') {
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="session-${nodeName}-task-${taskId}.json"`);
+      res.attachment(filename + '.json').type('application/json');
       res.send(JSON.stringify({ node_id: nodeId, node_name: nodeName, task_id: taskId, activities: items }, null, 2));
       return;
     }
 
     const md = renderSessionArchiveMarkdown({ nodeName, taskId, taskName: idx?.task_name }, items);
-    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="session-${nodeName}-task-${taskId}.md"`);
+    res.attachment(filename + '.md').type('text/markdown');
     res.send(md);
   });
 
@@ -2720,13 +2788,17 @@ export function createApiApp(deps: RouterDeps): express.Express {
         artexClient.getTaskTokenStats(node, taskId),
         artexClient.getChatStatus(node, taskId),
       ]);
-      if (mainRes.status === 'rejected' && intentsRes.status === 'rejected') {
+      const archivedSegments = mainRes.status === 'rejected' ? db.archivedMainSegments(node.id, taskId) : [];
+      if (mainRes.status === 'rejected' && intentsRes.status === 'rejected' && !archivedCount) {
         throw mainRes.reason;
       }
-      const mainData = mainRes.status === 'fulfilled' ? mainRes.value : { sessions: [], current: 0 };
+      const mainData = mainRes.status === 'fulfilled' ? mainRes.value : {
+        sessions: archivedSegments.map((seq) => ({ seq, created_at: '' })),
+        current: archivedSegments[0] ?? 0,
+      };
       const intentsData = intentsRes.status === 'fulfilled' ? intentsRes.value : { items: [], has_more: false };
       res.json({
-        online: true,
+        online: mainRes.status === 'fulfilled' || intentsRes.status === 'fulfilled',
         main_sessions: mainData.sessions,
         current_main_seg: mainData.current,
         intents: intentsData.items,
@@ -2769,52 +2841,65 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 200));
     const source = String(req.query.source || 'auto');
 
-    if (source === 'archive') {
-      const items = db.listArchivedActivities(node.id, taskId, {
-        sessionKey: session,
-        beforeSeq: before > 0 ? before : undefined,
-        limit,
+    const archivePage = () => {
+      const key = session === 'main' ? `main:${db.archivedMainSegments(node.id, taskId)[0] ?? 0}` : session;
+      const rows = db.listArchivedActivities(node.id, taskId, {
+        sessionKey: key,
+        beforeSeq: before || undefined,
+        limit: limit + 1,
       });
-      res.json({
+      const items = rows.slice(-limit).map((a) => ({
+        seq: a.seq,
+        intent_id: a.intent_id || undefined,
+        worker: a.worker,
+        ts: a.ts,
+        kind: a.kind,
+        tool: a.tool || undefined,
+        is_error: a.is_error,
+        summary: a.summary,
+        detail: a.detail || undefined,
+        main_seg: a.session_key.startsWith('main:') ? Number(a.session_key.slice(5)) : a.main_seg,
+        input_tokens: a.input_tokens || undefined,
+        output_tokens: a.output_tokens || undefined,
+        cache_read_tokens: a.cache_read_tokens || undefined,
+        cache_write_tokens: a.cache_write_tokens || undefined,
+      }));
+      return {
         source: 'archive',
-        items: items.map((a) => ({
-          seq: a.seq,
-          intent_id: a.intent_id || undefined,
-          worker: a.worker,
-          ts: a.ts,
-          kind: a.kind,
-          tool: a.tool || undefined,
-          is_error: a.is_error,
-          summary: a.summary,
-          detail: a.detail || undefined,
-          main_seg: a.main_seg || undefined,
-          input_tokens: a.input_tokens || undefined,
-          output_tokens: a.output_tokens || undefined,
-          cache_read_tokens: a.cache_read_tokens || undefined,
-          cache_write_tokens: a.cache_write_tokens || undefined,
-        })),
-        snapshot_cursor: items[items.length - 1]?.seq ?? 0,
+        items,
+        snapshot_cursor: items.at(-1)?.seq ?? 0,
         earliest_cursor: items[0]?.seq ?? 0,
-        has_more: items.length === limit,
-      });
+        has_more: rows.length > limit,
+      };
+    };
+    if (source === 'archive') {
+      res.json(archivePage());
       return;
     }
 
     try {
       if (session === 'audit') {
-        const allActs = await artexClient.listTaskActivities(node, taskId, 0, 500);
+        // ARTEX returns activities oldest first. Keep only the requested tail plus
+        // one sentinel while advancing through the task, including non-audit pages.
         const auditKinds = new Set(['llm_switch', 'llm_failover', 'intercept_request']);
-        let auditItems = allActs.items.filter((a) => auditKinds.has(String(a.kind || '')));
-        if (before > 0) {
-          auditItems = auditItems.filter((a) => Number(a.seq || 0) < before);
+        let auditItems: Array<Record<string, unknown>> = [];
+        let cursor = 0;
+        while (!res.destroyed) {
+          const page = await artexClient.listTaskActivities(node, taskId, cursor, 500);
+          if (!page.items.length) break;
+          const next = Number(page.items.at(-1)?.seq);
+          if (!Number.isSafeInteger(next) || next <= cursor) throw new Error('上游活动游标未前进');
+          cursor = next;
+          const events = page.items.filter((a) => auditKinds.has(String(a.kind)) && (!before || Number(a.seq) < before));
+          auditItems = auditItems.concat(events).slice(-limit - 1);
+          if (page.items.length < 500 || (before && cursor >= before)) break;
         }
-        const slice = auditItems.slice(-limit);
-        const seqs = slice.map((a) => Number(a.seq || 0)).filter((n) => Number.isFinite(n));
+        const items = auditItems.slice(-limit);
         res.json({
           source: 'live',
-          items: slice,
-          snapshot_cursor: allActs.cursor || (seqs[seqs.length - 1] ?? 0),
-          earliest_cursor: seqs[0] ?? 0,
+          items,
+          snapshot_cursor: cursor,
+          earliest_cursor: Number(items[0]?.seq ?? 0),
           has_more: auditItems.length > limit,
         });
         return;
@@ -2835,35 +2920,9 @@ export function createApiApp(deps: RouterDeps): express.Express {
       res.json({ source: 'live', ...hist, items: enrichedItems });
     } catch (err) {
       if (source === 'auto') {
-        const items = db.listArchivedActivities(node.id, taskId, {
-          sessionKey: session,
-          beforeSeq: before > 0 ? before : undefined,
-          limit,
-        });
-        if (items.length > 0) {
-          res.json({
-            source: 'archive',
-            fallback_reason: err instanceof Error ? err.message : String(err),
-            items: items.map((a) => ({
-              seq: a.seq,
-              intent_id: a.intent_id || undefined,
-              worker: a.worker,
-              ts: a.ts,
-              kind: a.kind,
-              tool: a.tool || undefined,
-              is_error: a.is_error,
-              summary: a.summary,
-              detail: a.detail || undefined,
-              main_seg: a.main_seg || undefined,
-              input_tokens: a.input_tokens || undefined,
-              output_tokens: a.output_tokens || undefined,
-              cache_read_tokens: a.cache_read_tokens || undefined,
-              cache_write_tokens: a.cache_write_tokens || undefined,
-            })),
-            snapshot_cursor: items[items.length - 1]?.seq ?? 0,
-            earliest_cursor: items[0]?.seq ?? 0,
-            has_more: items.length === limit,
-          });
+        const page = archivePage();
+        if (page.items.length) {
+          res.json({ ...page, fallback_reason: err instanceof Error ? err.message : String(err) });
           return;
         }
       }
@@ -2896,12 +2955,14 @@ export function createApiApp(deps: RouterDeps): express.Express {
       res.status(404).json({ error: '节点不存在' });
       return;
     }
-    const since = Math.max(0, Number(req.query.since) || 0);
+    const lastEventId = Number(req.headers['last-event-id']);
+    const since = Number.isSafeInteger(lastEventId) && lastEventId >= 0
+      ? lastEventId : Math.max(0, Number(req.query.since) || 0);
     const ac = new AbortController();
     let keepalive: ReturnType<typeof setInterval> | null = null;
     let closed = false;
 
-    req.on('close', () => {
+    res.once('close', () => {
       closed = true;
       if (keepalive) clearInterval(keepalive);
       ac.abort();
@@ -2909,6 +2970,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
     try {
       const upstream = await artexClient.openActivityStream(node, req.params.taskId, since, ac.signal);
+      if (closed) return;
       if (!upstream.ok || !upstream.body) {
         const text = await upstream.text().catch(() => '');
         if (!closed) {
@@ -2920,6 +2982,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
 
       keepalive = setInterval(() => {
@@ -3037,6 +3100,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       throw taskRes.reason;
     }
     const taskObj = taskRes.value;
+    if (!matchesTask(taskObj.id, taskId)) throw new Error('上游返回的任务 ID 不匹配');
     const rawIds = Array.isArray(taskObj.llm_profile_ids)
       ? (taskObj.llm_profile_ids as Array<number | string>)
       : [];
@@ -3078,29 +3142,6 @@ export function createApiApp(deps: RouterDeps): express.Express {
     };
   };
 
-  const patchCachedSnapshotTaskLlm = (
-    nodeId: string,
-    taskId: string,
-    patch: { llm_profile_ids: number[]; active_llm_profile_id: number | null; llm_rotate?: boolean },
-  ) => {
-    const snap = db.listSnapshots().find((s) => s.node_id === nodeId);
-    if (!snap || !Array.isArray(snap.tasks)) return;
-    let touched = false;
-    const nextTasks = snap.tasks.map((t) => {
-      if (String(t.id ?? '') !== String(taskId)) return t;
-      touched = true;
-      return {
-        ...t,
-        llm_profile_ids: patch.llm_profile_ids,
-        active_llm_profile_id: patch.active_llm_profile_id,
-        ...(patch.llm_rotate !== undefined ? { llm_rotate: patch.llm_rotate } : {}),
-      };
-    });
-    if (touched) {
-      db.upsertSnapshot({ ...snap, tasks: nextTasks });
-    }
-  };
-
   app.get('/api/nodes/:id/tasks/:taskId/llm', async (req, res) => {
     const node = db.getNode(req.params.id);
     if (!node) {
@@ -3131,42 +3172,20 @@ export function createApiApp(deps: RouterDeps): express.Express {
         auto_sync_missing_llm?: boolean;
       };
 
-      let profileIds: number[] = [];
-      if (Array.isArray(body.llm_template_ids) && body.llm_template_ids.length > 0) {
-        profileIds = await orchestrator.resolveRemoteLlmProfileIds(
-          node,
-          body.llm_template_ids,
-          body.auto_sync_missing_llm !== false,
-        );
-      } else if (Array.isArray(body.llm_profile_ids)) {
-        profileIds = body.llm_profile_ids
-          .map((x) => Number(x))
-          .filter((n) => Number.isSafeInteger(n) && n > 0);
+      const selection = parseTaskModelSelection(body);
+      if (!selection) {
+        res.status(400).json({ error: '请提供有效的模型链，恢复默认池请显式传入空数组' });
+        return;
       }
+      const profileIds = selection.templateIds.length
+        ? await orchestrator.resolveRemoteLlmProfileIds(node, selection.templateIds, body.auto_sync_missing_llm !== false)
+        : selection.profileIds;
+      const activeProfileId = selection.activeId;
 
-      const activeRaw =
-        body.active_llm_profile_id !== undefined && body.active_llm_profile_id !== null
-          ? Number(body.active_llm_profile_id)
-          : undefined;
-      const activeProfileId =
-        activeRaw !== undefined && Number.isSafeInteger(activeRaw) && activeRaw > 0
-          ? activeRaw
-          : undefined;
-
-      const updated = await artexClient.updateTaskLLMProfiles(node, taskId, {
+      const updated = await orchestrator.updateTaskModel(node, taskId, {
         llm_profile_ids: profileIds,
         active_llm_profile_id: activeProfileId,
         llm_rotate: body.llm_rotate,
-      });
-
-      const patchedIds = Array.isArray(updated.llm_profile_ids)
-        ? (updated.llm_profile_ids as Array<number | string>).map((x) => Number(x)).filter((n) => Number.isSafeInteger(n) && n > 0)
-        : profileIds;
-      const patchedActiveRaw = Number(updated.active_llm_profile_id ?? activeProfileId ?? 0);
-      patchCachedSnapshotTaskLlm(node.id, taskId, {
-        llm_profile_ids: patchedIds,
-        active_llm_profile_id: Number.isSafeInteger(patchedActiveRaw) && patchedActiveRaw > 0 ? patchedActiveRaw : null,
-        llm_rotate: typeof updated.llm_rotate === 'boolean' ? updated.llm_rotate : body.llm_rotate,
       });
 
       db.addLog({
@@ -3175,7 +3194,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
         node_id: node.id,
         node_name: node.name,
         title: `切换任务 #${taskId} 独立 LLM 模型链`,
-        detail: `profiles=[${patchedIds.join(',')}] active=${activeProfileId ?? 'auto'} rotate=${Boolean(updated.llm_rotate)}`,
+        detail: `profiles=[${updated.llm_profile_ids.join(',')}] active=${updated.active_llm_profile_id ?? 'auto'} rotate=${Boolean(updated.llm_rotate)}`,
       });
       void orchestrator.syncClusterQuiet([node.id]);
 
@@ -3205,6 +3224,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
         page,
         size,
       });
+      if (out.records.some((record) => !matchesTask(record?.task_id, taskId))) {
+        res.status(502).json({ error: '上游返回了无法核实任务归属的 LLM 列表' });
+        return;
+      }
       res.json({
         node_id: node.id,
         task_id: taskId,
@@ -3231,9 +3254,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
     try {
       const record = await artexClient.getLLMRecordDetail(node, recId);
-      // Enforce strict per-task isolation (prevent cross-task IDOR reads)
-      if (record.task_id && String(record.task_id) !== String(req.params.taskId)) {
-        res.status(404).json({ error: '该 LLM 记录不属于当前任务' });
+      if (!record || record.id !== recId || !matchesTask(record.task_id, req.params.taskId)) {
+        res.status(404).json({ error: '当前任务中未找到该 LLM 记录' });
         return;
       }
       res.json({ record });
@@ -3738,11 +3760,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
           .filter((n) => Number.isSafeInteger(n) && n > 0);
         const activeRaw = Number(t.active_llm_profile_id ?? t.llm_profile_id ?? 0);
         const activeId = Number.isSafeInteger(activeRaw) && activeRaw > 0 ? activeRaw : null;
-        const matchedProfile =
-          (activeId ? profileById.get(activeId) : undefined) ||
-          (llmProfileIds[0] ? profileById.get(llmProfileIds[0]) : undefined) ||
-          availableProfiles.find((p) => p.is_default) ||
-          null;
+        const selectedId = activeId ?? llmProfileIds[0];
+        const matchedProfile = selectedId
+          ? profileById.get(selectedId)
+          : availableProfiles.find((p) => p.is_default);
         const tok = (t.tokens || {}) as Record<string, unknown>;
 
         rows.push({
@@ -3753,7 +3774,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
           task_status: String(t.status || ''),
           llm_profile_ids: llmProfileIds,
           active_llm_profile_id: activeId,
-          active_profile_name: matchedProfile?.name || (llmProfileIds.length === 0 ? '节点默认池' : `#${llmProfileIds[0]}`),
+          active_profile_name: matchedProfile?.name || (selectedId ? `#${selectedId}` : '节点默认池'),
           active_model: matchedProfile?.model || '-',
           llm_rotate: Boolean(t.llm_rotate),
           llm_failover_state: String(t.llm_failover_state || ''),
@@ -3785,20 +3806,26 @@ export function createApiApp(deps: RouterDeps): express.Express {
         llm_rotate?: boolean;
         auto_sync_missing_llm?: boolean;
       };
-      const targets = Array.isArray(body.targets)
-        ? body.targets.filter((t) => t && t.node_id && t.task_id)
-        : [];
+      const uniqueTargets = new Map<string, { node_id: string; task_id: string }>();
+      for (const target of Array.isArray(body.targets) ? body.targets : []) {
+        if (typeof target?.node_id !== 'string' || !target.node_id ||
+            !(typeof target.task_id === 'string' || Number.isSafeInteger(target.task_id))) continue;
+        const taskId = String(target.task_id).trim();
+        if (!taskId || ['.', '..', 'active'].includes(taskId)) continue;
+        uniqueTargets.set(JSON.stringify([target.node_id, taskId]), { node_id: target.node_id, task_id: taskId });
+      }
+      const targets = [...uniqueTargets.values()];
       if (targets.length === 0) {
         res.status(400).json({ error: '请至少选择一个目标任务' });
         return;
       }
 
-      const tplIds = Array.isArray(body.llm_template_ids)
-        ? body.llm_template_ids.filter((id) => typeof id === 'string' && id.trim() !== '')
-        : [];
-      const explicitProfileIds = Array.isArray(body.llm_profile_ids)
-        ? body.llm_profile_ids.map((x) => Number(x)).filter((n) => Number.isSafeInteger(n) && n > 0)
-        : [];
+      const selection = parseTaskModelSelection(body);
+      if (!selection) {
+        res.status(400).json({ error: '请提供有效的模型链，恢复默认池请显式传入空数组' });
+        return;
+      }
+      const { templateIds: tplIds, profileIds: explicitProfileIds } = selection;
 
       const results: BatchTaskLLMUpdateResult[] = [];
       const touchedNodes = new Set<string>();
@@ -3821,33 +3848,15 @@ export function createApiApp(deps: RouterDeps): express.Express {
           if (tplIds.length > 0) {
             let p = nodeProfilePromiseCache.get(node.id);
             if (!p) {
-              p = orchestrator
-                .resolveRemoteLlmProfileIds(node, tplIds, body.auto_sync_missing_llm !== false)
-                .catch((err) => {
-                  nodeProfilePromiseCache.delete(node.id);
-                  throw err;
-                });
+              p = orchestrator.resolveRemoteLlmProfileIds(node, tplIds, body.auto_sync_missing_llm !== false);
               nodeProfilePromiseCache.set(node.id, p);
             }
             resolvedIds = await p;
           }
-          const out = await artexClient.updateTaskLLMProfiles(node, target.task_id, {
+          const updated = await orchestrator.updateTaskModel(node, target.task_id, {
             llm_profile_ids: resolvedIds,
-            active_llm_profile_id:
-              typeof body.active_llm_profile_id === 'number' && body.active_llm_profile_id > 0
-                ? body.active_llm_profile_id
-                : undefined,
+            active_llm_profile_id: selection.activeId,
             llm_rotate: body.llm_rotate,
-          });
-          const nextIds = Array.isArray(out.llm_profile_ids)
-            ? (out.llm_profile_ids as number[])
-            : resolvedIds;
-          const nextActive = typeof out.active_llm_profile_id === 'number' ? out.active_llm_profile_id : null;
-          const nextRotate = typeof out.llm_rotate === 'boolean' ? out.llm_rotate : body.llm_rotate;
-          patchCachedSnapshotTaskLlm(node.id, target.task_id, {
-            llm_profile_ids: nextIds,
-            active_llm_profile_id: nextActive,
-            llm_rotate: nextRotate,
           });
           touchedNodes.add(node.id);
           results.push({
@@ -3855,9 +3864,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
             node_name: node.name,
             task_id: target.task_id,
             ok: true,
-            llm_profile_ids: nextIds,
-            active_llm_profile_id: nextActive,
-            llm_rotate: nextRotate,
+            ...updated,
           });
         } catch (err) {
           results.push({

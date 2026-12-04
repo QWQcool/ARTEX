@@ -1,6 +1,6 @@
 import net from 'node:net';
 import zlib from 'node:zlib';
-import { inferTaskScope } from './phase3.js';
+import { csvEscape, inferTaskScope } from './phase3.js';
 import type {
   AttachmentScopeItem,
   AttachmentScopeParseResult,
@@ -116,20 +116,12 @@ export function readZipEntries(buf: Buffer): Map<string, Buffer> {
 }
 
 export function decodeXmlEntities(input: string): string {
-  return input
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : '';
-    })
-    .replace(/&#(\d+);/g, (_m, dec: string) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : '';
-    });
+  const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  return input.replace(/&(amp|lt|gt|quot|apos|#x[\da-fA-F]+|#\d+);/g, (_, entity: string) => {
+    if (!entity.startsWith('#')) return named[entity];
+    const code = entity.startsWith('#x') ? parseInt(entity.slice(2), 16) : Number(entity.slice(1));
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+  });
 }
 
 function extractTextTags(xmlChunk: string): string {
@@ -163,14 +155,10 @@ export function extractTextTokensFromXlsx(buf: Buffer): string[] {
   }
 
   const tokens: string[] = [];
-  for (const s of sharedStrings) {
-    if (s) tokens.push(s);
-  }
-
   for (const [name, content] of byLowerName.entries()) {
     if (/^xl\/worksheets\/[^/]+\.xml$/i.test(name)) {
       const xml = content.toString('utf8');
-      const cellRe = /<c\b([^>]*)>([\s\S]*?)<\/c>/gi;
+      const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi;
       let cm: RegExpExecArray | null;
       while ((cm = cellRe.exec(xml)) !== null) {
         const attrs = cm[1] || '';
@@ -236,16 +224,37 @@ export interface CanonicalExtractResult {
   note: string;
 }
 
-/** Extract unique raw URL / CIDR / IPv4 / domain candidates from text lines without normalization. */
+function textTableCells(fileName: string, buf: Buffer): string[] {
+  const text = buf.toString('utf8').replace(/^\uFEFF/, '');
+  if (!fileName.endsWith('.csv')) return text.split(/\r?\n/);
+  const cells: string[] = [];
+  let value = '';
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"' && quoted && text[i + 1] === '"') {
+      value += '"';
+      i++;
+    } else if (ch === '"' && (quoted || !value)) {
+      quoted = !quoted;
+    } else if (!quoted && (ch === ',' || ch === '\n' || ch === '\r')) {
+      if (value) cells.push(value);
+      value = '';
+    } else {
+      value += ch;
+    }
+  }
+  if (value) cells.push(value);
+  return cells;
+}
+
+/** Keep repeated cells so deduplication can report and remove duplicates inside one file. */
 function extractRawTargetCandidates(texts: string[]): string[] {
   const rawTargets: string[] = [];
-  const rawSeen = new Set<string>();
 
   const pushCandidate = (candidate: string) => {
     const cleaned = candidate.replace(/[.,;:!?)\]}'"`，；。！？、]+$/g, '').trim();
-    if (!cleaned || rawSeen.has(cleaned.toLowerCase())) return;
-    rawSeen.add(cleaned.toLowerCase());
-    rawTargets.push(cleaned);
+    if (cleaned) rawTargets.push(cleaned);
   };
 
   for (const chunk of texts) {
@@ -304,7 +313,7 @@ export function extractScopesFromText(
   scopeMode: ScopeKindMode = 'auto',
 ): { scopes: AttachmentScopeItem[]; sampleTargets: string[]; rawCount: number } {
   const effectiveMode: ScopeKindMode = scopeMode === 'none' ? 'auto' : scopeMode;
-  const rawTargets = extractRawTargetCandidates(texts);
+  const rawTargets = [...new Set(extractRawTargetCandidates(texts))];
 
   const scopeMap = new Map<string, AttachmentScopeItem>();
   for (const raw of rawTargets) {
@@ -402,15 +411,17 @@ export function extractCanonicalTargetsFromBuffer(
 
   try {
     const texts =
-      isXlsx || isZipMagic ? extractTextTokensFromXlsx(buf) : buf.toString('utf8').split(/\r?\n/);
+      isXlsx || isZipMagic ? extractTextTokensFromXlsx(buf) : textTableCells(lower, buf);
     const rawTargets = extractRawTargetCandidates(texts);
     const seenKeys = new Set<string>();
     const targets: CanonicalAssetTarget[] = [];
     const scopeMap = new Map<string, AttachmentScopeItem>();
+    let rawCount = 0;
 
     for (const raw of rawTargets) {
       const canonical = canonicalizeAssetTarget(raw, scopeMode);
       if (!canonical) continue;
+      rawCount++;
       if (!seenKeys.has(canonical.key)) {
         seenKeys.add(canonical.key);
         targets.push(canonical);
@@ -425,7 +436,7 @@ export function extractCanonicalTargetsFromBuffer(
       parsed: true,
       targets,
       scopes: Array.from(scopeMap.values()),
-      rawCount: rawTargets.length,
+      rawCount,
       note:
         targets.length > 0
           ? `已解析 ${targets.length} 条去重目标（${scopeMap.size} 条 Scope）`
@@ -478,7 +489,7 @@ function buildStoreZipBuffer(entries: Array<{ name: string; data: Buffer }>): Bu
     localHeader.writeUInt16LE(0x0800, 6);
     localHeader.writeUInt16LE(0, 8); // Store
     localHeader.writeUInt16LE(0, 10);
-    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt16LE(0x21, 12); // First valid DOS date, 1980-01-01
     localHeader.writeUInt32LE(crc, 14);
     localHeader.writeUInt32LE(dataBuf.length, 18);
     localHeader.writeUInt32LE(dataBuf.length, 22);
@@ -494,7 +505,7 @@ function buildStoreZipBuffer(entries: Array<{ name: string; data: Buffer }>): Bu
     cdHeader.writeUInt16LE(0x0800, 8);
     cdHeader.writeUInt16LE(0, 10);
     cdHeader.writeUInt16LE(0, 12);
-    cdHeader.writeUInt16LE(0, 14);
+    cdHeader.writeUInt16LE(0x21, 14);
     cdHeader.writeUInt32LE(crc, 16);
     cdHeader.writeUInt32LE(dataBuf.length, 20);
     cdHeader.writeUInt32LE(dataBuf.length, 24);
@@ -524,10 +535,14 @@ function buildStoreZipBuffer(entries: Array<{ name: string; data: Buffer }>): Bu
   return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
+function cleanXmlText(input: string): string {
+  return input.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF\uFFFE\uFFFF]/gu, '');
+}
+
 function escapeXmlValue(input: string): string {
-  return String(input || '')
-    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+  return cleanXmlText(input)
     .replace(/&/g, '&amp;')
+    .replace(/\r/g, '&#13;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
@@ -551,14 +566,19 @@ export function buildSimpleXlsxBuffer(
   headers: string[],
   rows: string[][],
 ): Buffer {
-  const safeSheet = escapeXmlValue(sheetName.replace(/[\\/?*[\]:]/g, '').slice(0, 31) || 'Assets');
+  const name = cleanXmlText(sheetName).replace(/[\\/?*[\]:]/g, '').trim().replace(/^'+/, '').slice(0, 31);
+  const safeSheet = escapeXmlValue(cleanXmlText(name).trim().replace(/'+$/, '') || 'Assets');
+  if (rows.length >= 1048576) throw new Error('数据超过 Excel 单表行数限制，请使用 CSV 导出');
   const allRows = [headers, ...rows];
   const rowXmlParts = allRows.map((row, rIdx) => {
+    if (row.length > 16384) throw new Error('数据超过 Excel 单表列数限制');
     const rowNum = rIdx + 1;
     const cellsXml = row
       .map((val, cIdx) => {
         const ref = `${colIndexToLetter(cIdx)}${rowNum}`;
-        const safeText = escapeXmlValue(val ?? '');
+        const value = val ?? '';
+        if (value.length > 32767) throw new Error(`单元格 ${ref} 超过 Excel 的 32767 字符限制，请使用 CSV`);
+        const safeText = escapeXmlValue(value);
         return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${safeText}</t></is></c>`;
       })
       .join('');
@@ -625,10 +645,9 @@ export function buildDeduplicatedAssetFile(
     };
   }
 
-  const csvCell = (val: string) => (/[",\n\r]/.test(val) ? `"${val.replace(/"/g, '""')}"` : val);
   const csvLines = [
     'target,scope_kind',
-    ...rows.map((r) => r.map(csvCell).join(',')),
+    ...rows.map((r) => r.map(csvEscape).join(',')),
   ];
   return {
     fileName: `${base}_dedup.csv`,
@@ -667,7 +686,7 @@ export function extractScopesFromAttachmentBuffer(
   try {
     const texts = isXlsx || isZipMagic
       ? extractTextTokensFromXlsx(buf)
-      : buf.toString('utf8').split(/\r?\n/);
+      : textTableCells(lower, buf);
 
     const extracted = extractScopesFromText(texts, scopeMode);
     if (extracted.scopes.length === 0) {

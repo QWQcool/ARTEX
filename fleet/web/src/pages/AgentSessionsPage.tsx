@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
@@ -65,6 +65,29 @@ type SessionChannel =
   | { kind: 'audit' }
   | { kind: 'intent'; intentId: string; title: string };
 
+function archivedChannel(item: ArchivedSearchItem): SessionChannel {
+  if (item.session_key === 'plan') return { kind: 'plan' };
+  if (item.session_key.startsWith('intent:')) {
+    return { kind: 'intent', intentId: item.session_key.slice(7), title: item.worker };
+  }
+  const seg = item.session_key.startsWith('main:') ? Number(item.session_key.slice(5)) : item.main_seg;
+  return { kind: 'main', seg };
+}
+
+function belongsToChannel(item: AgentActivityItem, session: SessionChannel, currentSeg: number): boolean {
+  switch (session.kind) {
+    case 'audit':
+      return ['llm_switch', 'llm_failover', 'intercept_request'].includes(item.kind);
+    case 'intent':
+      return String(item.intent_id ?? '') === session.intentId;
+    case 'plan':
+      return item.worker === 'planner';
+    case 'main':
+      // ARTEX stores the original conversation as segment 0, including legacy NULLs.
+      return item.worker === 'mainagent' && Number(item.main_seg ?? 0) === (session.seg ?? currentSeg);
+  }
+}
+
 const DEFAULT_REPORT_PROMPT =
   '请汇总截至目前你在当前任务上获取到的全部重要成果（包括已验证漏洞、提取的有效凭据/API Key/Token、已获取的主机/容器权限及关键结论），用简洁清晰的 Markdown 表格列出；如暂无实质成果请直接说明当前探索进度。';
 
@@ -127,13 +150,16 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     nodeId: string;
     taskId: string;
     taskName?: string;
+    initialSession?: SessionChannel;
   } | null>(null);
   const [taskViewTab, setTaskViewTab] = useState<TaskViewTab>('chat');
   const activeTaskKey = activeTask ? `${activeTask.nodeId}:${activeTask.taskId}` : '';
 
   // Monotonic request epochs prevent stale async responses from leaking across tasks
-  const activeTaskKeyRef = useRef('');
-  activeTaskKeyRef.current = activeTaskKey;
+  const activeTaskRef = useRef(activeTask);
+  const [directoryOwner, setDirectoryOwner] = useState<typeof activeTask>(null);
+  const archiveReqRef = useRef(0);
+  const hubReqRef = useRef(0);
   const dirReqRef = useRef(0);
   const histReqRef = useRef(0);
   const llmReqRef = useRef(0);
@@ -152,7 +178,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [liveStreamEnabled, setLiveStreamEnabled] = useState(true);
   const [activities, setActivities] = useState<AgentActivityItem[]>([]);
   const [histLoading, setHistLoading] = useState(false);
-  const [histReady, setHistReady] = useState(false);
   const [histSource, setHistSource] = useState<'live' | 'archive'>('live');
   const [earliestCursor, setEarliestCursor] = useState(0);
   const [snapshotCursor, setSnapshotCursor] = useState(0);
@@ -170,7 +195,8 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [broadcastText, setBroadcastText] = useState('');
   const [broadcastAttachments, setBroadcastAttachments] = useState<TemplateAttachmentRecord[]>([]);
   const [uploadingChat, setUploadingChat] = useState(false);
-  const [sendingChat, setSendingChat] = useState(false);
+  const [sendingTasks, setSendingTasks] = useState<Record<string, boolean>>({});
+  const sendingChat = Boolean(sendingTasks[activeTaskKey]);
   const [broadcastSending, setBroadcastSending] = useState(false);
   const [broadcastResults, setBroadcastResults] = useState<BroadcastResultItem[] | null>(null);
   const chatFileRef = useRef<HTMLInputElement>(null);
@@ -223,12 +249,14 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   };
 
   const loadHubData = useCallback(async () => {
+    const reqId = ++hubReqRef.current;
     try {
       const qs = nodeFilter ? `?node_id=${encodeURIComponent(nodeFilter)}` : '';
       const [idxRes, hlRes] = await Promise.all([
         apiFetch<{ sessions: SessionIndexRecord[] }>('/api/sessions/index'),
         apiFetch<ClusterHighlightsResponse>(`/api/sessions/highlights${qs}`),
       ]);
+      if (hubReqRef.current !== reqId) return;
       setSessionsIndex(idxRes.sessions || []);
       setIntel(hlRes);
     } catch {
@@ -236,8 +264,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   }, [nodeFilter]);
 
-  useEffect(() => {
+  const refreshHub = useRef(loadHubData);
+  useLayoutEffect(() => {
+    refreshHub.current = loadHubData;
+    setIntel(null);
     void loadHubData();
+    return () => { hubReqRef.current++; };
   }, [loadHubData]);
 
   useEffect(() => {
@@ -296,7 +328,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         method: 'POST',
         body: JSON.stringify({ node_ids: nodeFilter ? [nodeFilter] : undefined }),
       });
-      await loadHubData();
+      await refreshHub.current();
       notify(
         res.errors.length > 0 && res.collected === 0 ? 'error' : 'success',
         `已同步 ${res.collected} 个任务会话与战果索引${res.errors.length > 0 ? `（${res.errors.length} 台失败）` : ''}`,
@@ -310,7 +342,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
   const loadDirectory = useCallback(async (nodeId: string, taskId: string) => {
     const reqId = ++dirReqRef.current;
-    const expectedKey = `${nodeId}:${taskId}`;
+
     setDirLoading(true);
     setDirError('');
     try {
@@ -320,49 +352,45 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         intents: TaskIntentItem[];
         chat_running: boolean;
       }>(`/api/nodes/${encodeURIComponent(nodeId)}/tasks/${encodeURIComponent(taskId)}/sessions`);
-      if (dirReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+      if (dirReqRef.current !== reqId) return;
       setMainSegments(res.main_sessions || []);
       const curSeg = Number(res.current_main_seg || 0);
       setCurrentMainSeg(curSeg);
       setIntents(res.intents || []);
       setChatRunning(Boolean(res.chat_running));
-      if (curSeg > 0) {
-        setActiveSession((prev) =>
-          prev.kind === 'main' && prev.seg === undefined ? { kind: 'main', seg: curSeg } : prev,
-        );
-      }
     } catch (err) {
-      if (dirReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+      if (dirReqRef.current !== reqId) return;
       setDirError(err instanceof Error ? err.message : String(err));
       setMainSegments([]);
       setIntents([]);
     } finally {
-      if (dirReqRef.current === reqId && activeTaskKeyRef.current === expectedKey) {
+      if (dirReqRef.current === reqId) {
         setDirLoading(false);
+        setDirectoryOwner(activeTaskRef.current);
       }
     }
   }, []);
 
   const loadTaskLlm = useCallback(async (nodeId: string, taskId: string) => {
     const reqId = ++llmReqRef.current;
-    const expectedKey = `${nodeId}:${taskId}`;
+
     setTaskLlmLoading(true);
     setTaskLlmError('');
     try {
       const res = await apiFetch<TaskLLMStateResponse>(
         `/api/nodes/${encodeURIComponent(nodeId)}/tasks/${encodeURIComponent(taskId)}/llm`,
       );
-      if (llmReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+      if (llmReqRef.current !== reqId) return;
       setTaskLlm(res);
       setEditProfileIds(res.llm_profile_ids || []);
       setEditActiveProfileId(res.active_llm_profile_id || 0);
       setEditRotate(res.llm_rotate);
     } catch (err) {
-      if (llmReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+      if (llmReqRef.current !== reqId) return;
       setTaskLlmError(err instanceof Error ? err.message : String(err));
       setTaskLlm(null);
     } finally {
-      if (llmReqRef.current === reqId && activeTaskKeyRef.current === expectedKey) {
+      if (llmReqRef.current === reqId) {
         setTaskLlmLoading(false);
       }
     }
@@ -372,13 +400,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     async (
       nodeId: string,
       taskId: string,
-      opts?: { session?: string; model?: string; page?: number },
     ) => {
       const reqId = ++llmRecReqRef.current;
-      const expectedKey = `${nodeId}:${taskId}`;
-      const s = opts?.session !== undefined ? opts.session : llmRecSessionFilter;
-      const m = opts?.model !== undefined ? opts.model : llmRecModelFilter;
-      const p = opts?.page !== undefined ? opts.page : llmRecPage;
+
+      const s = llmRecSessionFilter;
+      const m = llmRecModelFilter;
+      const p = llmRecPage;
       setLlmRecLoading(true);
       setLlmRecError('');
       try {
@@ -388,16 +415,16 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         const res = await apiFetch<{ records: TaskLLMRecordItem[]; total: number }>(
           `/api/nodes/${encodeURIComponent(nodeId)}/tasks/${encodeURIComponent(taskId)}/llm-records?${qs.toString()}`,
         );
-        if (llmRecReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+        if (llmRecReqRef.current !== reqId) return;
         setLlmRecords(res.records || []);
         setLlmRecordsTotal(res.total || 0);
       } catch (err) {
-        if (llmRecReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+        if (llmRecReqRef.current !== reqId) return;
         setLlmRecError(err instanceof Error ? err.message : String(err));
         setLlmRecords([]);
         setLlmRecordsTotal(0);
       } finally {
-        if (llmRecReqRef.current === reqId && activeTaskKeyRef.current === expectedKey) {
+        if (llmRecReqRef.current === reqId) {
           setLlmRecLoading(false);
         }
       }
@@ -407,28 +434,29 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
   const loadTaskIntel = useCallback(async (nodeId: string, taskId: string) => {
     const reqId = ++taskIntelReqRef.current;
-    const expectedKey = `${nodeId}:${taskId}`;
+
     setTaskIntelLoading(true);
     try {
       const res = await apiFetch<ClusterHighlightsResponse>(
         `/api/sessions/highlights?node_id=${encodeURIComponent(nodeId)}&task_id=${encodeURIComponent(taskId)}`,
       );
-      if (taskIntelReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+      if (taskIntelReqRef.current !== reqId) return;
       setTaskIntel(res);
     } catch {
-      if (taskIntelReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+      if (taskIntelReqRef.current !== reqId) return;
       setTaskIntel(null);
     } finally {
-      if (taskIntelReqRef.current === reqId && activeTaskKeyRef.current === expectedKey) {
+      if (taskIntelReqRef.current === reqId) {
         setTaskIntelLoading(false);
       }
     }
   }, []);
 
-  // Immediately wipe transient view state & cursors when switching tasks so tasks NEVER cross-contaminate
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!activeTask) return;
-    setActiveSession({ kind: 'main' });
+    activeTaskRef.current = activeTask;
+    setDirectoryOwner(null);
+    setActiveSession(activeTask.initialSession ?? { kind: 'main' });
     setActivities([]);
     setMainSegments([]);
     setCurrentMainSeg(0);
@@ -438,7 +466,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     setSnapshotCursor(0);
     setEarliestCursor(0);
     setHasMore(false);
-    setHistReady(false);
     setExpandedTools({});
 
     setTaskLlm(null);
@@ -453,27 +480,49 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     setLlmRecModelFilter('');
     setLlmRecPage(0);
     setExpandedLlmRecords({});
+    setSavingTaskLlm(false);
+    setClearingLlmRecs(false);
+    setClearLlmRecConfirmOpen(false);
+    setRevealSecrets(false);
+    setLlmRecLoading(false);
+    setTaskIntelLoading(false);
     setTaskIntel(null);
 
     void loadDirectory(activeTask.nodeId, activeTask.taskId);
     void loadTaskLlm(activeTask.nodeId, activeTask.taskId);
+    return () => {
+      activeTaskRef.current = null;
+      dirReqRef.current++;
+      llmReqRef.current++;
+      llmRecReqRef.current++;
+      taskIntelReqRef.current++;
+    };
   }, [activeTask, loadDirectory, loadTaskLlm]);
 
   const sessionQueryKey = useMemo(() => {
     if (activeSession.kind === 'plan') return 'plan';
     if (activeSession.kind === 'audit') return 'audit';
     if (activeSession.kind === 'intent') return `intent:${activeSession.intentId}`;
-    if (activeSession.seg && activeSession.seg > 0) return `main:${activeSession.seg}`;
-    return 'main';
-  }, [activeSession]);
+    return `main:${activeSession.seg ?? currentMainSeg}`;
+  }, [activeSession, currentMainSeg]);
+
+  // Identity changes even on A → B → A. Late actions cannot start a history
+  // reload for a previous view or subscribe with another task's cursor.
+  const historyView = useMemo(() => {
+    if (!activeTask || directoryOwner !== activeTask || tab !== 'chat' || taskViewTab !== 'chat') return null;
+    return { task: activeTask, session: sessionQueryKey, source: dataSource };
+  }, [activeTask, directoryOwner, tab, taskViewTab, sessionQueryKey, dataSource]);
+  const currentView = useRef(historyView);
+  const [loadedView, setLoadedView] = useState<typeof historyView>(null);
 
   const loadHistory = useCallback(
     async (before = 0, appendOlder = false) => {
-      if (!activeTask) return;
+      if (!historyView || currentView.current !== historyView) return;
+      const { task: activeTask } = historyView;
       const reqId = ++histReqRef.current;
-      const expectedKey = `${activeTask.nodeId}:${activeTask.taskId}`;
       if (!appendOlder) {
-        setHistReady(false);
+        setLoadedView(null);
+        setHasMore(false);
         setActivities([]);
         setSnapshotCursor(0);
         setEarliestCursor(0);
@@ -481,9 +530,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       setHistLoading(true);
       try {
         const qs = new URLSearchParams({
-          session: sessionQueryKey,
+          session: historyView.session,
           limit: '200',
-          source: dataSource,
+          source: historyView.source,
         });
         if (before > 0) qs.set('before', String(before));
         const res = await apiFetch<{
@@ -495,15 +544,17 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         }>(
           `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/sessions/history?${qs.toString()}`,
         );
-        if (histReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+        if (histReqRef.current !== reqId) return;
         setHistSource(res.source);
         setHasMore(Boolean(res.has_more));
         setEarliestCursor(res.earliest_cursor || 0);
         if (!appendOlder) {
           setSnapshotCursor(res.snapshot_cursor || 0);
           setActivities(res.items || []);
-          setHistReady(true);
-          window.setTimeout(() => streamEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+          setLoadedView(historyView);
+          window.setTimeout(() => {
+            if (currentView.current === historyView) streamEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+          }, 60);
         } else {
           setActivities((prev) => {
             const seen = new Set(prev.map((a) => a.seq));
@@ -512,25 +563,30 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           });
         }
       } catch (err) {
-        if (histReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+        if (histReqRef.current !== reqId) return;
         if (!appendOlder) {
           setActivities([]);
-          setHistReady(true);
         }
         notify('error', err instanceof Error ? err.message : String(err));
       } finally {
-        if (histReqRef.current === reqId && activeTaskKeyRef.current === expectedKey) {
+        if (histReqRef.current === reqId) {
           setHistLoading(false);
         }
       }
     },
-    [activeTask, sessionQueryKey, dataSource, notify],
+    [historyView, notify],
   );
 
-  useEffect(() => {
-    if (!activeTask || taskViewTab !== 'chat') return;
-    void loadHistory(0, false);
-  }, [activeTask, taskViewTab, sessionQueryKey, dataSource, loadHistory]);
+  useLayoutEffect(() => {
+    currentView.current = historyView;
+    setExpandedTools({});
+    setLoadedView(null);
+    if (historyView) void loadHistory();
+    return () => {
+      currentView.current = null;
+      histReqRef.current++;
+    };
+  }, [historyView, loadHistory]);
 
   useEffect(() => {
     if (!activeTask) return;
@@ -541,56 +597,21 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   }, [activeTask, taskViewTab, loadLlmRecords, loadTaskIntel]);
 
-  // Strict per-task + per-channel + per-main-segment SSE stream
   useEffect(() => {
-    if (
-      !activeTask ||
-      taskViewTab !== 'chat' ||
-      !liveStreamEnabled ||
-      histSource !== 'live' ||
-      !histReady ||
-      histLoading
-    ) {
-      return;
-    }
-    const streamTaskKey = `${activeTask.nodeId}:${activeTask.taskId}`;
-    const effectiveSeg = activeSession.kind === 'main' ? (activeSession.seg ?? currentMainSeg) : 0;
-
-    return openNodeSessionStream(activeTask.nodeId, activeTask.taskId, snapshotCursor, (incoming) => {
-      if (activeTaskKeyRef.current !== streamTaskKey) return;
-
-      if (activeSession.kind === 'audit') {
-        if (!['llm_switch', 'llm_failover', 'intercept_request'].includes(incoming.kind)) return;
-      } else if (activeSession.kind === 'intent') {
-        if (String(incoming.intent_id ?? '') !== String(activeSession.intentId)) return;
-      } else if (activeSession.kind === 'plan') {
-        if (incoming.intent_id !== undefined && incoming.intent_id !== null && String(incoming.intent_id) !== '') {
-          return;
-        }
-        if (incoming.worker !== 'planner') return;
-      } else {
-        if (incoming.intent_id !== undefined && incoming.intent_id !== null && String(incoming.intent_id) !== '') {
-          return;
-        }
-        if (incoming.worker === 'planner') return;
-        if (effectiveSeg > 0 && incoming.main_seg && Number(incoming.main_seg) !== effectiveSeg) {
-          return;
-        }
-      }
-
+    if (!historyView || loadedView !== historyView || !liveStreamEnabled || histSource !== 'live') return;
+    let closed = false;
+    const { nodeId, taskId } = historyView.task;
+    const close = openNodeSessionStream(nodeId, taskId, snapshotCursor, (incoming) => {
+      if (closed || currentView.current !== historyView) return;
+      if (incoming.task_id != null && String(incoming.task_id) !== taskId) return;
+      if (!belongsToChannel(incoming, activeSession, currentMainSeg)) return;
       setActivities((prev) => (prev.some((a) => a.seq === incoming.seq) ? prev : [...prev, incoming]));
     });
-  }, [
-    activeTask,
-    taskViewTab,
-    liveStreamEnabled,
-    histSource,
-    histReady,
-    histLoading,
-    snapshotCursor,
-    activeSession,
-    currentMainSeg,
-  ]);
+    return () => {
+      closed = true;
+      close();
+    };
+  }, [historyView, loadedView, liveStreamEnabled, histSource, snapshotCursor, activeSession, currentMainSeg]);
 
   const toggleToolDetail = async (act: AgentActivityItem) => {
     const cur = expandedTools[act.seq];
@@ -598,25 +619,29 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       setExpandedTools((prev) => ({ ...prev, [act.seq]: { ...cur, open: false } }));
       return;
     }
-    if (act.detail !== undefined || cur?.detail !== undefined || !activeTask) {
+    if (cur?.loading) {
+      setExpandedTools((prev) => ({ ...prev, [act.seq]: { ...cur, open: true } }));
+      return;
+    }
+    if (act.detail || cur?.detail !== undefined || !activeTask) {
       setExpandedTools((prev) => ({
         ...prev,
         [act.seq]: { open: true, detail: cur?.detail ?? act.detail ?? '' },
       }));
       return;
     }
-    const reqTaskKey = `${activeTask.nodeId}:${activeTask.taskId}`;
     setExpandedTools((prev) => ({ ...prev, [act.seq]: { open: true, loading: true } }));
+    let detail: string;
     try {
       const res = await apiFetch<{ detail: string }>(
         `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/activity/${act.seq}`,
       );
-      if (activeTaskKeyRef.current !== reqTaskKey) return;
-      setExpandedTools((prev) => ({ ...prev, [act.seq]: { open: true, detail: res.detail || '(无详情)' } }));
+      detail = res.detail || '(无详情)';
     } catch {
-      if (activeTaskKeyRef.current !== reqTaskKey) return;
-      setExpandedTools((prev) => ({ ...prev, [act.seq]: { open: true, detail: '(详情加载失败)' } }));
+      detail = '(详情加载失败)';
     }
+    if (currentView.current !== historyView) return;
+    setExpandedTools((prev) => ({ ...prev, [act.seq]: { open: prev[act.seq]?.open ?? false, detail } }));
   };
 
   const toggleLlmRecordDetail = async (rec: TaskLLMRecordItem) => {
@@ -625,30 +650,34 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       setExpandedLlmRecords((prev) => ({ ...prev, [rec.id]: { ...cur, open: false } }));
       return;
     }
+    if (cur?.loading) {
+      setExpandedLlmRecords((prev) => ({ ...prev, [rec.id]: { ...cur, open: true } }));
+      return;
+    }
     if (cur?.detail || !activeTask) {
       setExpandedLlmRecords((prev) => ({ ...prev, [rec.id]: { open: true, detail: cur?.detail ?? rec } }));
       return;
     }
-    const reqTaskKey = `${activeTask.nodeId}:${activeTask.taskId}`;
     setExpandedLlmRecords((prev) => ({ ...prev, [rec.id]: { open: true, loading: true } }));
+    let result: { detail?: TaskLLMRecordItem; error?: string };
     try {
       const res = await apiFetch<{ record: TaskLLMRecordItem }>(
         `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/llm-records/${rec.id}`,
       );
-      if (activeTaskKeyRef.current !== reqTaskKey) return;
-      setExpandedLlmRecords((prev) => ({ ...prev, [rec.id]: { open: true, detail: res.record } }));
+      result = { detail: res.record };
     } catch (err) {
-      if (activeTaskKeyRef.current !== reqTaskKey) return;
-      setExpandedLlmRecords((prev) => ({
-        ...prev,
-        [rec.id]: { open: true, error: err instanceof Error ? err.message : String(err) },
-      }));
+      result = { error: err instanceof Error ? err.message : String(err) };
     }
+    if (activeTaskRef.current !== activeTask) return;
+    setExpandedLlmRecords((prev) => {
+      const entry = prev[rec.id];
+      if (!entry?.loading) return prev;
+      return { ...prev, [rec.id]: { open: entry.open, ...result } };
+    });
   };
 
   const handleSaveTaskLlm = async (opts: { resetDefault?: boolean; useFleetTemplates?: boolean } = {}) => {
     if (!activeTask) return;
-    const reqKey = `${activeTask.nodeId}:${activeTask.taskId}`;
     const targetTaskId = activeTask.taskId;
     setSavingTaskLlm(true);
     try {
@@ -669,7 +698,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(targetTaskId)}/llm`,
         { method: 'PUT', body: JSON.stringify(body) },
       );
-      if (activeTaskKeyRef.current !== reqKey) return;
+      if (activeTaskRef.current !== activeTask) return;
+      llmReqRef.current++;
+      setTaskLlmLoading(false);
+      setTaskLlmError('');
       setTaskLlm(updated);
       setEditProfileIds(updated.llm_profile_ids || []);
       setEditActiveProfileId(updated.active_llm_profile_id || 0);
@@ -682,17 +714,16 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           : `已更新任务 #${targetTaskId} 独立 LLM 模型配置`,
       );
     } catch (err) {
-      if (activeTaskKeyRef.current === reqKey) {
+      if (activeTaskRef.current === activeTask) {
         notify('error', err instanceof Error ? err.message : String(err));
       }
     } finally {
-      setSavingTaskLlm(false);
+      if (activeTaskRef.current === activeTask) setSavingTaskLlm(false);
     }
   };
 
   const handleClearTaskLlmRecords = async () => {
     if (!activeTask) return;
-    const reqKey = `${activeTask.nodeId}:${activeTask.taskId}`;
     const targetTaskId = activeTask.taskId;
     setClearingLlmRecs(true);
     try {
@@ -700,18 +731,21 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(targetTaskId)}/llm-records`,
         { method: 'DELETE' },
       );
-      if (activeTaskKeyRef.current !== reqKey) return;
+      if (activeTaskRef.current !== activeTask) return;
+      llmRecReqRef.current++;
+      setLlmRecLoading(false);
+      setLlmRecPage(0);
       setClearLlmRecConfirmOpen(false);
       setLlmRecords([]);
       setLlmRecordsTotal(0);
       setExpandedLlmRecords({});
       notify('success', `已清空任务 #${targetTaskId} 的 ${res.deleted} 条 LLM 会话记录`);
     } catch (err) {
-      if (activeTaskKeyRef.current === reqKey) {
+      if (activeTaskRef.current === activeTask) {
         notify('error', err instanceof Error ? err.message : String(err));
       }
     } finally {
-      setClearingLlmRecs(false);
+      if (activeTaskRef.current === activeTask) setClearingLlmRecs(false);
     }
   };
 
@@ -720,19 +754,18 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     const key = `${activeTask.nodeId}:${activeTask.taskId}`;
     setUploadingChat(true);
     try {
-      const added: Array<{ name: string; path: string; size: number }> = [];
-      for (const f of Array.from(files)) {
+      const selectedFiles = Array.from(files);
+      for (const f of selectedFiles) {
         const res = await apiUploadRawFile<{ attachments: Array<{ name: string; path: string; size: number }> }>(
           `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/chat/upload`,
           f,
         );
-        added.push(...(res.attachments || []));
+        setDraftAttsByTask((prev) => ({
+          ...prev,
+          [key]: [...(prev[key] || []), ...(res.attachments || [])],
+        }));
       }
-      setDraftAttsByTask((prev) => ({
-        ...prev,
-        [key]: [...(prev[key] || []), ...added],
-      }));
-      notify('success', `已上传 ${added.length} 个附件`);
+      notify('success', `任务 #${activeTask.taskId} 已上传 ${selectedFiles.length} 个文件`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -745,16 +778,15 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     if (!files || files.length === 0) return;
     setUploadingChat(true);
     try {
-      const added: TemplateAttachmentRecord[] = [];
-      for (const f of Array.from(files)) {
+      const selectedFiles = Array.from(files);
+      for (const f of selectedFiles) {
         const res = await apiUploadRawFile<{ attachment: TemplateAttachmentRecord }>(
           '/api/attachments/upload',
           f,
         );
-        added.push(res.attachment);
+        setBroadcastAttachments((prev) => [...prev, res.attachment]);
       }
-      setBroadcastAttachments((prev) => [...prev, ...added]);
-      notify('success', `已上传 ${added.length} 个群发公共附件`);
+      notify('success', `已上传 ${selectedFiles.length} 个群发公共附件`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -764,11 +796,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   };
 
   const handleSendSingleChat = async () => {
-    if (!activeTask || (!chatText.trim() && chatAttachments.length === 0)) return;
-    const sendKey = `${activeTask.nodeId}:${activeTask.taskId}`;
-    setSendingChat(true);
+    if (!activeTask || !historyView || sendingChat || uploadingChat || (!chatText.trim() && !chatAttachments.length)) return;
+    const sendKey = activeTaskKey;
+    setSendingTasks((prev) => ({ ...prev, [sendKey]: true }));
     try {
-      const seg = activeSession.kind === 'main' ? (activeSession.seg ?? (currentMainSeg || undefined)) : undefined;
+      const seg = activeSession.kind === 'main' ? activeSession.seg ?? currentMainSeg : undefined;
       await apiFetch(
         `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/chat`,
         {
@@ -776,22 +808,23 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           body: JSON.stringify({ message: chatText.trim(), attachments: chatAttachments, seg }),
         },
       );
-      setDraftTextByTask((prev) => ({ ...prev, [sendKey]: '' }));
-      setDraftAttsByTask((prev) => ({ ...prev, [sendKey]: [] }));
-      if (activeTaskKeyRef.current === sendKey) {
-        void loadHistory(0, false);
-      }
+      setDraftTextByTask((prev) => prev[sendKey] === chatText ? { ...prev, [sendKey]: '' } : prev);
+      setDraftAttsByTask((prev) => ({
+        ...prev,
+        [sendKey]: (prev[sendKey] || []).filter((file) => !chatAttachments.includes(file)),
+      }));
+      void loadHistory();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
-      setSendingChat(false);
+      setSendingTasks((prev) => ({ ...prev, [sendKey]: false }));
     }
   };
 
   const checkedList = Object.values(checkedTargets);
 
   const handleSendBroadcast = async () => {
-    if (checkedList.length === 0) return;
+    if (checkedList.length === 0 || broadcastSending || uploadingChat) return;
     if (!broadcastText.trim() && broadcastAttachments.length === 0) {
       notify('error', '请输入群发指令或添加附件');
       return;
@@ -808,14 +841,17 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         }),
       });
       setBroadcastResults(res.results || []);
-      setBroadcastText('');
-      setBroadcastAttachments([]);
-      const okCount = (res.results || []).filter((r) => r.ok).length;
-      notify('success', `群发完成：${okCount}/${res.results.length} 个主 Agent 已接收指令`);
-      if (activeTask && checkedTargets[`${activeTask.nodeId}:${activeTask.taskId}`]) {
-        void loadHistory(0, false);
+      const okCount = res.results.filter((r) => r.ok).length;
+      const allSent = okCount === checkedList.length;
+      if (allSent) {
+        setBroadcastText((prev) => prev === broadcastText ? '' : prev);
+        setBroadcastAttachments((prev) => prev.filter((file) => !broadcastAttachments.includes(file)));
       }
-      void apiFetch('/api/sessions/collect', { method: 'POST', body: '{}' }).then(() => void loadHubData());
+      notify(allSent ? 'success' : 'error', `群发完成：${okCount}/${checkedList.length} 个主 Agent 已接收指令`);
+      if (checkedTargets[activeTaskKey]) void loadHistory();
+      void apiFetch('/api/sessions/collect', { method: 'POST', body: '{}' })
+        .then(() => refreshHub.current())
+        .catch(() => notify('error', '群发后的会话索引刷新失败'));
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -830,6 +866,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/chat/stop`,
         { method: 'POST', body: '{}' },
       );
+      if (activeTaskRef.current !== activeTask) return;
       setChatRunning(false);
       notify('success', '已发送停止主 Agent 指令');
     } catch (err) {
@@ -844,9 +881,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/sessions/new-main`,
         { method: 'POST', body: '{}' },
       );
+      if (activeTaskRef.current !== activeTask) return;
       notify('success', `已新建主 Agent 会话段 #${out.seq}`);
+      if (currentView.current === historyView) setActiveSession({ kind: 'main', seg: out.current ?? out.seq });
       await loadDirectory(activeTask.nodeId, activeTask.taskId);
-      setActiveSession({ kind: 'main', seg: out.current || out.seq });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     }
@@ -865,8 +903,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         }),
       });
       const totalNew = res.results.reduce((a, r) => a + r.archived_new, 0);
-      await loadHubData();
-      notify('success', `归档完成：新增 ${totalNew} 条会话记录`);
+      await refreshHub.current();
+      const failures = res.results.filter((r) => r.error);
+      notify(failures.length ? 'error' : 'success',
+        `归档新增 ${totalNew} 条记录${failures.length ? `，${failures.length} 个任务失败：${failures[0].error}` : ''}`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -903,8 +943,21 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     window.setTimeout(() => composerRef.current?.focus(), 60);
   };
 
+  useLayoutEffect(() => {
+    archiveReqRef.current++;
+    setArchiveResults([]);
+    setSearchingArchive(false);
+  }, [activeTaskKey, nodeFilter]);
+
   const handleArchiveSearch = async (overrideOnlyActive?: boolean) => {
     const scopeOnlyActive = overrideOnlyActive !== undefined ? overrideOnlyActive : onlyActiveTaskArchive;
+    const request = ++archiveReqRef.current;
+    setArchiveResults([]);
+    if (scopeOnlyActive && !activeTask) {
+      setSearchingArchive(false);
+      notify('error', '请先选择任务');
+      return;
+    }
     setSearchingArchive(true);
     try {
       const qs = new URLSearchParams();
@@ -916,11 +969,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         qs.set('node_id', nodeFilter);
       }
       const res = await apiFetch<{ items: ArchivedSearchItem[] }>(`/api/sessions/archive/search?${qs.toString()}`);
-      setArchiveResults(res.items || []);
+      if (archiveReqRef.current === request) setArchiveResults(res.items || []);
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : String(err));
+      if (archiveReqRef.current === request) notify('error', err instanceof Error ? err.message : String(err));
     } finally {
-      setSearchingArchive(false);
+      if (archiveReqRef.current === request) setSearchingArchive(false);
     }
   };
 
@@ -963,16 +1016,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
   const effectiveMainSeg = activeSession.kind === 'main' ? (activeSession.seg ?? currentMainSeg) : 0;
 
-  const visibleActivities = useMemo(() => {
-    let list = activities.filter((a) => a.kind !== 'usage');
-    if (activeSession.kind === 'main' && effectiveMainSeg > 0 && mainSegments.length > 1) {
-      list = list.filter((a) => a.main_seg === undefined || a.main_seg === 0 || a.main_seg === effectiveMainSeg);
-    }
-    if (activeSession.kind === 'audit') {
-      list = list.filter((a) => ['llm_switch', 'llm_failover', 'intercept_request'].includes(a.kind));
-    }
-    return list;
-  }, [activities, activeSession.kind, effectiveMainSeg, mainSegments.length]);
+  const visibleActivities = useMemo(
+    () => activities.filter((a) => a.kind !== 'usage' && belongsToChannel(a, activeSession, currentMainSeg)),
+    [activities, activeSession, currentMainSeg],
+  );
 
   const activeIndex = useMemo(
     () =>
@@ -1242,7 +1289,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             <div
                               key={key}
                               onClick={() =>
-                                setActiveTask({
+                                !isActive && setActiveTask({
                                   nodeId: s.node_id,
                                   taskId: s.task_id,
                                   taskName: s.task_name,
@@ -1455,7 +1502,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                   {/* Agent Chat Sub-Channel Switcher (Main segments, Planner, System Audit, Workers) */}
                   {taskViewTab === 'chat' && (
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {(mainSegments.length > 0 ? mainSegments : [{ seq: currentMainSeg || 1, created_at: '' }]).map(
+                      {(mainSegments.length > 0 ? mainSegments : [{ seq: currentMainSeg, created_at: '' }]).map(
                         (seg) => {
                           const active = activeSession.kind === 'main' && seg.seq === effectiveMainSeg;
                           return (
@@ -1477,7 +1524,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                       <button
                         type="button"
                         onClick={() => void handleNewMainSegment()}
-                        disabled={Boolean(dirError)}
+                        disabled={dirLoading || Boolean(dirError)}
                         className={`px-2 py-1 text-xs inline-flex items-center gap-1 whitespace-nowrap ${BTN_SECONDARY}`}
                       >
                         <Plus className="w-3 h-3" /> 新段
@@ -1511,7 +1558,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             onChange={(e) => {
                               const iid = e.target.value;
                               if (!iid) {
-                                setActiveSession({ kind: 'main', seg: currentMainSeg || undefined });
+                                setActiveSession({ kind: 'main', seg: currentMainSeg });
                                 return;
                               }
                               const hit = intents.find((it) => String(it.id) === iid);
@@ -1775,7 +1822,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             />
                             <button
                               type="button"
-                              disabled={broadcastSending || (!broadcastText.trim() && broadcastAttachments.length === 0)}
+                              disabled={broadcastSending || uploadingChat || (!broadcastText.trim() && broadcastAttachments.length === 0)}
                               onClick={() => void handleSendBroadcast()}
                               className={`h-9 px-4 text-xs flex items-center gap-1.5 whitespace-nowrap ${BTN_ACCENT}`}
                             >
@@ -1837,7 +1884,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                   void handleSendSingleChat();
                                 }
                               }}
-                              placeholder={`给 ${activeNodeName} · #${activeTask.taskId}（段 #${effectiveMainSeg || 1}）主 Agent 发消息（草稿仅属本任务）...`}
+                              placeholder={`给 ${activeNodeName} · #${activeTask.taskId}（段 #${effectiveMainSeg}）主 Agent 发消息（草稿仅属本任务）...`}
                               className={`${TEXTAREA_CLS} text-xs resize-none min-h-[38px]`}
                             />
                             {chatRunning && (
@@ -1851,7 +1898,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             )}
                             <button
                               type="button"
-                              disabled={sendingChat || (!chatText.trim() && chatAttachments.length === 0)}
+                              disabled={!historyView || sendingChat || uploadingChat || (!chatText.trim() && chatAttachments.length === 0)}
                               onClick={() => void handleSendSingleChat()}
                               className={`h-9 px-4 text-xs flex items-center gap-1.5 whitespace-nowrap ${BTN_PRIMARY}`}
                             >
@@ -1866,7 +1913,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             type="button"
                             onClick={() => {
                               setDataSource('auto');
-                              setActiveSession({ kind: 'main', seg: currentMainSeg || undefined });
+                              setActiveSession({ kind: 'main', seg: currentMainSeg });
                             }}
                             className={`px-3 py-1.5 ${BTN_PRIMARY}`}
                           >
@@ -1889,10 +1936,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             const val = e.target.value;
                             setLlmRecSessionFilter(val);
                             setLlmRecPage(0);
-                            void loadLlmRecords(activeTask.nodeId, activeTask.taskId, {
-                              session: val,
-                              page: 0,
-                            });
                           }}
                           className={`${SELECT_CLS} h-8 text-xs w-40`}
                         >
@@ -1903,17 +1946,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         </select>
                         <input
                           value={llmRecModelFilter}
-                          onChange={(e) => setLlmRecModelFilter(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              setLlmRecPage(0);
-                              void loadLlmRecords(activeTask.nodeId, activeTask.taskId, {
-                                model: llmRecModelFilter,
-                                page: 0,
-                              });
-                            }
+                          onChange={(e) => {
+                            setLlmRecModelFilter(e.target.value);
+                            setLlmRecPage(0);
                           }}
-                          placeholder="按模型名过滤 (回车查询)..."
+                          placeholder="按完整模型名过滤..."
                           className={`${INPUT_CLS} h-8 w-52 font-mono text-xs`}
                         />
                         <button
@@ -2001,29 +2038,23 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                           {exp.detail.error}
                                         </div>
                                       )}
-                                      {exp.detail.request_body && (
-                                        <div>
+                                      {[
+                                        ['原始请求', exp.detail.raw_request],
+                                        ['原始响应', exp.detail.raw_response],
+                                        ['请求正文', exp.detail.request_body],
+                                        ['响应正文', exp.detail.response_body],
+                                      ].map(([label, body]) => body && (
+                                        <div key={label}>
                                           <div className="flex items-center justify-between mb-1">
-                                            <span className="font-semibold text-ink-secondary">Request Body</span>
-                                            <CopyButton text={prettyMaybeJson(exp.detail.request_body)} label="复制请求" />
-                                          </div>
-                                          <pre className="bg-terminal border border-line rounded-lg p-3 text-[11px] font-mono text-sky-300 max-h-64 overflow-y-auto whitespace-pre-wrap break-all">
-                                            {prettyMaybeJson(exp.detail.request_body)}
-                                          </pre>
-                                        </div>
-                                      )}
-                                      {exp.detail.response_body && (
-                                        <div>
-                                          <div className="flex items-center justify-between mb-1">
-                                            <span className="font-semibold text-ink-secondary">Response Body</span>
-                                            <CopyButton text={prettyMaybeJson(exp.detail.response_body)} label="复制响应" />
+                                            <span className="font-semibold text-ink-secondary">{label}</span>
+                                            <CopyButton text={body} label="复制" />
                                           </div>
                                           <pre className="bg-terminal border border-line rounded-lg p-3 text-[11px] font-mono text-emerald-300 max-h-64 overflow-y-auto whitespace-pre-wrap break-all">
-                                            {prettyMaybeJson(exp.detail.response_body)}
+                                            {prettyMaybeJson(body)}
                                           </pre>
                                         </div>
-                                      )}
-                                      {!exp.detail.request_body && !exp.detail.response_body && (
+                                      ))}
+                                      {!exp.detail.raw_request && !exp.detail.raw_response && !exp.detail.request_body && !exp.detail.response_body && (
                                         <div className="text-ink-muted">该条记录未留存请求/响应正文。</div>
                                       )}
                                     </>
@@ -2046,7 +2077,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 onClick={() => {
                                   const next = Math.max(0, llmRecPage - 1);
                                   setLlmRecPage(next);
-                                  void loadLlmRecords(activeTask.nodeId, activeTask.taskId, { page: next });
                                 }}
                                 className={`px-3 py-1 ${BTN_SECONDARY}`}
                               >
@@ -2058,7 +2088,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 onClick={() => {
                                   const next = llmRecPage + 1;
                                   setLlmRecPage(next);
-                                  void loadLlmRecords(activeTask.nodeId, activeTask.taskId, { page: next });
                                 }}
                                 className={`px-3 py-1 ${BTN_SECONDARY}`}
                               >
@@ -2653,7 +2682,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         type="button"
                         onClick={() => {
                           setDataSource('archive');
-                          setActiveTask({ nodeId: item.node_id, taskId: item.task_id });
+                          setActiveTask({ nodeId: item.node_id, taskId: item.task_id, initialSession: archivedChannel(item) });
                           setTaskViewTab('chat');
                           setTab('chat');
                         }}

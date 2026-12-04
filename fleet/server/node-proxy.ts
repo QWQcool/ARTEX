@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import tls from 'node:tls';
 import zlib from 'node:zlib';
 
 export const PROXY_NODE_COOKIE = '__fleet_proxy_node';
@@ -64,6 +63,8 @@ const ARTEX_SUBPANEL_PREFIXES = [
 
 const ARTEX_SUBPANEL_EXACT_FILES = new Set([
   '/logo.png',
+  '/logo.svg',
+  '/logo.webp',
   '/icon.png',
   '/favicon.ico',
   '/robots.txt',
@@ -86,7 +87,7 @@ function escapeHtml(text: string): string {
 
 export function sanitizeNextPath(raw?: string): string {
   const s = (raw || '').trim();
-  if (!s.startsWith('/') || s.startsWith('//')) return '/';
+  if (!s.startsWith('/') || s.startsWith('//') || /[\\\x00-\x1f]/.test(s)) return '/';
   return s;
 }
 
@@ -101,40 +102,36 @@ export function joinUpstreamPath(basePathname: string, reqUrl: string): string {
   const cleanBase = (basePathname || '').replace(/\/+$/, '');
   const cleanReq = reqUrl && reqUrl.startsWith('/') ? reqUrl : `/${reqUrl || ''}`;
   if (!cleanBase || cleanBase === '/') return cleanReq;
-  if (
-    cleanReq === cleanBase ||
-    cleanReq.startsWith(`${cleanBase}/`) ||
-    cleanReq.startsWith(`${cleanBase}?`)
-  ) {
-    return cleanReq;
+  if (cleanReq === cleanBase || cleanReq.startsWith(`${cleanBase}?`)) {
+    return `${cleanBase}/${cleanReq.slice(cleanBase.length)}`;
   }
+  if (cleanReq.startsWith(`${cleanBase}/`)) return cleanReq;
   return `${cleanBase}${cleanReq}`;
 }
 
 /** Strip internal loopback origin and upstream base pathname from Location headers so redirects stay inside proxy. */
 export function rewriteUpstreamLocationHeader(location: string, upstreamUrl: URL): string {
-  let rewritten = location.replace(
-    /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(\/.*)$/i,
-    '$1',
-  );
-  if (rewritten === upstreamUrl.origin) {
-    rewritten = '/';
-  } else if (rewritten.startsWith(`${upstreamUrl.origin}/`)) {
-    rewritten = rewritten.slice(upstreamUrl.origin.length);
+  let path = location;
+  if (/^(?:https?:)?\/\//i.test(location)) {
+    let url: URL;
+    try {
+      url = new URL(location, upstreamUrl);
+    } catch {
+      return location;
+    }
+    if (url.origin !== upstreamUrl.origin && !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
+      return location;
+    }
+    path = url.pathname + url.search + url.hash;
   }
-  const cleanBase = (upstreamUrl.pathname || '').replace(/\/+$/, '');
-  if (cleanBase && cleanBase !== '/') {
-    if (rewritten === cleanBase) {
-      return '/';
-    }
-    if (rewritten.startsWith(`${cleanBase}/`)) {
-      return rewritten.slice(cleanBase.length);
-    }
-    if (rewritten.startsWith(`${cleanBase}?`)) {
-      return `/${rewritten.slice(cleanBase.length)}`;
-    }
+  if (!path.startsWith('/')) return path;
+  const base = upstreamUrl.pathname.replace(/\/+$/, '');
+  const rest = path.slice(base.length);
+  if (base && path.startsWith(base) && (!rest || /^[/?#]/.test(rest))) {
+    path = rest.startsWith('/') ? rest : `/${rest}`;
   }
-  return rewritten;
+  // A second slash after stripping the mount must never become a new authority.
+  return sanitizeNextPath(path);
 }
 
 /** Rewrite upstream Set-Cookie Path=/<suffix> to Path=/ when proxied through Fleet's root origin. */
@@ -144,11 +141,16 @@ export function rewriteUpstreamSetCookieHeaders(
 ): string | string[] | undefined {
   if (!setCookies) return setCookies;
   const cleanBase = (basePathname || '').replace(/\/+$/, '');
-  if (!cleanBase || cleanBase === '/') return setCookies;
-  const escaped = cleanBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`(;\\s*Path=)${escaped}\\/?(?=;|$)`, 'gi');
-  const rewriteOne = (cookie: string) => cookie.replace(re, '$1/');
-  return Array.isArray(setCookies) ? setCookies.map(rewriteOne) : rewriteOne(setCookies);
+  const cookies = Array.isArray(setCookies) ? setCookies : [setCookies];
+  const rewritten = cookies
+    .filter((cookie) => ![PROXY_NODE_COOKIE, 'artex_gate'].includes(cookie.split('=', 1)[0].trim()))
+    .map((cookie) => cookie
+      .replace(/;\s*Domain\s*=[^;]*/gi, '')
+      .replace(/(;\s*Path\s*=\s*)([^;]*)/i, (attr, prefix: string, path: string) => {
+        if (path === cleanBase) return prefix + '/';
+        return cleanBase && path.startsWith(cleanBase + '/') ? prefix + path.slice(cleanBase.length) : attr;
+      }));
+  return Array.isArray(setCookies) ? rewritten : rewritten[0];
 }
 
 export function parseCookies(cookieHeader?: string): Record<string, string> {
@@ -184,6 +186,10 @@ export function stripCookieFromHeader(
       return name !== cookieName;
     });
   return kept.length > 0 ? kept.join('; ') : undefined;
+}
+
+function upstreamCookies(header?: string): string | undefined {
+  return stripCookieFromHeader(stripCookieFromHeader(header, PROXY_NODE_COOKIE), 'artex_gate');
 }
 
 export function isFleetExclusiveApiPath(pathname: string): boolean {
@@ -377,9 +383,9 @@ export class NodeProxyManager {
     this.targets.delete(nodeId);
   }
 
-  getTargetBasePath(nodeId: string): string {
+  getTargetBasePath(nodeId: string): string | undefined {
     const entry = this.targets.get(nodeId);
-    if (!entry?.targetBaseUrl) return '';
+    if (!entry?.targetBaseUrl) return undefined;
     try {
       const u = new URL(entry.targetBaseUrl);
       const p = (u.pathname || '').replace(/\/+$/, '');
@@ -586,10 +592,7 @@ export class NodeProxyManager {
       };
       delete forwardHeaders['x-frame-options'];
 
-      const rawCookie = Array.isArray(req.headers.cookie)
-        ? req.headers.cookie.join('; ')
-        : req.headers.cookie;
-      const cleanedCookie = stripCookieFromHeader(rawCookie, PROXY_NODE_COOKIE);
+      const cleanedCookie = upstreamCookies(req.headers.cookie);
       if (cleanedCookie) {
         forwardHeaders.cookie = cleanedCookie;
       } else {
@@ -601,7 +604,7 @@ export class NodeProxyManager {
       const proxyReq = requester(
         {
           agent: isHttps ? this.httpsAgent : this.agent,
-          hostname: upstreamUrl.hostname,
+          hostname: upstreamUrl.hostname.replace(/^\[|\]$/g, ''),
           port: upstreamUrl.port ? Number(upstreamUrl.port) : isHttps ? 443 : 80,
           method,
           path: effectivePath,
@@ -739,45 +742,54 @@ export class NodeProxyManager {
     const upstreamUrl = new URL(targetUrl);
     const isHttps = upstreamUrl.protocol === 'https:';
     const port = upstreamUrl.port ? Number(upstreamUrl.port) : isHttps ? 443 : 80;
-    const onUpstreamConnected = () => {
-      const upgradePath = joinUpstreamPath(upstreamUrl.pathname, req.url || '/');
-      const headerLines = [`${req.method || 'GET'} ${upgradePath} HTTP/${req.httpVersion}`];
-      for (const [k, v] of Object.entries(req.headers)) {
-        if (v === undefined) continue;
-        const lower = k.toLowerCase();
-        if (lower === 'host') {
-          headerLines.push(`${k}: ${upstreamUrl.host}`);
-          continue;
-        }
-        const joined = Array.isArray(v) ? v.join(', ') : v;
-        if (lower === 'cookie') {
-          const cleanedCookie = stripCookieFromHeader(joined, PROXY_NODE_COOKIE);
-          if (cleanedCookie) {
-            headerLines.push(`${k}: ${cleanedCookie}`);
-          }
-          continue;
-        }
-        headerLines.push(`${k}: ${joined}`);
-      }
-      headerLines.push('', '');
-      upstreamSocket.write(headerLines.join('\r\n'));
-      if (head.length > 0) upstreamSocket.write(head);
-      upstreamSocket.pipe(clientSocket);
-      clientSocket.pipe(upstreamSocket);
-    };
-    const upstreamSocket: net.Socket = isHttps
-      ? tls.connect(
-          { host: upstreamUrl.hostname, port, servername: upstreamUrl.hostname },
-          onUpstreamConnected,
-        )
-      : net.connect(port, upstreamUrl.hostname, onUpstreamConnected);
+    const headers: http.OutgoingHttpHeaders = { ...req.headers, host: upstreamUrl.host };
+    const cookie = upstreamCookies(req.headers.cookie);
+    if (cookie) headers.cookie = cookie;
+    else delete headers.cookie;
 
-    const cleanup = () => {
-      if (!clientSocket.destroyed) clientSocket.destroy();
-      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+    // Parse the handshake so reserved cookies cannot be set through a 101 response.
+    const request = (isHttps ? https : http).request({
+      hostname: upstreamUrl.hostname.replace(/^\[|\]$/g, ''),
+      port,
+      path: joinUpstreamPath(upstreamUrl.pathname, req.url || '/'),
+      headers,
+      agent: false,
+    });
+    const writeHeaders = (response: http.IncomingMessage) => {
+      const lines = [`HTTP/1.1 ${response.statusCode} ${response.statusMessage}`];
+      for (let i = 0; i < response.rawHeaders.length; i += 2) {
+        const name = response.rawHeaders[i];
+        let value = response.rawHeaders[i + 1];
+        if (name.toLowerCase() === 'set-cookie') {
+          const rewritten = rewriteUpstreamSetCookieHeaders(value, upstreamUrl.pathname);
+          if (typeof rewritten !== 'string') continue;
+          value = rewritten;
+        } else if (name.toLowerCase() === 'location') {
+          value = rewriteUpstreamLocationHeader(value, upstreamUrl);
+        }
+        if (name.toLowerCase() !== 'transfer-encoding') lines.push(`${name}: ${value}`);
+      }
+      clientSocket.write(lines.join('\r\n') + '\r\n\r\n', 'latin1');
     };
-    upstreamSocket.on('error', cleanup);
-    clientSocket.on('error', cleanup);
+    request.on('upgrade', (response, upstream, initialData) => {
+      if (clientSocket.destroyed) return upstream.destroy();
+      upstream.on('error', () => clientSocket.destroy());
+      clientSocket.once('close', () => upstream.destroy());
+      writeHeaders(response);
+      if (head.length) upstream.write(head);
+      if (initialData.length) clientSocket.write(initialData);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    request.on('response', (response) => {
+      writeHeaders(response);
+      response.on('error', () => clientSocket.destroy());
+      response.pipe(clientSocket);
+    });
+    request.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => clientSocket.destroy());
+    clientSocket.once('close', () => request.destroy());
+    request.end();
   }
 
   attachUpgradeHandler(server: http.Server): void {

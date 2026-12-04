@@ -335,7 +335,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
               goal_template: goal.trim(),
               scope_mode: 'auto',
               parse_scope_from_file: true,
-              llm_template_ids: selectedLlmIds.length > 0 ? selectedLlmIds : undefined,
+              llm_template_ids: selectedLlmIds,
               auto_sync_missing_llm: true,
               llm_rotate: true,
               coverage_enabled: true,
@@ -352,10 +352,10 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
             ? `，已自动去重 ${res.dedup_summary.skipped_targets} 条重复目标`
             : '';
         notify(
-          'success',
+          res.batch.counts.failed ? 'error' : 'success',
           `已向空闲节点下发 ${res.dispatched_now} 份${
             res.skipped_pending > 0 ? `，剩余 ${res.skipped_pending} 份已进入等待队列` : ''
-          }${dupNote}`,
+          }${dupNote}${res.batch.counts.failed ? `，失败 ${res.batch.counts.failed} 份，请查看队列详情` : ''}`,
         );
       } catch (err) {
         notify('error', err instanceof Error ? err.message : String(err));
@@ -395,7 +395,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
         }),
       });
       await Promise.all([probeIdleNodes(), onRefresh()]);
-      notify('success', `已派发给空闲节点「${targetNode.node_name}」: ${target}`);
+      notify('success', `已提交分发任务至「${targetNode.node_name}」：${target}`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {

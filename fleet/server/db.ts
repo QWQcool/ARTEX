@@ -109,6 +109,8 @@ function parseJsonObject<T>(raw: unknown, fallback: T): T {
   }
 }
 
+const FILE_QUEUE_LIMIT = 10;
+
 export class FleetDB {
   readonly db: DatabaseSync;
   private readonly masterKey: Buffer;
@@ -122,8 +124,22 @@ export class FleetDB {
     this.initSchema();
   }
 
+  // All callbacks are synchronous. Acquire the writer lock before checking capacity or fingerprints.
+  withWriteTransaction<T>(write: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = write();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   private initSchema(): void {
     this.db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
 
@@ -188,6 +204,11 @@ export class FleetDB {
         failed_nodes INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         finished_at TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE TABLE IF NOT EXISTS deploy_retry_secrets (
+        job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+        encrypted TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS job_nodes (
@@ -422,10 +443,29 @@ export class FleetDB {
       CREATE INDEX IF NOT EXISTS idx_dispatched_asset_targets_seen ON dispatched_asset_targets(first_seen_at DESC);
     `);
 
-    // Recover any interrupted 'dispatching' file items back to 'pending' on startup
-    this.db
-      .prepare("UPDATE file_dispatch_items SET status = 'pending', updated_at = ? WHERE status = 'dispatching'")
-      .run(nowIso());
+    const itemCols = this.db.prepare('PRAGMA table_info(file_dispatch_items)').all() as Array<{ name: string }>;
+    if (!itemCols.some((c) => c.name === 'owner_pid')) {
+      this.db.exec('ALTER TABLE file_dispatch_items ADD COLUMN owner_pid INTEGER NOT NULL DEFAULT 0');
+    }
+    // Opening another connection must not release a live dispatch. After a crash the
+    // remote create may already have succeeded, so require reconciliation before retry.
+    const owners = this.db.prepare(
+      "SELECT DISTINCT owner_pid FROM file_dispatch_items WHERE status = 'dispatching'",
+    ).all() as Array<{ owner_pid: number }>;
+    for (const { owner_pid } of owners) {
+      if (owner_pid > 0) {
+        try {
+          process.kill(owner_pid, 0);
+          continue;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ESRCH') continue;
+        }
+      }
+      this.db.prepare(`UPDATE file_dispatch_items SET
+        status = CASE WHEN remote_task_id <> '' THEN 'dispatched' ELSE 'failed' END,
+        error = '分发中断，请核对远端任务后再重试', updated_at = ?
+        WHERE status = 'dispatching' AND owner_pid = ?`).run(nowIso(), owner_pid);
+    }
 
     const nodeCols = this.db.prepare('PRAGMA table_info(nodes)').all() as Array<{ name: string }>;
     const existingNodeCols = new Set(nodeCols.map((c) => c.name));
@@ -599,6 +639,14 @@ export class FleetDB {
     if (!existing) return null;
 
     const ts = nowIso();
+    const host = patch.host?.trim() ?? String(existing.host);
+    const sshPort = patch.ssh_port ?? Number(existing.ssh_port);
+    const artexPort = patch.artex_port ?? Number(existing.artex_port);
+    const artexUrl = patch.artex_url?.trim().replace(/\/+$/, '') ?? String(existing.artex_url || '');
+    const accessMode = patch.access_mode ?? String(existing.access_mode);
+    const resetToken = patch.artex_password !== undefined || accessMode !== existing.access_mode ||
+      host !== existing.host || sshPort !== existing.ssh_port || artexPort !== existing.artex_port ||
+      artexUrl !== existing.artex_url;
     this.db
       .prepare(
         `UPDATE nodes SET
@@ -606,13 +654,13 @@ export class FleetDB {
           ssh_password_enc = ?, ssh_private_key_enc = ?, ssh_passphrase_enc = ?,
           use_sudo = ?, sudo_password_enc = ?, tags_json = ?,
           deploy_dir = ?, deploy_mode = ?, artex_bind_addr = ?, artex_port = ?, artex_url = ?, access_mode = ?,
-          artex_password_enc = ?, updated_at = ?
+          artex_password_enc = ?, artex_jwt_enc = ?, updated_at = ?
         WHERE id = ?`,
       )
       .run(
         patch.name !== undefined ? patch.name.trim() : String(existing.name),
-        patch.host !== undefined ? patch.host.trim() : String(existing.host),
-        patch.ssh_port !== undefined ? patch.ssh_port : Number(existing.ssh_port),
+        host,
+        sshPort,
         patch.ssh_user !== undefined ? patch.ssh_user.trim() : String(existing.ssh_user),
         patch.auth_type !== undefined ? patch.auth_type : String(existing.auth_type),
         patch.ssh_password !== undefined ? this.enc(patch.ssh_password) : String(existing.ssh_password_enc),
@@ -624,12 +672,11 @@ export class FleetDB {
         patch.deploy_dir !== undefined ? patch.deploy_dir.trim() : String(existing.deploy_dir),
         patch.deploy_mode !== undefined ? patch.deploy_mode : String(existing.deploy_mode),
         patch.artex_bind_addr !== undefined ? patch.artex_bind_addr.trim() : String(existing.artex_bind_addr),
-        patch.artex_port !== undefined ? patch.artex_port : Number(existing.artex_port),
-        patch.artex_url !== undefined
-          ? patch.artex_url.trim().replace(/\/+$/, '')
-          : String(existing.artex_url || ''),
-        patch.access_mode !== undefined ? patch.access_mode : String(existing.access_mode),
+        artexPort,
+        artexUrl,
+        accessMode,
         patch.artex_password !== undefined ? this.enc(patch.artex_password) : String(existing.artex_password_enc),
+        resetToken ? '' : String(existing.artex_jwt_enc),
         ts,
         id,
       );
@@ -823,6 +870,16 @@ export class FleetDB {
       if (updated) return { template: updated, action: 'updated' };
     }
     return { template: this.createLLMTemplate(input), action: 'created' };
+  }
+
+  saveDeployRetrySecrets(jobId: string, secrets: Record<string, string>): void {
+    this.db.prepare('INSERT INTO deploy_retry_secrets (job_id, encrypted) VALUES (?, ?)')
+      .run(jobId, this.enc(JSON.stringify(secrets)));
+  }
+
+  getDeployRetrySecrets(jobId: string): Record<string, string> {
+    const row = this.db.prepare('SELECT encrypted FROM deploy_retry_secrets WHERE job_id = ?').get(jobId) as Row | undefined;
+    return row ? JSON.parse(this.dec(row.encrypted)) : {};
   }
 
   createJob(
@@ -1026,6 +1083,21 @@ export class FleetDB {
   deleteBackup(id: string): boolean {
     const info = this.db.prepare('DELETE FROM backups WHERE id = ?').run(id);
     return Number(info.changes) > 0;
+  }
+
+  patchSnapshotTask(nodeId: string, taskId: string, patch: Record<string, unknown>): void {
+    this.withWriteTransaction(() => {
+      const row = this.db.prepare('SELECT tasks_json FROM node_snapshots WHERE node_id = ?').get(nodeId) as Row | undefined;
+      if (!row) return;
+      const tasks = parseJsonObject<Array<Record<string, unknown>>>(row.tasks_json, []);
+      if (!Array.isArray(tasks)) return;
+      const task = tasks.find((t) => String(t?.id ?? '') === taskId);
+      if (!task) return;
+      for (const [key, value] of Object.entries(patch)) {
+        if (value !== undefined) task[key] = value;
+      }
+      this.db.prepare('UPDATE node_snapshots SET tasks_json = ? WHERE node_id = ?').run(JSON.stringify(tasks), nodeId);
+    });
   }
 
   upsertSnapshot(snapshot: NodeSnapshotRecord): void {
@@ -1682,6 +1754,7 @@ export class FleetDB {
       ON CONFLICT(node_id, task_id, seq) DO UPDATE SET
         node_name = excluded.node_name,
         session_key = excluded.session_key,
+        main_seg = excluded.main_seg,
         summary = excluded.summary,
         detail = CASE WHEN length(excluded.detail) > 0 THEN excluded.detail ELSE archived_activities.detail END,
         raw_json = excluded.raw_json,
@@ -1732,6 +1805,15 @@ export class FleetDB {
           .prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM archived_activities WHERE node_id = ? AND task_id = ?')
           .get(nodeId, taskId) as { m: number });
     return Number(row?.m || 0);
+  }
+
+  archivedMainSegments(nodeId: string, taskId: string): number[] {
+    const rows = this.db.prepare(`SELECT DISTINCT
+        CASE WHEN session_key = 'main' THEN main_seg ELSE CAST(substr(session_key, 6) AS INTEGER) END AS seg
+      FROM archived_activities WHERE node_id = ? AND task_id = ?
+        AND (session_key = 'main' OR session_key LIKE 'main:%') ORDER BY seg DESC`)
+      .all(nodeId, taskId) as Array<{ seg: number }>;
+    return rows.map((row) => row.seg);
   }
 
   countArchivedActivities(nodeId: string, taskId: string): number {
@@ -2096,8 +2178,20 @@ export class FleetDB {
   }
 
   deleteFileDispatchBatch(id: string): boolean {
-    const info = this.db.prepare('DELETE FROM file_dispatch_batches WHERE id = ?').run(id);
+    const info = this.db.prepare(`DELETE FROM file_dispatch_batches WHERE id = ?
+      AND NOT EXISTS (SELECT 1 FROM file_dispatch_items WHERE batch_id = ? AND status = 'dispatching')`).run(id, id);
     return Number(info.changes) > 0;
+  }
+
+  claimFileDispatchItem(itemId: string, node: NodePublic, probedAt = nowIso()): boolean {
+    const result = this.db.prepare(`UPDATE file_dispatch_items SET
+      status = 'dispatching', assigned_node_id = ?, assigned_node_name = ?, owner_pid = ?, error = '', updated_at = ?
+      WHERE id = ? AND status = 'pending'
+        AND EXISTS (SELECT 1 FROM file_dispatch_batches b WHERE b.id = batch_id AND b.status = 'active')
+        AND NOT EXISTS (SELECT 1 FROM file_dispatch_items WHERE assigned_node_id = ?
+          AND (status = 'dispatching' OR (status = 'dispatched' AND updated_at >= ?)))`)
+      .run(node.id, node.name, process.pid, nowIso(), itemId, node.id, probedAt);
+    return result.changes === 1;
   }
 
   updateFileDispatchItem(
@@ -2142,19 +2236,18 @@ export class FleetDB {
   }
 
   resetFailedItemsToPending(batchId: string): number {
-    const ts = nowIso();
-    const info = this.db
-      .prepare(
-        "UPDATE file_dispatch_items SET status = 'pending', error = '', updated_at = ? WHERE batch_id = ? AND status = 'failed'",
-      )
-      .run(ts, batchId);
-    const changed = Number(info.changes);
-    if (changed > 0) {
-      this.db
-        .prepare("UPDATE file_dispatch_batches SET status = 'active', updated_at = ? WHERE id = ?")
-        .run(ts, batchId);
-    }
-    return changed;
+    return this.withWriteTransaction(() => {
+      const ts = nowIso();
+      const info = this.db.prepare(`UPDATE file_dispatch_items SET status = 'pending', error = '', updated_at = ?
+        WHERE batch_id = ? AND status = 'failed' AND remote_task_id = ''`).run(ts, batchId);
+      const changed = Number(info.changes);
+      if (changed > 0) {
+        this.checkFileQueueCapacity(0);
+        this.db.prepare("UPDATE file_dispatch_batches SET status = 'active', updated_at = ? WHERE id = ?")
+          .run(ts, batchId);
+      }
+      return changed;
+    });
   }
 
   cancelPendingItems(batchId: string): number {
@@ -2308,13 +2401,20 @@ export class FleetDB {
     return this.getFileDispatchBatch(batchId);
   }
 
+  checkFileQueueCapacity(added: number, requestedLimit?: number): void {
+    const cap = requestedLimit && requestedLimit >= 1
+      ? Math.min(FILE_QUEUE_LIMIT, Math.floor(requestedLimit))
+      : FILE_QUEUE_LIMIT;
+    const pending = this.countPendingFileDispatchItems();
+    if (pending + added > cap) {
+      throw new Error(`待发缓冲队列上限为 ${cap} 份（当前排队 ${pending} 份，还可入队 ${Math.max(0, cap - pending)} 份）`);
+    }
+  }
+
   countPendingFileDispatchItems(): number {
     const row = this.db
       .prepare(
-        `SELECT COUNT(*) AS cnt
-         FROM file_dispatch_items i
-         JOIN file_dispatch_batches b ON b.id = i.batch_id
-         WHERE b.status = 'active' AND i.status IN ('pending', 'dispatching')`,
+        "SELECT COUNT(*) AS cnt FROM file_dispatch_items WHERE status IN ('pending', 'dispatching')",
       )
       .get() as { cnt?: number } | undefined;
     return Number(row?.cnt || 0);
@@ -2386,7 +2486,7 @@ export class FleetDB {
       total_targets: Number(totalRow?.cnt || 0),
       pending_queue_files: this.countPendingFileDispatchItems(),
       active_batches: Number(activeBatchesRow?.cnt || 0),
-      default_queue_cap: 10,
+      default_queue_cap: FILE_QUEUE_LIMIT,
       recent_targets: recentRows.map((r) => ({
         target_key: String(r.target_key),
         display_value: String(r.display_value || ''),
@@ -2399,11 +2499,10 @@ export class FleetDB {
     };
   }
 
-  listAllAssetTargets(limit = 10000): DispatchedAssetTargetRecord[] {
-    const safeLimit = Math.max(1, Math.min(50000, Number(limit) || 10000));
+  listAllAssetTargets(limit = -1): DispatchedAssetTargetRecord[] {
     const rows = this.db
       .prepare('SELECT * FROM dispatched_asset_targets ORDER BY first_seen_at DESC LIMIT ?')
-      .all(safeLimit) as Row[];
+      .all(limit) as Row[];
     return rows.map((r) => ({
       target_key: String(r.target_key),
       display_value: String(r.display_value || ''),

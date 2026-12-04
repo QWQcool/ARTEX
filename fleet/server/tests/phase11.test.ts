@@ -46,6 +46,7 @@ test('Per-task session isolation: main:<seg>, audit channel, archive isolation, 
   const seenUrls: string[] = [];
   const taskActivities: Record<string, Array<Record<string, unknown>>> = {
     '10': [
+      { seq: 100, worker: 'mainagent', kind: 'text', summary: 'Original segment' },
       {
         seq: 101,
         ts: '2026-12-05T00:01:00Z',
@@ -156,8 +157,9 @@ test('Per-task session isolation: main:<seg>, audit channel, archive isolation, 
         res.end(
           JSON.stringify({
             sessions: [
-              { seq: 1, created_at: '2026-12-05T00:00:00Z' },
               { seq: 2, created_at: '2026-12-05T01:00:00Z' },
+              { seq: 1, created_at: '2026-12-05T00:00:00Z' },
+              { seq: 0, created_at: '' },
             ],
             current: 2,
           }),
@@ -206,9 +208,15 @@ test('Per-task session isolation: main:<seg>, audit channel, archive isolation, 
       res.end(JSON.stringify({ items: [] }));
       return;
     }
+    if (pathname === '/api/exploration/activity/stream') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(`id: 801\ndata: {"seq":801,"since":${parsed.searchParams.get('since')}}\n\n`);
+      return;
+    }
     if (pathname === '/api/exploration/activity') {
       const taskId = parsed.searchParams.get('task') || '';
-      const all = taskActivities[taskId] || [];
+      const since = Number(parsed.searchParams.get('since'));
+      const all = (taskActivities[taskId] || []).filter((a) => Number(a.seq) > since).slice(0, 500);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -224,7 +232,7 @@ test('Per-task session isolation: main:<seg>, audit channel, archive isolation, 
       const all = taskActivities[taskId] || [];
       let items: Array<Record<string, unknown>> = [];
       if (session === 'main') {
-        items = all.filter((a) => String(a.worker || '') === 'mainagent');
+        items = all.filter((a) => a.worker === 'mainagent' && a.main_seg === (taskId === '10' ? 2 : 1));
       } else if (session.startsWith('main:')) {
         const seg = Number(session.slice('main:'.length));
         items = all.filter((a) => String(a.worker || '') === 'mainagent' && Number(a.main_seg || 0) === seg);
@@ -323,6 +331,24 @@ test('Per-task session isolation: main:<seg>, audit channel, archive isolation, 
     );
     assert.ok(auditLiveJson.items.some((i) => i.worker === 'work#w1' && i.kind === 'llm_failover'));
 
+    taskActivities['30'] = Array.from({ length: 505 }, (_, i) => ({
+      seq: i + 1, worker: 'planner', kind: [1, 501, 504].includes(i + 1) ? 'llm_switch' : 'text',
+    }));
+    const auditUrl = `${fleetBase}/api/nodes/${node.id}/tasks/30/sessions/history?session=audit&limit=2`;
+    const tail = await (await fetch(auditUrl)).json() as {
+      items: Array<{ seq: number }>; snapshot_cursor: number; has_more: boolean;
+    };
+    assert.deepEqual(tail.items.map((a) => a.seq), [501, 504]);
+    assert.equal(tail.snapshot_cursor, 505);
+    assert.equal(tail.has_more, true);
+    const older = await (await fetch(auditUrl + '&before=501')).json() as { items: Array<{ seq: number }> };
+    assert.deepEqual(older.items.map((a) => a.seq), [1]);
+    const stream = await fetch(`${fleetBase}/api/nodes/${node.id}/tasks/10/sessions/stream?since=100`, {
+      headers: { 'Last-Event-ID': '800' },
+    });
+    assert.equal(stream.headers.get('x-accel-buffering'), 'no');
+    assert.match(await stream.text(), /"since":800/);
+
     // 3. Archive task 10 & task 20 (including all main:<seq> segments & workers)
     const archRes = await fetch(`${fleetBase}/api/sessions/archive`, {
       method: 'POST',
@@ -341,7 +367,13 @@ test('Per-task session isolation: main:<seg>, audit channel, archive isolation, 
     assert.equal(archJson.results.length, 2);
     const arch10 = archJson.results.find((r) => r.task_id === '10');
     const arch20 = archJson.results.find((r) => r.task_id === '20');
-    assert.equal(arch10?.archived_new, 6);
+    assert.equal(arch10?.archived_new, 7);
+    assert.deepEqual(db.archivedMainSegments(node.id, '10'), [2, 1, 0]);
+    const original = await fetch(`${fleetBase}/api/nodes/${node.id}/tasks/10/sessions/history?session=main:0&source=archive`);
+    const originalPage = await original.json() as { items: Array<{ seq: number; main_seg: number }> };
+    assert.deepEqual(originalPage.items.map((a) => [a.seq, a.main_seg]), [[100, 0]]);
+    const current = await fetch(`${fleetBase}/api/nodes/${node.id}/tasks/10/sessions/history?session=main&source=archive`);
+    assert.deepEqual(((await current.json()) as { items: Array<{ seq: number }> }).items.map((a) => a.seq), [103]);
     assert.equal(arch20?.archived_new, 1);
 
     // 4. Query archived main:1, main:2, and audit separately
@@ -411,6 +443,14 @@ test('Per-task session isolation: main:<seg>, audit channel, archive isolation, 
     assert.ok(credExportJson.credentials.some((c) => c.secret === 'gsk_Task10OnlySecretTokenValue987654321'));
     assert.ok(!credExportText.includes('bob20'));
     assert.ok(!credExportText.includes('TASKTWENTYONLYSECRETKEY'));
+    for (const route of ['highlights', 'credentials/export', 'archive/search']) {
+      assert.equal((await fetch(`${fleetBase}/api/sessions/${route}?task_id=10&task_id=20`)).status, 400);
+    }
+    db.updateNode(node.id, { name: '节点一' });
+    const download = await fetch(`${fleetBase}/api/sessions/archive/export?node_id=${node.id}&task_id=10`);
+    assert.equal(download.status, 200);
+    assert.match(download.headers.get('content-disposition') || '', /filename\*=UTF-8''/i);
+    assert.ok(!(await download.text()).includes('Task 20'));
   } finally {
     nodeProxies.closeAll();
     tunnels.closeAll();
@@ -623,6 +663,11 @@ test('Per-task LLM isolation, hot-switch with auto-sync template, IDOR-safe raw 
       const taskId = parsed.searchParams.get('task') || '';
       const sessionFilter = parsed.searchParams.get('session') || '';
       const modelFilter = (parsed.searchParams.get('model') || '').toLowerCase();
+      if (modelFilter === 'mixed') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ records: [...llmRecords, { id: 999 }], total: 3 }));
+        return;
+      }
       const filtered = llmRecords.filter(
         (r) =>
           (!taskId || r.task_id === taskId) &&
@@ -643,6 +688,12 @@ test('Per-task LLM isolation, hot-switch with auto-sync template, IDOR-safe raw 
     }
     if (pathname.startsWith('/api/llm/records/') && req.method === 'GET') {
       const recId = Number(pathname.split('/')[4]);
+      if (recId >= 910 && recId <= 914) {
+        const owner = ['', undefined, null, ['10'], 10][recId - 910];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: recId, task_id: owner, raw_request: 'private-fixture' }));
+        return;
+      }
       const rec = llmRecords.find((r) => Number(r.id) === recId);
       if (!rec) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -761,6 +812,24 @@ test('Per-task LLM isolation, hot-switch with auto-sync template, IDOR-safe raw 
     assert.deepEqual(syncPutJson.llm_profile_ids, [3]);
     assert.ok(syncPutJson.available_profiles.some((p) => p.id === 3 && p.name === 'tpl-auto-gpt'));
 
+    const updateUrl = `${fleetBase}/api/nodes/${node.id}/tasks/10/llm`;
+    for (const payload of [{}, { llm_profile_ids: ['bad'] }, { llm_template_ids: ['missing'] }]) {
+      const invalid = await fetch(updateUrl, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      });
+      assert.ok(!invalid.ok);
+      assert.deepEqual(tasksMap['10'].llm_profile_ids, [3]);
+    }
+    const concurrentTpl = db.createLLMTemplate({
+      name: 'concurrent', format: 'openai', model: 'example', base_url: 'https://example.test', api_key: 'test',
+    });
+    const resolved = await Promise.all([
+      orchestrator.resolveRemoteLlmProfileIds(node, [newTpl.id, concurrentTpl.id], true),
+      orchestrator.resolveRemoteLlmProfileIds(node, [concurrentTpl.id, newTpl.id], true),
+    ]);
+    assert.deepEqual(resolved, [[3, 4], [4, 3]]);
+    assert.equal(nextProfileId, 5);
+
     // 4. Per-task raw LLM records listing, cross-task IDOR rejection (404), and task-scoped DELETE
     const listRecRes = await fetch(
       `${fleetBase}/api/nodes/${node.id}/tasks/10/llm-records?session=planner&model=claude`,
@@ -787,6 +856,16 @@ test('Per-task LLM isolation, hot-switch with auto-sync template, IDOR-safe raw 
     // Cross-task IDOR attempt: querying Task 20 record #902 under Task 10 route MUST return 404
     const idorRes = await fetch(`${fleetBase}/api/nodes/${node.id}/tasks/10/llm-records/902`);
     assert.equal(idorRes.status, 404);
+
+    for (const id of [910, 911, 912, 913, 999]) {
+      const denied = await fetch(`${updateUrl}-records/${id}`);
+      assert.equal(denied.status, 404);
+      assert.ok(!(await denied.text()).includes('private-fixture'));
+    }
+    assert.equal((await fetch(`${updateUrl}-records/914`)).status, 200);
+    const mixed = await fetch(`${updateUrl}-records?model=mixed`);
+    assert.equal(mixed.status, 502);
+    assert.ok(!(await mixed.text()).includes('902'));
 
     // Deleting Task 10 LLM records deletes 901 ONLY and preserves Task 20 record 902
     const delRes = await fetch(`${fleetBase}/api/nodes/${node.id}/tasks/10/llm-records`, {
@@ -833,12 +912,26 @@ test('Per-task LLM isolation, hot-switch with auto-sync template, IDOR-safe raw 
     assert.deepEqual(row10.llm_profile_ids, [3]);
     assert.equal(row10.active_model, 'gpt-4o-mini');
 
+    // Hold a pre-switch snapshot until after both tasks have changed. A delayed
+    // refresh must not overwrite the newer per-task patches.
+    const stale = db.listSnapshots()[0];
+    const originalFetch = artexClient.fetchClusterSnapshot.bind(artexClient);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    artexClient.fetchClusterSnapshot = async () => {
+      await pending;
+      return { ...stale, pending_intercepts: [], token_usage: {}, llm_pool: {} };
+    };
+    const oldSync = orchestrator.syncClusterQuiet([node.id]);
+    artexClient.fetchClusterSnapshot = originalFetch;
+
     const batchRes = await fetch(`${fleetBase}/api/cluster/task-llm/batch-update`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         targets: [
           { node_id: node.id, task_id: '10' },
+          { node_id: node.id, task_id: 10 },
           { node_id: node.id, task_id: '20' },
         ],
         llm_profile_ids: [2],
@@ -847,6 +940,8 @@ test('Per-task LLM isolation, hot-switch with auto-sync template, IDOR-safe raw 
       }),
     });
     assert.equal(batchRes.status, 200);
+    release();
+    await oldSync;
     const batchJson = (await batchRes.json()) as {
       results: Array<{ task_id: string; ok: boolean; llm_profile_ids?: number[]; active_llm_profile_id?: number | null }>;
     };
@@ -870,6 +965,16 @@ test('Per-task LLM isolation, hot-switch with auto-sync template, IDOR-safe raw 
     assert.equal(patched10.active_model, 'claude-sonnet-4-5');
     assert.equal(patched20.active_model, 'claude-sonnet-4-5');
     assert.equal(patched20.llm_rotate, true);
+
+    // A newly synced profile may precede the next full pool refresh.
+    db.patchSnapshotTask(node.id, '10', { llm_profile_ids: [99], active_llm_profile_id: 99 });
+    const pendingPool = await fetch(`${fleetBase}/api/cluster/task-llm`);
+    const rows = (await pendingPool.json()) as {
+      tasks: Array<{ task_id: string; active_profile_name: string; active_model: string }>;
+    };
+    const unknown = rows.tasks.find((r) => r.task_id === '10');
+    assert.equal(unknown?.active_profile_name, '#99');
+    assert.equal(unknown?.active_model, '-');
   } finally {
     nodeProxies.closeAll();
     tunnels.closeAll();

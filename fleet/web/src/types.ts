@@ -609,6 +609,7 @@ export interface ClusterHighlightsResponse {
 }
 
 export interface AgentActivityItem {
+  task_id?: string | number;
   seq: number;
   intent_id?: string;
   worker: string;
@@ -660,6 +661,7 @@ export interface ArchivedSearchItem {
   seq: number;
   node_name: string;
   session_key: string;
+  main_seg?: number;
   worker: string;
   ts: string;
   kind: string;

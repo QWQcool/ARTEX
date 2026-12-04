@@ -8,7 +8,6 @@ import { generateArtexPassword, generateRandomSecret, sha256File } from './crypt
 import { normalizeHeartbeatSeconds, normalizeTargetGatePair, type FleetDB } from './db.js';
 import {
   buildMultiGroupDispatchPlan,
-  deriveSessionKeyFromActivity,
   formatAttachmentsDescriptionBlock,
   inferTaskScope,
   normalizeDispatchGroups,
@@ -25,7 +24,7 @@ import {
   renderImageComposeYaml,
   renderNginxSetupScript,
   renderSelinuxOverlayYaml,
-  sanitizeNginxSuffix,
+  validateNginxOptions,
 } from './templates.js';
 import type { TunnelManager } from './tunnel.js';
 import type {
@@ -210,6 +209,8 @@ export class FleetOrchestrator {
   private readonly inFlightFileNodes = new Set<string>();
   private fileBatchQueue: Promise<unknown> = Promise.resolve();
   private autoWatchRunning = false;
+  private readonly pendingSnapshots = new Map<string, symbol>();
+  private readonly modelWrites = new Map<string, Promise<unknown>>();
 
   constructor(
     db: FleetDB,
@@ -359,6 +360,15 @@ export class FleetOrchestrator {
   startDeployJob(params: DeployParams): JobRecord {
     const nodes = this.resolveNodes(params.node_ids);
     if (nodes.length === 0) throw new Error('请至少选择一个有效服务器节点');
+    if (params.expose_nginx_random_path) {
+      for (const node of nodes) {
+        validateNginxOptions({
+          suffix: params.nginx_path_prefix?.trim() || 'preview',
+          nginxPort: params.nginx_port,
+          artexPort: params.artex_port ?? node.artex_port ?? 8787,
+        });
+      }
+    }
 
     let effectiveParams: DeployParams = { ...params };
     if (effectiveParams.password_mode === 'shared' && !(effectiveParams.shared_artex_password || '').trim()) {
@@ -384,6 +394,11 @@ export class FleetOrchestrator {
         deployStepsTemplate,
         concurrency,
         (jobId, node, steps) => this.runDeployNode(jobId, node, steps, effectiveParams),
+        {
+          shared_artex_password: effectiveParams.shared_artex_password || '',
+          registry_password: effectiveParams.registry_password || '',
+          git_token: effectiveParams.git_token || '',
+        },
       ).id,
     )!;
   }
@@ -395,16 +410,17 @@ export class FleetOrchestrator {
     stepsFactory: () => JobStepState[],
     concurrency: number,
     perNodeRunner: (jobId: string, node: NodePublic, steps: JobStepState[]) => Promise<void>,
+    retrySecrets?: Record<string, string>,
   ): JobRecord {
-    const job = this.db.createJob(
-      kind,
-      params,
-      nodes.map((n) => ({
-        node_id: n.id,
-        node_name: n.name,
-        steps: stepsFactory(),
-      })),
-    );
+    const job = this.db.withWriteTransaction(() => {
+      const created = this.db.createJob(
+        kind,
+        params,
+        nodes.map((n) => ({ node_id: n.id, node_name: n.name, steps: stepsFactory() })),
+      );
+      if (retrySecrets) this.db.saveDeployRetrySecrets(created.id, retrySecrets);
+      return created;
+    });
     void this.executeJobNodes(job.id, nodes, concurrency, perNodeRunner);
     return job;
   }
@@ -725,10 +741,8 @@ export class FleetOrchestrator {
         this.log(jobId, node.id, '[setup] 已自动消费 Setup token 并初始化管理员密码与 JWT');
         this.updateStep(jobId, node.id, steps, 'setup_init', 'success', 'initialized');
       } else {
-        const candidatePw =
-          params.password_mode === 'shared' && params.shared_artex_password
-            ? params.shared_artex_password
-            : secrets.artex_password;
+        const candidatePw = secrets.artex_password ||
+          (params.password_mode === 'shared' ? params.shared_artex_password : '');
         if (candidatePw) {
           try {
             await this.artexClient.authLogin(refreshedNode, candidatePw);
@@ -784,20 +798,24 @@ export class FleetOrchestrator {
       }
 
       if (params.expose_nginx_random_path) {
-        const nginxPort = Math.max(1, Math.min(65535, Math.floor(params.nginx_port ?? 80)));
-        const suffix = sanitizeNginxSuffix(params.nginx_path_prefix) || generateNginxRandomSuffix(14);
+        const { nginxPort, safeSuffix: suffix } = validateNginxOptions({
+          suffix: params.nginx_path_prefix?.trim() || generateNginxRandomSuffix(14),
+          nginxPort: params.nginx_port,
+          artexPort,
+        });
+        const listenIPv6 = node.host.includes(':');
         const tmpNginx = `/tmp/.fleet-nginx-${crypto.randomUUID()}.sh`;
         await conn.writeFile(
           tmpNginx,
-          renderNginxSetupScript({ suffix, artexPort, nginxPort }),
-          { mode: 0o755 },
+          renderNginxSetupScript({ suffix, artexPort, nginxPort, listenIPv6 }),
+          { mode: 0o700 },
         );
         try {
           await conn.execChecked(`sh ${shellQuote(tmpNginx)}`, execOpts(180000));
         } finally {
           await conn.exec(`rm -f ${shellQuote(tmpNginx)}`).catch(() => undefined);
         }
-        const hostForUrl = node.host.includes(':') && !node.host.startsWith('[') ? `[${node.host}]` : node.host;
+        const hostForUrl = listenIPv6 && !node.host.startsWith('[') ? `[${node.host}]` : node.host;
         const publicUrl =
           nginxPort === 80
             ? `http://${hostForUrl}/${suffix}/`
@@ -1192,6 +1210,37 @@ export class FleetOrchestrator {
     );
   }
 
+  private async syncSnapshot(node: NodePublic) {
+    const request = Symbol();
+    this.pendingSnapshots.set(node.id, request);
+    try {
+      const snap = await this.artexClient.fetchClusterSnapshot(node);
+      if (this.pendingSnapshots.get(node.id) === request) {
+        this.db.upsertSnapshot({ ...snap, node_id: node.id, synced_at: nowIso(), sync_error: '' });
+      }
+      return snap;
+    } catch (err) {
+      if (this.pendingSnapshots.get(node.id) === request) {
+        const prev = this.db.listSnapshots().find((s) => s.node_id === node.id);
+        this.db.upsertSnapshot({
+          node_id: node.id,
+          synced_at: nowIso(),
+          stats: prev?.stats ?? {},
+          tasks: prev?.tasks ?? [],
+          findings: prev?.findings ?? [],
+          finding_stats: prev?.finding_stats ?? {},
+          pending_intercepts: [],
+          token_usage: prev?.token_usage ?? {},
+          llm_pool: prev?.llm_pool ?? {},
+          sync_error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      throw err;
+    } finally {
+      if (this.pendingSnapshots.get(node.id) === request) this.pendingSnapshots.delete(node.id);
+    }
+  }
+
   startClusterSyncJob(nodeIds?: string[]): JobRecord {
     const allNodes = nodeIds && nodeIds.length > 0 ? this.resolveNodes(nodeIds) : this.db.listNodes();
     const nodes = allNodes.filter((n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt);
@@ -1205,50 +1254,20 @@ export class FleetOrchestrator {
       5,
       async (jobId, node, steps) => {
         this.updateStep(jobId, node.id, steps, 'sync_cluster', 'running');
-        try {
-          const snap = await this.artexClient.fetchClusterSnapshot(node);
-          this.db.upsertSnapshot({
-            node_id: node.id,
-            synced_at: nowIso(),
-            stats: snap.stats,
-            tasks: snap.tasks,
-            findings: snap.findings,
-            finding_stats: snap.finding_stats,
-            pending_intercepts: snap.pending_intercepts,
-            token_usage: snap.token_usage,
-            llm_pool: snap.llm_pool,
-            sync_error: '',
-          });
-          this.log(
-            jobId,
-            node.id,
-            `[sync_cluster] 同步成功: ${snap.tasks.length} 个任务, ${snap.findings.length} 条 Findings, ${snap.pending_intercepts.length} 条待审批`,
-          );
-          this.updateStep(
-            jobId,
-            node.id,
-            steps,
-            'sync_cluster',
-            'success',
-            `${snap.tasks.length} tasks / ${snap.findings.length} findings`,
-          );
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const prev = this.db.listSnapshots().find((s) => s.node_id === node.id);
-          this.db.upsertSnapshot({
-            node_id: node.id,
-            synced_at: nowIso(),
-            stats: prev?.stats ?? {},
-            tasks: prev?.tasks ?? [],
-            findings: prev?.findings ?? [],
-            finding_stats: prev?.finding_stats ?? {},
-            pending_intercepts: [],
-            token_usage: prev?.token_usage ?? {},
-            llm_pool: prev?.llm_pool ?? {},
-            sync_error: msg,
-          });
-          throw err;
-        }
+        const snap = await this.syncSnapshot(node);
+        this.log(
+          jobId,
+          node.id,
+          `[sync_cluster] 同步成功: ${snap.tasks.length} 个任务, ${snap.findings.length} 条 Findings, ${snap.pending_intercepts.length} 条待审批`,
+        );
+        this.updateStep(
+          jobId,
+          node.id,
+          steps,
+          'sync_cluster',
+          'success',
+          `${snap.tasks.length} tasks / ${snap.findings.length} findings`,
+        );
       },
     );
   }
@@ -1259,36 +1278,7 @@ export class FleetOrchestrator {
     if (nodes.length === 0) return;
 
     await runWithConcurrency(nodes, 4, async (node) => {
-      try {
-        const snap = await this.artexClient.fetchClusterSnapshot(node);
-        this.db.upsertSnapshot({
-          node_id: node.id,
-          synced_at: nowIso(),
-          stats: snap.stats,
-          tasks: snap.tasks,
-          findings: snap.findings,
-          finding_stats: snap.finding_stats,
-          pending_intercepts: snap.pending_intercepts,
-          token_usage: snap.token_usage,
-          llm_pool: snap.llm_pool,
-          sync_error: '',
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const prev = this.db.listSnapshots().find((s) => s.node_id === node.id);
-        this.db.upsertSnapshot({
-          node_id: node.id,
-          synced_at: nowIso(),
-          stats: prev?.stats ?? {},
-          tasks: prev?.tasks ?? [],
-          findings: prev?.findings ?? [],
-          finding_stats: prev?.finding_stats ?? {},
-          pending_intercepts: [],
-          token_usage: prev?.token_usage ?? {},
-          llm_pool: prev?.llm_pool ?? {},
-          sync_error: msg,
-        });
-      }
+      await this.syncSnapshot(node).catch(() => undefined);
     });
   }
 
@@ -1401,56 +1391,11 @@ export class FleetOrchestrator {
 
         const categoryCache = new Map<string, number | null>();
         const groupAttachmentCache = new Map<number, string>();
-        let remoteProfilesCache: Array<{ id: number | string; name: string }> | null = null;
-        const resolvedGroupLlmIdsCache = new Map<number, number[]>();
+        const groupProfiles = new Map<number, Promise<number[]>>();
 
         for (const item of list) {
           const grp = item.group;
           const t = item.target;
-
-          if (!resolvedGroupLlmIdsCache.has(item.groupIndex)) {
-            const desiredIds = grp.llm_template_ids ?? [];
-            const resolvedIds: number[] = [];
-            if (desiredIds.length > 0) {
-              try {
-                if (!remoteProfilesCache) {
-                  remoteProfilesCache = await this.artexClient.listLLMProfiles(node);
-                }
-                let syncedNew = false;
-                for (const lid of desiredIds) {
-                  const llmTpl = this.db.getLLMTemplate(lid);
-                  if (!llmTpl) continue;
-                  let hit = remoteProfilesCache.find((p) => p.name.trim() === llmTpl.name.trim());
-                  if (!hit && grp.auto_sync_missing_llm !== false) {
-                    await this.artexClient.saveLLMProfile(node, llmTpl);
-                    syncedNew = true;
-                    this.log(jobId, node.id, `[llm] 自动向节点补全缺少的 LLM 模型 "${llmTpl.name}"`);
-                  } else if (hit) {
-                    const numId = Number(hit.id);
-                    if (Number.isSafeInteger(numId) && numId > 0) resolvedIds.push(numId);
-                  }
-                }
-                if (syncedNew) {
-                  remoteProfilesCache = await this.artexClient.listLLMProfiles(node);
-                  resolvedIds.length = 0;
-                  for (const lid of desiredIds) {
-                    const llmTpl = this.db.getLLMTemplate(lid);
-                    if (!llmTpl) continue;
-                    const hit = remoteProfilesCache.find((p) => p.name.trim() === llmTpl.name.trim());
-                    const numId = hit ? Number(hit.id) : NaN;
-                    if (Number.isSafeInteger(numId) && numId > 0) resolvedIds.push(numId);
-                  }
-                }
-              } catch (llmErr) {
-                this.log(
-                  jobId,
-                  node.id,
-                  `[warn] 分组「${item.groupLabel}」绑定 LLM 模型解析失败（将回退节点默认 LLM）: ${llmErr instanceof Error ? llmErr.message : String(llmErr)}`,
-                );
-              }
-            }
-            resolvedGroupLlmIdsCache.set(item.groupIndex, resolvedIds);
-          }
 
           if (!groupAttachmentCache.has(item.groupIndex)) {
             let block = '';
@@ -1530,12 +1475,19 @@ export class FleetOrchestrator {
           if (grp.source_task_ids && grp.source_task_ids.length > 0) {
             body.source_task_ids = grp.source_task_ids;
           }
-          const boundLlmProfileIds = resolvedGroupLlmIdsCache.get(item.groupIndex) || [];
-          if (boundLlmProfileIds.length > 0) {
-            body.llm_profile_ids = boundLlmProfileIds;
-          }
-
           try {
+            let profiles = groupProfiles.get(item.groupIndex);
+            if (!profiles) {
+              profiles = this.resolveRemoteLlmProfileIds(
+                node,
+                grp.llm_template_ids ?? [],
+                grp.auto_sync_missing_llm !== false,
+                (msg) => this.log(jobId, node.id, `[llm] ${msg}`),
+              );
+              groupProfiles.set(item.groupIndex, profiles);
+            }
+            const ids = await profiles;
+            if (ids.length) body.llm_profile_ids = ids;
             const created = await this.artexClient.createTask(node, body);
             const remoteId = String(created.id ?? '');
             const scope = inferTaskScope(t.target, grp.scope_mode || 'auto');
@@ -1736,12 +1688,11 @@ export class FleetOrchestrator {
           });
           if (toUpsert.length > 0) {
             const collectedTs = nowIso();
-            const currentSegNum = Number(mainSessions.current || 0);
             this.db.upsertArchivedActivities(
               toUpsert.map((a) => {
                 const seq = Number(a.seq || 0);
-                const segNum = Number(a.main_seg || 0) || currentSegNum;
-                const segKey = segNum > 0 ? `main:${segNum}` : 'main';
+                const segNum = Number(a.main_seg ?? 0);
+                const segKey = `main:${segNum}`;
                 return {
                   node_id: node.id,
                   task_id: taskId,
@@ -1824,21 +1775,20 @@ export class FleetOrchestrator {
     }> = [];
 
     const pullSession = async (node: NodePublic, taskId: string, sessionKey: string): Promise<number> => {
-      const existingMax = this.db.getArchivedMaxSeq(node.id, taskId, sessionKey);
       let before = 0;
-      let pages = 0;
       let inserted = 0;
       let detailBudget = 40;
       const now = nowIso();
 
-      while (pages < 10) {
+      while (true) {
         const page = await this.artexClient.getActivityHistory(node, taskId, sessionKey, before, 200);
         if (page.items.length === 0) break;
 
-        const fresh = page.items.filter((a) => Number(a.seq || 0) > existingMax);
+        // The directory collector may already have cached the newest page, leaving
+        // older gaps. A high-water mark alone cannot establish archive completeness.
+        const existingMap = this.db.getArchivedDetailsMap(node.id, taskId, page.items.map((a) => Number(a.seq)));
+        const fresh = page.items.filter((a) => !existingMap.has(Number(a.seq)));
         if (fresh.length > 0) {
-          const freshSeqs = fresh.map((a) => Number(a.seq || 0));
-          const existingMap = this.db.getArchivedDetailsMap(node.id, taskId, freshSeqs);
           const pageBudget = Math.min(20, detailBudget);
           const hydrated =
             pageBudget > 0
@@ -1856,10 +1806,10 @@ export class FleetOrchestrator {
               task_id: taskId,
               seq,
               node_name: node.name,
-              session_key: sessionKey || deriveSessionKeyFromActivity(a),
+              session_key: sessionKey === 'main' ? `main:${Number(a.main_seg ?? 0)}` : sessionKey,
               intent_id: a.intent_id !== undefined && a.intent_id !== null ? String(a.intent_id) : '',
               worker: String(a.worker || ''),
-              main_seg: Number(a.main_seg || 0),
+              main_seg: Number(a.main_seg ?? (sessionKey.startsWith('main:') ? sessionKey.slice(5) : 0)),
               ts: String(a.ts || ''),
               kind: String(a.kind || ''),
               tool: String(a.tool || ''),
@@ -1877,12 +1827,10 @@ export class FleetOrchestrator {
           inserted += this.db.upsertArchivedActivities(rows);
         }
 
-        const hitExisting = page.items.some((a) => Number(a.seq || 0) <= existingMax);
-        if (hitExisting || !page.has_more || page.earliest_cursor <= 0 || page.earliest_cursor === before) {
+        if (!page.has_more || page.earliest_cursor <= 0 || (before > 0 && page.earliest_cursor >= before)) {
           break;
         }
         before = page.earliest_cursor;
-        pages++;
       }
       return inserted;
     };
@@ -1899,10 +1847,10 @@ export class FleetOrchestrator {
           sessions: [],
           current: 0,
         }));
-        const segSeqs = mainMeta.sessions
-          .map((s) => Number(s.seq || 0))
-          .filter((n) => Number.isInteger(n) && n > 0)
-          .slice(-20);
+        const segSeqs = [...new Set(mainMeta.sessions.map((s) => Number(s.seq)))]
+          .filter((n) => Number.isSafeInteger(n) && n >= 0)
+          .sort((a, b) => b - a)
+          .slice(0, 20);
         if (segSeqs.length > 0) {
           for (const segNum of segSeqs) {
             added += await pullSession(node, t.task_id, `main:${segNum}`);
@@ -2056,46 +2004,72 @@ export class FleetOrchestrator {
     );
   }
 
+  private async serializeModelWrite<T>(key: string, write: () => Promise<T>): Promise<T> {
+    const previous = this.modelWrites.get(key) ?? Promise.resolve();
+    const pending = previous.then(write, write);
+    this.modelWrites.set(key, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.modelWrites.get(key) === pending) this.modelWrites.delete(key);
+    }
+  }
+
+  updateTaskModel(
+    node: NodePublic,
+    taskId: string,
+    payload: Parameters<ArtexClient['updateTaskLLMProfiles']>[2],
+  ) {
+    return this.serializeModelWrite(`task:${node.id}:${taskId}`, async () => {
+      const result = await this.artexClient.updateTaskLLMProfiles(node, taskId, payload);
+      const ids = Array.isArray(result.llm_profile_ids) ? result.llm_profile_ids : payload.llm_profile_ids;
+      const active = Number(result.active_llm_profile_id === undefined
+        ? payload.active_llm_profile_id : result.active_llm_profile_id);
+      const patch = {
+        llm_profile_ids: ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0),
+        active_llm_profile_id: Number.isSafeInteger(active) && active > 0 ? active : null,
+        llm_rotate: typeof result.llm_rotate === 'boolean' ? result.llm_rotate : payload.llm_rotate,
+      };
+      // Ignore any full snapshot that started before this successful switch.
+      this.pendingSnapshots.delete(node.id);
+      this.db.patchSnapshotTask(node.id, taskId, patch);
+      return patch;
+    });
+  }
+
   async resolveRemoteLlmProfileIds(
     node: NodePublic,
     desiredIds: string[],
     autoSyncMissing: boolean,
-    onWarn?: (msg: string) => void,
     onInfo?: (msg: string) => void,
   ): Promise<number[]> {
     if (desiredIds.length === 0) return [];
-    const resolvedIds: number[] = [];
-    try {
+    const templates = [...new Set(desiredIds)].map((id) => {
+      const template = this.db.getLLMTemplate(id);
+      if (!template) throw new Error(`LLM 模板不存在：${id}`);
+      return template;
+    });
+    // Serialize lookup + creation on each node across concurrent batches, including
+    // partially overlapping chains. Always resolve in the requested order.
+    return this.serializeModelWrite(`profiles:${node.id}`, async () => {
       let profiles = await this.artexClient.listLLMProfiles(node);
-      let syncedNew = false;
-      for (const lid of desiredIds) {
-        const llmTpl = this.db.getLLMTemplate(lid);
-        if (!llmTpl) continue;
-        const hit = profiles.find((p) => p.name.trim() === llmTpl.name.trim());
-        if (!hit && autoSyncMissing) {
-          await this.artexClient.saveLLMProfile(node, llmTpl);
-          syncedNew = true;
-          onInfo?.(`自动向节点补全缺少的 LLM 模型 "${llmTpl.name}"`);
-        } else if (hit) {
-          const numId = Number(hit.id);
-          if (Number.isSafeInteger(numId) && numId > 0) resolvedIds.push(numId);
+      const find = (name: string) => profiles.find((p) => p.name.trim() === name.trim());
+      const missing = templates.filter((tpl) => !find(tpl.name));
+      if (autoSyncMissing && missing.length) {
+        for (const tpl of missing) {
+          await this.artexClient.saveLLMProfile(node, tpl);
+          onInfo?.(`自动向节点补全缺少的 LLM 模型 "${tpl.name}"`);
         }
-      }
-      if (syncedNew) {
         profiles = await this.artexClient.listLLMProfiles(node);
-        resolvedIds.length = 0;
-        for (const lid of desiredIds) {
-          const llmTpl = this.db.getLLMTemplate(lid);
-          if (!llmTpl) continue;
-          const hit = profiles.find((p) => p.name.trim() === llmTpl.name.trim());
-          const numId = hit ? Number(hit.id) : NaN;
-          if (Number.isSafeInteger(numId) && numId > 0) resolvedIds.push(numId);
-        }
       }
-    } catch (err) {
-      onWarn?.(err instanceof Error ? err.message : String(err));
-    }
-    return resolvedIds;
+      return templates.map((tpl) => {
+        const id = Number(find(tpl.name)?.id);
+        if (!Number.isSafeInteger(id) || id <= 0) {
+          throw new Error(`节点缺少可用的 LLM 模型：${tpl.name}`);
+        }
+        return id;
+      });
+    });
   }
 
   retryDeployNode(jobId: string, nodeId: string): JobRecord {
@@ -2104,6 +2078,17 @@ export class FleetOrchestrator {
     if (job.kind !== 'deploy') throw new Error('仅支持对批量部署任务进行单节点断点重试');
     const node = this.db.getNode(nodeId);
     if (!node) throw new Error('节点不存在');
+    const jobNode = this.db.getJobNode(jobId, nodeId);
+    if (!jobNode) throw new Error('该节点不属于此部署任务');
+    if (jobNode.status === 'running' || jobNode.status === 'pending') throw new Error('该节点正在部署中');
+    const params = { ...job.params } as unknown as DeployParams;
+    const secrets = this.db.getDeployRetrySecrets(jobId);
+    params.registry_password = secrets.registry_password || '';
+    params.git_token = secrets.git_token || '';
+    params.shared_artex_password = secrets.shared_artex_password || '';
+    if (params.password_mode === 'shared' && !params.shared_artex_password) {
+      throw new Error('旧部署任务未保存统一密码，请重新发起部署并指定密码');
+    }
 
     const freshSteps = deployStepsTemplate();
     this.db.updateJobNode(jobId, nodeId, {
@@ -2116,7 +2101,6 @@ export class FleetOrchestrator {
     });
     this.db.db.prepare("UPDATE jobs SET status = 'running', finished_at = '' WHERE id = ?").run(jobId);
 
-    const params = job.params as unknown as DeployParams;
     void this.executeJobNodes(jobId, [node], 1, (jid, n, steps) =>
       this.runDeployNode(jid, n, steps, params),
     );
@@ -2223,23 +2207,30 @@ export class FleetOrchestrator {
     const batch = this.db.getFileDispatchBatch(batchId);
     if (!batch) throw new Error('文件分发批次不存在');
 
-    const pendingItems = batch.items.filter((i) => i.status === 'pending');
+    const probedAt = nowIso();
     const nodeStatuses = await this.probeNodesIdleStatus({
       node_ids: batch.config.node_ids,
       tag_filter: batch.config.tag_filter,
       paused_as_idle: batch.paused_as_idle,
     });
 
+    const current = this.db.getFileDispatchBatch(batchId);
+    if (!current) throw new Error('文件分发批次已删除');
+    if (current.status !== 'active') {
+      return { batch: current, dispatched_now: 0, skipped_pending: current.counts.pending, node_statuses: nodeStatuses };
+    }
+    const pendingItems = current.items.filter((i) => i.status === 'pending');
     const idleStatuses = nodeStatuses.filter((s) => s.is_idle);
     const pairCount = Math.min(pendingItems.length, idleStatuses.length);
     const nowStr = new Date().toISOString();
 
     if (pairCount === 0) {
-      const nextStatus = pendingItems.length === 0 ? 'completed' : batch.status;
-      const note =
-        pendingItems.length === 0
-          ? '全部文件已分发完成'
-          : `当前无空闲 ARTEX 节点，剩余 ${pendingItems.length} 个文件等待分发`;
+      const nextStatus = pendingItems.length === 0 && !current.counts.dispatching ? 'completed' : current.status;
+      const note = current.counts.dispatching
+        ? `正在分发 ${current.counts.dispatching} 个文件，另有 ${pendingItems.length} 个待发`
+        : pendingItems.length
+          ? `当前无空闲 ARTEX 节点，剩余 ${pendingItems.length} 个文件等待分发`
+          : `全部文件已处理（成功 ${current.counts.dispatched} / 失败 ${current.counts.failed}）`;
       const updated = this.db.updateFileDispatchBatch(batchId, {
         status: nextStatus,
         last_tick_at: nowStr,
@@ -2263,13 +2254,9 @@ export class FleetOrchestrator {
 
     await Promise.all(
       pairs.map(async ({ item, node }) => {
+        if (!this.db.claimFileDispatchItem(item.id, node, probedAt)) return;
         this.inFlightFileNodes.add(node.id);
-        this.db.updateFileDispatchItem(item.id, {
-          status: 'dispatching',
-          assigned_node_id: node.id,
-          assigned_node_name: node.name,
-          error: '',
-        });
+        let remoteId = '';
 
         try {
           const files = this.readStoredAttachmentFiles([item.attachment_id]);
@@ -2362,10 +2349,12 @@ export class FleetOrchestrator {
           }
 
           const created = await this.artexClient.createTask(node, body);
-          const remoteId = String(created.id ?? '');
+          remoteId = String(created.id ?? '');
+          if (!remoteId) throw new Error('节点未返回任务 ID，请核对远端任务');
+          this.db.updateFileDispatchItem(item.id, { remote_task_id: remoteId });
 
           let writtenScopes = 0;
-          if (remoteId && parsed.scopes.length > 0) {
+          if (parsed.scopes.length > 0) {
             await runWithConcurrency(parsed.scopes, 5, async (sc) => {
               try {
                 await this.artexClient.addTaskScope(node, remoteId, sc.kind, sc.value, `Parsed from ${item.file_name}`);
@@ -2414,6 +2403,12 @@ export class FleetOrchestrator {
           touchedNodeIds.push(node.id);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          if (remoteId) {
+            this.db.updateFileDispatchItem(item.id, { status: 'dispatched', remote_task_id: remoteId, error: msg });
+            dispatchedNow++;
+            touchedNodeIds.push(node.id);
+            return;
+          }
           this.db.updateFileDispatchItem(item.id, {
             status: 'failed',
             assigned_node_id: node.id,
@@ -2450,11 +2445,12 @@ export class FleetOrchestrator {
     }
 
     const refreshed = this.db.getFileDispatchBatch(batchId)!;
-    const nextStatus = refreshed.counts.pending === 0 && refreshed.counts.dispatching === 0 ? 'completed' : refreshed.status;
+    const nextStatus = refreshed.status === 'active' && !refreshed.counts.pending && !refreshed.counts.dispatching
+      ? 'completed' : refreshed.status;
     const summaryNote =
-      refreshed.counts.pending === 0
+      nextStatus === 'completed'
         ? `全部文件已处理（成功 ${refreshed.counts.dispatched} / 失败 ${refreshed.counts.failed}）`
-        : `本轮下发 ${dispatchedNow} 个，剩余 ${refreshed.counts.pending} 个待发`;
+        : `本轮下发 ${dispatchedNow} 个，正在分发 ${refreshed.counts.dispatching} 个，剩余 ${refreshed.counts.pending} 个待发`;
 
     const finalBatch = this.db.updateFileDispatchBatch(batchId, {
       status: nextStatus,

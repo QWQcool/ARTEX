@@ -246,7 +246,7 @@ export const DeployPage: React.FC<DeployPageProps> = ({
     auto_install_docker: autoInstallDocker,
     concurrency,
     password_mode: passwordMode,
-    shared_artex_password: sharedPassword,
+    shared_artex_password: passwordMode === 'shared' ? sharedPassword : undefined,
     expose_nginx_random_path: exposeNginxRandomPath,
     nginx_port: Number(nginxPort) || 80,
     nginx_path_prefix: nginxPathPrefix.trim() || undefined,
@@ -314,12 +314,11 @@ export const DeployPage: React.FC<DeployPageProps> = ({
       setBulkImportErrors(res.errors || []);
       const createdIds = (res.created || []).map((n) => n.id);
       if (createdIds.length > 0) {
+        // Keep only rejected lines so correcting them cannot import successful nodes twice.
+        setBulkSshText((prev) => prev === bulkSshText ? res.errors.map((e) => e.raw).join('\n') : prev);
+        if (!res.errors.length) setAddServerOpen(false);
         await onRefresh();
         setSelectedIds((prev) => Array.from(new Set([...prev, ...createdIds])));
-        if ((res.errors || []).length === 0) {
-          setBulkSshText('');
-          setAddServerOpen(false);
-        }
         notify('success', `已导入 ${createdIds.length} 台待部署服务器并自动勾选`);
       } else {
         notify('error', '未导入任何有效服务器，请检查格式');

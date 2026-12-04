@@ -441,6 +441,18 @@ export function extractCredentialsAndKeys(
   return Array.from(map.values());
 }
 
+export function csvEscape(value: unknown): string {
+  const text = String(value ?? '');
+  const safe = /^[\s\u0000-\u001f]*[=+@\-＝＋＠－]|^[\t\r\n]/u.test(text) ? "'" + text : text;
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
+function markdownCell(value: string): string {
+  return escapeHtml(value || '-')
+    .replace(/\r\n?|\n/g, ' ')
+    .replace(/([\\`*_[\]~|])/g, '\\$1');
+}
+
 export function renderCredentialsExport(
   items: AggregatedCredentialItem[],
   format: 'csv' | 'md' | 'json',
@@ -449,14 +461,10 @@ export function renderCredentialsExport(
     return JSON.stringify({ exported_at: new Date().toISOString(), count: items.length, credentials: items }, null, 2);
   }
   if (format === 'csv') {
-    const esc = (v: unknown) => {
-      const s = v === null || v === undefined ? '' : String(v);
-      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
     const rows = ['source,kind,label,domain,username,secret,sources,note'];
     for (const it of items) {
       const srcs = it.sources.map((s) => `${s.node_name}#${s.task_id}`).join('; ');
-      rows.push([it.source, it.kind, it.label, it.domain, it.username, it.secret, srcs, it.note].map(esc).join(','));
+      rows.push([it.source, it.kind, it.label, it.domain, it.username, it.secret, srcs, it.note].map(csvEscape).join(','));
     }
     return rows.join('\n');
   }
@@ -468,9 +476,8 @@ export function renderCredentialsExport(
   ];
   for (const it of items) {
     const srcs = it.sources.map((s) => `${s.node_name} (#${s.task_id})`).join(', ');
-    lines.push(
-      `| ${it.source} | ${it.label} | ${it.domain || '-'} | ${it.username || '-'} | \`${it.secret || '-'}\` | ${srcs} | ${(it.note || '-').replace(/\|/g, '\\|')} |`,
-    );
+    const cells = [it.source, it.label, it.domain, it.username, it.secret, srcs, it.note];
+    lines.push(`| ${cells.map(markdownCell).join(' | ')} |`);
   }
   lines.push('');
   return lines.join('\n');
@@ -619,10 +626,10 @@ export function renderSessionArchiveMarkdown(
   activities: ArchivedActivityRecord[],
 ): string {
   const lines: string[] = [
-    `# ARTEX Agent 会话归档 · ${meta.taskName || `Task #${meta.taskId}`}`,
+    `# ARTEX Agent 会话归档 · ${markdownCell(meta.taskName || `Task #${meta.taskId}`)}`,
     '',
-    `- **节点**: ${meta.nodeName}`,
-    `- **Task ID**: ${meta.taskId}`,
+    `- **节点**: ${markdownCell(meta.nodeName)}`,
+    `- **Task ID**: ${markdownCell(meta.taskId)}`,
     `- **归档条数**: ${activities.length}`,
     '',
     '---',
@@ -630,10 +637,13 @@ export function renderSessionArchiveMarkdown(
   ];
   for (const a of activities) {
     const header = `### [#${a.seq}] ${a.worker || 'agent'} · ${a.kind}${a.tool ? ` (${a.tool})` : ''} · ${a.ts}`;
-    lines.push(header);
-    if (a.summary) lines.push('', a.summary);
+    lines.push(escapeHtml(header));
+    if (a.summary) lines.push('', a.summary.replace(/</g, '&lt;'));
     if (a.detail && a.detail !== a.summary) {
-      lines.push('', '```text', a.detail, '```');
+      let width = 3;
+      for (const run of a.detail.matchAll(/`+/g)) width = Math.max(width, run[0].length + 1);
+      const fence = '`'.repeat(width);
+      lines.push('', fence + 'text', a.detail, fence);
     }
     lines.push('');
   }
