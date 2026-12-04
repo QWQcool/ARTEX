@@ -22,7 +22,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { apiFetch, onUnauthorized, setPanelToken } from './api';
+import { apiFetch, getPanelToken, onUnauthorized, setPanelToken } from './api';
 import { CommandPalette } from './components/CommandPalette';
 import { CopyButton } from './components/CopyButton';
 import { Drawer } from './components/Drawer';
@@ -165,6 +165,10 @@ export const App: React.FC = () => {
     try {
       const h = await apiFetch<HealthInfo>('/api/health');
       setHealth(h);
+      if (h.auth_required && !getPanelToken()) {
+        setAuthLocked(true);
+        return;
+      }
       const [nRes, jRes, tRes, tplRes, taskTplRes, bRes, cRes] = await Promise.all([
         apiFetch<{ nodes: NodePublic[] }>('/api/nodes'),
         apiFetch<{ jobs: JobRecord[] }>('/api/jobs?limit=30'),
@@ -183,7 +187,8 @@ export const App: React.FC = () => {
       setCluster(cRes);
       setAuthLocked(false);
     } catch (err) {
-      if (!authLocked) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!authLocked && !msg.includes('Panel authentication required')) {
         console.error(err);
       }
     }

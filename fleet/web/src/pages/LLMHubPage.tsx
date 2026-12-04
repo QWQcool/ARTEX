@@ -336,10 +336,10 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
                     }
                   />
                 </td>
-                <td className="p-3 font-medium text-ink">
-                  {t.name}{' '}
+                <td className="p-3 font-medium text-ink whitespace-nowrap">
+                  <span>{t.name}</span>{' '}
                   {t.is_default && (
-                    <span className="ml-1 px-1.5 py-0.5 text-[10px] rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400">
+                    <span className="ml-1 inline-block whitespace-nowrap px-1.5 py-0.5 text-[10px] rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400">
                       默认
                     </span>
                   )}

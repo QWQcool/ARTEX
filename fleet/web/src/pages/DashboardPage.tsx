@@ -300,35 +300,35 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                       </div>
                     )}
 
-                    <div className="flex items-center justify-between pt-1.5 border-t border-line">
-                      <div className="flex gap-1 flex-wrap">
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-line">
+                      <div className="flex gap-1 flex-wrap min-w-0">
                         {node.tags.slice(0, 3).map((t) => (
-                          <span key={t} className="px-1.5 py-0.5 text-[10px] rounded bg-muted-bg text-ink-secondary">
+                          <span key={t} className="px-1.5 py-0.5 text-[10px] rounded bg-muted-bg text-ink-secondary whitespace-nowrap">
                             {t}
                           </span>
                         ))}
                       </div>
-                      <div className="flex items-center gap-3">
+                      <div className="flex items-center gap-3 shrink-0 whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => onOpenSession(node.id)}
-                          className="text-xs text-ink-secondary hover:text-ink hover:underline flex items-center gap-1"
+                          className="text-xs text-ink-secondary hover:text-ink hover:underline flex items-center gap-1 whitespace-nowrap"
                         >
-                          <MessageSquare className="w-3.5 h-3.5" /> 会话
+                          <MessageSquare className="w-3.5 h-3.5 shrink-0" /> 会话
                         </button>
                         {onEnterNodePanel && (
                           <button
                             type="button"
                             onClick={() => onEnterNodePanel(node)}
-                            className="text-xs text-brand-fg hover:underline flex items-center gap-1 font-medium"
+                            className="text-xs text-brand-fg hover:underline flex items-center gap-1 font-medium whitespace-nowrap"
                           >
-                            <ExternalLink className="w-3.5 h-3.5" /> 进入子面板
+                            <ExternalLink className="w-3.5 h-3.5 shrink-0" /> 进入子面板
                           </button>
                         )}
                         <button
                           type="button"
                           onClick={() => onOpenConsole(node)}
-                          className="text-xs text-ink-muted hover:text-ink hover:underline flex items-center gap-1"
+                          className="text-xs text-ink-muted hover:text-ink hover:underline flex items-center gap-1 whitespace-nowrap"
                         >
                           凭据
                         </button>
