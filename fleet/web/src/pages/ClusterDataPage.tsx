@@ -164,9 +164,6 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-ink">分布式集群数据汇总中心</h2>
-          <p className="text-xs text-ink-muted mt-0.5">
-            聚合所有 ARTEX 节点的任务与漏洞，支持跨节点去重、侧滑查看结构化证据与多格式报告导出。
-          </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <button

@@ -4,6 +4,7 @@ export type AccessMode = 'tunnel' | 'direct';
 export type NodeStatus = 'unknown' | 'online' | 'deploying' | 'running' | 'stopped' | 'error';
 export type NavTab =
   | 'dashboard'
+  | 'connect'
   | 'nodes'
   | 'deploy'
   | 'llm'
@@ -11,6 +12,7 @@ export type NavTab =
   | 'templates'
   | 'dispatch'
   | 'sessions'
+  | 'reports'
   | 'command'
   | 'cluster';
 
@@ -55,6 +57,7 @@ export interface NodePublic {
   deploy_mode: DeployMode;
   artex_bind_addr: string;
   artex_port: number;
+  artex_url?: string;
   access_mode: AccessMode;
   status: NodeStatus;
   os_info: OsInfo;
@@ -173,6 +176,51 @@ export interface FleetSettings {
   auto_sync_enabled: boolean;
   auto_sync_interval_sec: number;
   notify_webhook_url: string;
+  custom_deploy_mode?: DeployMode;
+  custom_image_prefix?: string;
+  custom_image_tag?: string;
+  custom_registry_user?: string;
+  has_custom_registry_password?: boolean;
+  custom_git_repo?: string;
+  custom_git_branch?: string;
+  has_custom_git_token?: boolean;
+}
+
+export interface TaskReportRecord {
+  node_id: string;
+  task_id: string;
+  node_name: string;
+  task_name: string;
+  task_status: string;
+  findings_count: number;
+  markdown: string;
+  fetched_at: string;
+  error: string;
+}
+
+export interface ClusterReportSummaryItem {
+  node_id: string;
+  node_name: string;
+  task_id: string;
+  task_name: string;
+  task_status: string;
+  findings_count: number;
+  has_report: boolean;
+  report_length: number;
+  fetched_at: string;
+  error: string;
+}
+
+export interface DirectProbeResult {
+  ok: boolean;
+  normalized_url: string;
+  host: string;
+  port: number;
+  version: string;
+  initialized: boolean;
+  auth_ok: boolean;
+  tasks_count: number;
+  error: string;
 }
 
 export type AssetInterceptKind =

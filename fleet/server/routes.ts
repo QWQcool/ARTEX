@@ -2,10 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import type { ArtexClient } from './artex-client.js';
+import { probeDirectArtexUrl, type ArtexClient } from './artex-client.js';
 import type { FleetConfig } from './config.js';
 import type { FleetDB } from './db.js';
-import { hydrateLazyActivityDetails, type FleetOrchestrator } from './deployer.js';
+import { hydrateLazyActivityDetails, runWithConcurrency, type FleetOrchestrator } from './deployer.js';
 import {
   buildMultiGroupDispatchPlan,
   deduplicateFindings,
@@ -18,6 +18,12 @@ import {
   renderCredentialsExport,
   renderSessionArchiveMarkdown,
 } from './phase3.js';
+import {
+  buildMarkdownTarArchive,
+  renderCombinedReportsHtml,
+  renderCombinedReportsMarkdown,
+  sanitizeReportFilePart,
+} from './reports.js';
 import {
   isArtexSubpanelPath,
   isFleetExclusiveApiPath,
@@ -38,10 +44,12 @@ import type { TunnelManager } from './tunnel.js';
 import type {
   BatchDispatchParams,
   BroadcastTarget,
+  ClusterReportSummaryItem,
   DeployParams,
-  FleetSettings,
+  FleetSettingsPatch,
   LLMTemplateInput,
   NodeInput,
+  TaskReportRecord,
   TaskTemplateInput,
 } from './types.js';
 
@@ -192,6 +200,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
   app.get('/api/health', (_req, res) => {
     const nodes = db.listNodes();
     const running = nodes.filter((n) => n.status === 'running').length;
+    const fsSettings = db.getFleetSettings();
     res.json({
       ok: true,
       auth_required: panelAuthEnabled,
@@ -200,16 +209,23 @@ export function createApiApp(deps: RouterDeps): express.Express {
       active_tunnels: tunnels.listTunnels().length,
       defaults: {
         skills_dir: config.defaultSkillsDir,
-        image_prefix: config.defaultImagePrefix,
-        git_repo: config.defaultGitRepo,
-        git_branch: config.defaultGitBranch,
+        image_prefix: fsSettings.custom_image_prefix || config.defaultImagePrefix,
+        git_repo: fsSettings.custom_git_repo || config.defaultGitRepo,
+        git_branch: fsSettings.custom_git_branch || config.defaultGitBranch,
       },
     });
   });
 
-  // ── Nodes CRUD & Bulk Import ──────────────────────────────────────────────
+  // ── Nodes CRUD, Probe & Bulk Import ───────────────────────────────────────
   app.get('/api/nodes', (_req, res) => {
     res.json({ nodes: db.listNodes() });
+  });
+
+  app.post('/api/nodes/probe-url', async (req, res) => {
+    const rawUrl = typeof req.body?.artex_url === 'string' ? req.body.artex_url : '';
+    const password = typeof req.body?.artex_password === 'string' ? req.body.artex_password : '';
+    const probe = await probeDirectArtexUrl(rawUrl, password);
+    res.json({ probe });
   });
 
   app.get('/api/nodes/:id', (req, res) => {
@@ -223,13 +239,37 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   app.post('/api/nodes', (req, res) => {
     const body = req.body as Partial<NodeInput>;
-    if (!body.host?.trim()) {
-      res.status(400).json({ error: '服务器地址不能为空' });
+    const rawArtexUrl = typeof body.artex_url === 'string' ? body.artex_url.trim() : '';
+    let derivedHost = body.host?.trim() || '';
+    let derivedPort = body.artex_port;
+    let derivedUrl = '';
+
+    if (rawArtexUrl) {
+      let parsed: URL;
+      try {
+        parsed = new URL(rawArtexUrl);
+      } catch {
+        res.status(400).json({ error: 'ARTEX URL 格式无效，需包含 http:// 或 https://' });
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        res.status(400).json({ error: 'ARTEX URL 仅支持 http:// 或 https://' });
+        return;
+      }
+      derivedUrl = parsed.origin;
+      if (!derivedHost) derivedHost = parsed.hostname;
+      if (derivedPort === undefined) {
+        derivedPort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+      }
+    }
+
+    if (!derivedHost) {
+      res.status(400).json({ error: '服务器地址或 ARTEX URL 不能为空' });
       return;
     }
     const created = db.createNode({
-      name: body.name?.trim() || body.host.trim(),
-      host: body.host.trim(),
+      name: body.name?.trim() || derivedHost,
+      host: derivedHost,
       ssh_port: body.ssh_port ?? 22,
       ssh_user: body.ssh_user || 'root',
       auth_type: body.auth_type || (body.ssh_private_key ? 'key' : 'password'),
@@ -242,8 +282,9 @@ export function createApiApp(deps: RouterDeps): express.Express {
       deploy_dir: body.deploy_dir || '/opt/artex',
       deploy_mode: body.deploy_mode || 'image',
       artex_bind_addr: body.artex_bind_addr || '127.0.0.1',
-      artex_port: body.artex_port ?? 8787,
-      access_mode: body.access_mode || 'tunnel',
+      artex_port: derivedPort ?? 8787,
+      artex_url: derivedUrl,
+      access_mode: body.access_mode || (derivedUrl ? 'direct' : 'tunnel'),
       artex_password: body.artex_password,
     });
     res.status(201).json({ node: created });
@@ -308,6 +349,29 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const secrets = db.getNodeSecrets(req.params.id);
     if (!node || !secrets) {
       res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    if (node.access_mode === 'direct' && !node.has_ssh_password && !node.has_ssh_private_key) {
+      try {
+        const targetUrl = await artexClient.resolveBaseUrl(node);
+        const probe = await probeDirectArtexUrl(targetUrl, secrets.artex_password);
+        db.updateNodeRuntime(node.id, {
+          status: probe.ok ? 'running' : 'error',
+          ...(probe.version ? { artex_version: probe.version } : {}),
+          artex_initialized: probe.initialized,
+          last_seen_at: new Date().toISOString(),
+          last_error: probe.ok ? '' : probe.error,
+        });
+        if (!probe.ok) {
+          res.status(502).json({ error: probe.error, node: db.getNode(node.id), probe });
+          return;
+        }
+        res.json({ node: db.getNode(node.id), probe });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        db.updateNodeRuntime(node.id, { status: 'error', last_error: msg });
+        res.status(502).json({ error: msg, node: db.getNode(node.id) });
+      }
       return;
     }
     let conn: SSHConnection | null = null;
@@ -751,7 +815,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
   });
 
   app.put('/api/settings/fleet', (req, res) => {
-    const body = req.body as Partial<FleetSettings>;
+    const body = req.body as FleetSettingsPatch;
     const settings = db.saveFleetSettings(body);
     scheduler?.reconfigure();
     res.json({
@@ -1812,6 +1876,246 @@ export function createApiApp(deps: RouterDeps): express.Express {
       trippedProvidersCount,
     };
   };
+
+  // ── Cluster Task Reports Center (/api/reports) ──────────────────────────
+  const buildReportCatalog = (nodeIdFilter = ''): ClusterReportSummaryItem[] => {
+    const nodeMap = new Map(db.listNodes().map((n) => [n.id, n]));
+    const cachedMap = new Map(
+      db.listTaskReports(nodeIdFilter ? { nodeId: nodeIdFilter } : undefined).map((r) => [
+        `${r.node_id}:${r.task_id}`,
+        r,
+      ]),
+    );
+
+    const findingCountByKey = new Map<string, number>();
+    const map = new Map<string, ClusterReportSummaryItem>();
+
+    for (const snap of db.listSnapshots()) {
+      if (nodeIdFilter && snap.node_id !== nodeIdFilter) continue;
+      const nodeName = nodeMap.get(snap.node_id)?.name || snap.node_id;
+      for (const f of snap.findings) {
+        const tid = String(f.task_id || f.TaskID || '');
+        if (!tid) continue;
+        const k = `${snap.node_id}:${tid}`;
+        findingCountByKey.set(k, (findingCountByKey.get(k) || 0) + 1);
+      }
+      for (const t of snap.tasks) {
+        const tid = String(t.id ?? '');
+        if (!tid) continue;
+        const key = `${snap.node_id}:${tid}`;
+        const cached = cachedMap.get(key);
+        map.set(key, {
+          node_id: snap.node_id,
+          node_name: nodeName,
+          task_id: tid,
+          task_name: String(t.description || t.name || t.goal || cached?.task_name || `#${tid}`),
+          task_status: String(t.status || cached?.task_status || ''),
+          findings_count: findingCountByKey.get(key) ?? cached?.findings_count ?? 0,
+          has_report: Boolean(cached?.markdown),
+          report_length: cached?.markdown ? Buffer.byteLength(cached.markdown, 'utf8') : 0,
+          fetched_at: cached?.fetched_at || '',
+          error: cached?.error || '',
+        });
+      }
+    }
+
+    for (const s of db.listSessionIndex(nodeIdFilter ? { nodeId: nodeIdFilter } : undefined)) {
+      const key = `${s.node_id}:${s.task_id}`;
+      const cached = cachedMap.get(key);
+      if (!map.has(key)) {
+        map.set(key, {
+          node_id: s.node_id,
+          node_name: s.node_name || nodeMap.get(s.node_id)?.name || s.node_id,
+          task_id: s.task_id,
+          task_name: s.task_name || s.goal_preview || cached?.task_name || `#${s.task_id}`,
+          task_status: s.task_status || cached?.task_status || '',
+          findings_count: findingCountByKey.get(key) ?? cached?.findings_count ?? 0,
+          has_report: Boolean(cached?.markdown),
+          report_length: cached?.markdown ? Buffer.byteLength(cached.markdown, 'utf8') : 0,
+          fetched_at: cached?.fetched_at || '',
+          error: cached?.error || '',
+        });
+      }
+    }
+
+    for (const [key, cached] of cachedMap.entries()) {
+      if (!map.has(key)) {
+        map.set(key, {
+          node_id: cached.node_id,
+          node_name: cached.node_name || nodeMap.get(cached.node_id)?.name || cached.node_id,
+          task_id: cached.task_id,
+          task_name: cached.task_name || `#${cached.task_id}`,
+          task_status: cached.task_status || '',
+          findings_count: cached.findings_count,
+          has_report: Boolean(cached.markdown),
+          report_length: cached.markdown ? Buffer.byteLength(cached.markdown, 'utf8') : 0,
+          fetched_at: cached.fetched_at,
+          error: cached.error,
+        });
+      }
+    }
+
+    return Array.from(map.values()).sort((a, b) => {
+      const byNode = a.node_name.localeCompare(b.node_name);
+      if (byNode !== 0) return byNode;
+      const na = Number(a.task_id);
+      const nb = Number(b.task_id);
+      if (Number.isFinite(na) && Number.isFinite(nb)) return nb - na;
+      return b.task_id.localeCompare(a.task_id);
+    });
+  };
+
+  app.get('/api/reports', (req, res) => {
+    const nodeId = typeof req.query.node_id === 'string' ? req.query.node_id.trim() : '';
+    res.json({ items: buildReportCatalog(nodeId) });
+  });
+
+  app.get('/api/nodes/:id/tasks/:taskId/report', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const taskId = req.params.taskId;
+    const forceRefresh = req.query.refresh === '1';
+    const existing = db.getTaskReport(node.id, taskId);
+    if (!forceRefresh && existing && existing.markdown) {
+      res.json({ report: existing, cached: true });
+      return;
+    }
+
+    const catalogItem = buildReportCatalog(node.id).find((x) => x.task_id === taskId);
+    try {
+      const markdown = await artexClient.getTaskReport(node, taskId);
+      const record: TaskReportRecord = {
+        node_id: node.id,
+        task_id: taskId,
+        node_name: node.name,
+        task_name: catalogItem?.task_name || existing?.task_name || `#${taskId}`,
+        task_status: catalogItem?.task_status || existing?.task_status || '',
+        findings_count: catalogItem?.findings_count ?? existing?.findings_count ?? 0,
+        markdown,
+        fetched_at: new Date().toISOString(),
+        error: '',
+      };
+      db.upsertTaskReport(record);
+      res.json({ report: record, cached: false });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (existing?.markdown) {
+        res.json({ report: { ...existing, error: errMsg }, cached: true, stale_error: errMsg });
+        return;
+      }
+      res.status(502).json({ error: errMsg });
+    }
+  });
+
+  app.post('/api/reports/batch-fetch', async (req, res) => {
+    const rawTargets = Array.isArray(req.body?.targets)
+      ? (req.body.targets as Array<{ node_id?: string; task_id?: string }>)
+      : null;
+
+    const catalog = buildReportCatalog();
+    const catalogMap = new Map(catalog.map((c) => [`${c.node_id}:${c.task_id}`, c]));
+    const targets: Array<{ node_id: string; task_id: string }> =
+      rawTargets && rawTargets.length > 0
+        ? rawTargets
+            .filter((t) => typeof t.node_id === 'string' && typeof t.task_id === 'string')
+            .map((t) => ({ node_id: String(t.node_id), task_id: String(t.task_id) }))
+        : catalog.map((c) => ({ node_id: c.node_id, task_id: c.task_id }));
+
+    let succeeded = 0;
+    let failed = 0;
+
+    await runWithConcurrency(targets, 4, async (target) => {
+      const node = db.getNode(target.node_id);
+      const meta = catalogMap.get(`${target.node_id}:${target.task_id}`);
+      const prev = db.getTaskReport(target.node_id, target.task_id);
+      if (!node) {
+        failed += 1;
+        return;
+      }
+      try {
+        const markdown = await artexClient.getTaskReport(node, target.task_id);
+        db.upsertTaskReport({
+          node_id: node.id,
+          task_id: target.task_id,
+          node_name: node.name,
+          task_name: meta?.task_name || prev?.task_name || `#${target.task_id}`,
+          task_status: meta?.task_status || prev?.task_status || '',
+          findings_count: meta?.findings_count ?? prev?.findings_count ?? 0,
+          markdown,
+          fetched_at: new Date().toISOString(),
+          error: '',
+        });
+        succeeded += 1;
+      } catch (err) {
+        failed += 1;
+        db.upsertTaskReport({
+          node_id: node.id,
+          task_id: target.task_id,
+          node_name: node.name,
+          task_name: meta?.task_name || prev?.task_name || `#${target.task_id}`,
+          task_status: meta?.task_status || prev?.task_status || '',
+          findings_count: meta?.findings_count ?? prev?.findings_count ?? 0,
+          markdown: prev?.markdown || '',
+          fetched_at: new Date().toISOString(),
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+
+    res.json({
+      total: targets.length,
+      succeeded,
+      failed,
+      items: buildReportCatalog(),
+    });
+  });
+
+  app.get('/api/reports/export', (req, res) => {
+    const format = String(req.query.format || 'md').toLowerCase();
+    const rawKeys = typeof req.query.keys === 'string' ? req.query.keys.trim() : '';
+    const keyFilter = rawKeys
+      ? new Set(
+          rawKeys
+            .split(',')
+            .map((k) => k.trim())
+            .filter(Boolean),
+        )
+      : null;
+
+    const allCached = db.listTaskReports().filter((r) => Boolean(r.markdown));
+    const chosen = keyFilter
+      ? allCached.filter((r) => keyFilter.has(`${r.node_id}:${r.task_id}`))
+      : allCached;
+    const generatedAt = new Date().toISOString();
+
+    if (format === 'tar') {
+      const files = chosen.map((r) => ({
+        name: `${sanitizeReportFilePart(r.node_name || r.node_id)}_task${sanitizeReportFilePart(r.task_id)}_${sanitizeReportFilePart(r.task_name || 'report')}.md`,
+        content: r.markdown,
+      }));
+      const tarBuf = buildMarkdownTarArchive(files);
+      res.setHeader('Content-Type', 'application/x-tar');
+      res.setHeader('Content-Disposition', 'attachment; filename="artex-task-reports.tar"');
+      res.send(tarBuf);
+      return;
+    }
+
+    if (format === 'html') {
+      const html = renderCombinedReportsHtml(chosen, generatedAt);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="artex-task-reports.html"');
+      res.send(html);
+      return;
+    }
+
+    const md = renderCombinedReportsMarkdown(chosen, generatedAt);
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="artex-task-reports.md"');
+    res.send(md);
+  });
 
   app.get('/api/cluster/summary', (_req, res) => {
     const state = buildClusterState();

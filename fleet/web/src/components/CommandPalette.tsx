@@ -2,8 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cpu,
   ExternalLink,
+  FileSpreadsheet,
   FileText,
   Layers,
+  Link2,
   MessageSquare,
   Moon,
   Network,
@@ -73,16 +75,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const allItems = useMemo<CommandItem[]>(() => {
     const pages: CommandItem[] = [
-      { id: 'nav:dashboard', group: '页面导航', title: '集群总览', subtitle: 'Dashboard & 节点健康', icon: Layers, run: () => onNavigate('dashboard') },
-      { id: 'nav:nodes', group: '页面导航', title: '服务器管理', subtitle: 'SSH 凭据库、导入与环境预检', icon: Server, run: () => onNavigate('nodes') },
+      { id: 'nav:dashboard', group: '页面导航', title: '集群总览', subtitle: '节点健康与状态', icon: Layers, run: () => onNavigate('dashboard') },
+      { id: 'nav:connect', group: '页面导航', title: '接入 ARTEX', subtitle: 'URL 直连 / SSH 纳管 / 自定义源', icon: Link2, run: () => onNavigate('connect') },
+      { id: 'nav:nodes', group: '页面导航', title: '服务器管理', subtitle: 'SSH 凭据与环境探测', icon: Server, run: () => onNavigate('nodes') },
       { id: 'nav:deploy', group: '页面导航', title: '批量部署', subtitle: '镜像/源码并发部署 ARTEX', icon: Terminal, run: () => onNavigate('deploy') },
-      { id: 'nav:llm', group: '页面导航', title: 'LLM 模型中心', subtitle: '多模型配置模板管理、批量下发与 Failover 熔断池', icon: Cpu, run: () => onNavigate('llm') },
-      { id: 'nav:ops', group: '页面导航', title: '运维与备份', subtitle: '容器生命周期、Skills 同步与节点备份', icon: RefreshCw, run: () => onNavigate('ops') },
-      { id: 'nav:templates', group: '页面导航', title: '任务模板库', subtitle: '管理渗透任务模板、规则、凭据与附件', icon: FileText, run: () => onNavigate('templates') },
-      { id: 'nav:dispatch', group: '页面导航', title: '任务分发', subtitle: '多模板分组编排并发下发', icon: Layers, run: () => onNavigate('dispatch') },
-      { id: 'nav:sessions', group: '页面导航', title: '战果与会话', subtitle: '主 Agent 战果聚合、凭据 Key 池、广播操控与归档检索', icon: MessageSquare, run: () => onNavigate('sessions') },
-      { id: 'nav:command', group: '页面导航', title: '审批与监控', subtitle: '统一审批收件箱与 LLM 熔断池', icon: RefreshCw, run: () => onNavigate('command') },
-      { id: 'nav:cluster', group: '页面导航', title: '数据汇总', subtitle: '跨节点任务、漏洞去重与报告导出', icon: Layers, run: () => onNavigate('cluster') },
+      { id: 'nav:llm', group: '页面导航', title: 'LLM 模型中心', subtitle: '全局模型模板与 Failover', icon: Cpu, run: () => onNavigate('llm') },
+      { id: 'nav:ops', group: '页面导航', title: '运维与备份', subtitle: '容器控制、Skills 同步与备份', icon: RefreshCw, run: () => onNavigate('ops') },
+      { id: 'nav:templates', group: '页面导航', title: '任务模板库', subtitle: '任务模板、规则、凭据与附件', icon: FileText, run: () => onNavigate('templates') },
+      { id: 'nav:dispatch', group: '页面导航', title: '任务分发', subtitle: '多模板并发下发', icon: Layers, run: () => onNavigate('dispatch') },
+      { id: 'nav:sessions', group: '页面导航', title: '战果与会话', subtitle: '会话索引、凭据提取与指令下发', icon: MessageSquare, run: () => onNavigate('sessions') },
+      { id: 'nav:reports', group: '页面导航', title: '报告中心', subtitle: '集群原生 Markdown 报告查看与导出', icon: FileSpreadsheet, run: () => onNavigate('reports') },
+      { id: 'nav:command', group: '页面导航', title: '审批与监控', subtitle: '拦截审批与 LLM 状态池', icon: RefreshCw, run: () => onNavigate('command') },
+      { id: 'nav:cluster', group: '页面导航', title: '数据汇总', subtitle: '跨节点任务与漏洞汇总导出', icon: Layers, run: () => onNavigate('cluster') },
     ];
 
     const quick: CommandItem[] = [

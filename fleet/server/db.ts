@@ -13,6 +13,7 @@ import type {
   DispatchRecord,
   DockerInfo,
   FleetSettings,
+  FleetSettingsPatch,
   JobKind,
   JobNodeRecord,
   JobNodeStatus,
@@ -30,6 +31,7 @@ import type {
   ScopeKindMode,
   SessionIndexRecord,
   TaskCredentialInput,
+  TaskReportRecord,
   TaskTemplateInput,
   TaskTemplateRecord,
   TemplateAttachmentRecord,
@@ -85,6 +87,7 @@ export class FleetDB {
         deploy_mode TEXT NOT NULL DEFAULT 'image',
         artex_bind_addr TEXT NOT NULL DEFAULT '127.0.0.1',
         artex_port INTEGER NOT NULL DEFAULT 8787,
+        artex_url TEXT NOT NULL DEFAULT '',
         access_mode TEXT NOT NULL DEFAULT 'tunnel',
         status TEXT NOT NULL DEFAULT 'unknown',
         os_info_json TEXT NOT NULL DEFAULT '{}',
@@ -282,7 +285,26 @@ export class FleetDB {
 
       CREATE INDEX IF NOT EXISTS idx_archived_act_lookup ON archived_activities(node_id, task_id, session_key, seq DESC);
       CREATE INDEX IF NOT EXISTS idx_archived_act_ts ON archived_activities(ts DESC);
+
+      CREATE TABLE IF NOT EXISTS task_reports (
+        node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL,
+        node_name TEXT NOT NULL DEFAULT '',
+        task_name TEXT NOT NULL DEFAULT '',
+        task_status TEXT NOT NULL DEFAULT '',
+        findings_count INTEGER NOT NULL DEFAULT 0,
+        markdown TEXT NOT NULL DEFAULT '',
+        fetched_at TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (node_id, task_id)
+      );
     `);
+
+    const nodeCols = this.db.prepare('PRAGMA table_info(nodes)').all() as Array<{ name: string }>;
+    const existingNodeCols = new Set(nodeCols.map((c) => c.name));
+    if (!existingNodeCols.has('artex_url')) {
+      this.db.exec("ALTER TABLE nodes ADD COLUMN artex_url TEXT NOT NULL DEFAULT ''");
+    }
 
     const cols = this.db.prepare('PRAGMA table_info(node_snapshots)').all() as Array<{ name: string }>;
     const existingCols = new Set(cols.map((c) => c.name));
@@ -353,6 +375,7 @@ export class FleetDB {
       deploy_mode: (row.deploy_mode as DeployMode) || 'image',
       artex_bind_addr: String(row.artex_bind_addr),
       artex_port: Number(row.artex_port),
+      artex_url: String(row.artex_url || ''),
       access_mode: (row.access_mode as AccessMode) || 'tunnel',
       status: (row.status as NodeStatus) || 'unknown',
       os_info: parseJsonObject<OsInfo>(row.os_info_json, {}),
@@ -407,9 +430,9 @@ export class FleetDB {
           id, name, host, ssh_port, ssh_user, auth_type,
           ssh_password_enc, ssh_private_key_enc, ssh_passphrase_enc,
           use_sudo, sudo_password_enc, tags_json,
-          deploy_dir, deploy_mode, artex_bind_addr, artex_port, access_mode,
+          deploy_dir, deploy_mode, artex_bind_addr, artex_port, artex_url, access_mode,
           artex_password_enc, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -428,6 +451,7 @@ export class FleetDB {
         input.deploy_mode || 'image',
         (input.artex_bind_addr || '127.0.0.1').trim(),
         input.artex_port ?? 8787,
+        (input.artex_url || '').trim().replace(/\/+$/, ''),
         input.access_mode || 'tunnel',
         this.enc(input.artex_password),
         ts,
@@ -448,7 +472,7 @@ export class FleetDB {
           name = ?, host = ?, ssh_port = ?, ssh_user = ?, auth_type = ?,
           ssh_password_enc = ?, ssh_private_key_enc = ?, ssh_passphrase_enc = ?,
           use_sudo = ?, sudo_password_enc = ?, tags_json = ?,
-          deploy_dir = ?, deploy_mode = ?, artex_bind_addr = ?, artex_port = ?, access_mode = ?,
+          deploy_dir = ?, deploy_mode = ?, artex_bind_addr = ?, artex_port = ?, artex_url = ?, access_mode = ?,
           artex_password_enc = ?, updated_at = ?
         WHERE id = ?`,
       )
@@ -468,6 +492,9 @@ export class FleetDB {
         patch.deploy_mode !== undefined ? patch.deploy_mode : String(existing.deploy_mode),
         patch.artex_bind_addr !== undefined ? patch.artex_bind_addr.trim() : String(existing.artex_bind_addr),
         patch.artex_port !== undefined ? patch.artex_port : Number(existing.artex_port),
+        patch.artex_url !== undefined
+          ? patch.artex_url.trim().replace(/\/+$/, '')
+          : String(existing.artex_url || ''),
         patch.access_mode !== undefined ? patch.access_mode : String(existing.access_mode),
         patch.artex_password !== undefined ? this.enc(patch.artex_password) : String(existing.artex_password_enc),
         ts,
@@ -895,14 +922,36 @@ export class FleetDB {
     const rows = this.db.prepare('SELECT key, value FROM settings').all() as Array<{ key: string; value: string }>;
     const map = new Map(rows.map((r) => [r.key, r.value]));
     const interval = Number.parseInt(map.get('auto_sync_interval_sec') || '30', 10);
+    const customMode = map.get('custom_deploy_mode');
     return {
       auto_sync_enabled: map.get('auto_sync_enabled') !== 'false',
       auto_sync_interval_sec: Number.isFinite(interval) && interval >= 10 ? Math.min(3600, interval) : 30,
       notify_webhook_url: map.get('notify_webhook_url') || '',
+      custom_deploy_mode: customMode === 'source' ? 'source' : 'image',
+      custom_image_prefix: map.get('custom_image_prefix') || '',
+      custom_image_tag: map.get('custom_image_tag') || '',
+      custom_registry_user: map.get('custom_registry_user') || '',
+      has_custom_registry_password: Boolean(map.get('custom_registry_password_enc')),
+      custom_git_repo: map.get('custom_git_repo') || '',
+      custom_git_branch: map.get('custom_git_branch') || '',
+      has_custom_git_token: Boolean(map.get('custom_git_token_enc')),
     };
   }
 
-  saveFleetSettings(patch: Partial<FleetSettings>): FleetSettings {
+  getFleetCustomSourceSecrets(): { registry_password: string; git_token: string } {
+    const rows = this.db
+      .prepare(
+        "SELECT key, value FROM settings WHERE key IN ('custom_registry_password_enc', 'custom_git_token_enc')",
+      )
+      .all() as Array<{ key: string; value: string }>;
+    const map = new Map(rows.map((r) => [r.key, r.value]));
+    return {
+      registry_password: this.dec(map.get('custom_registry_password_enc') || ''),
+      git_token: this.dec(map.get('custom_git_token_enc') || ''),
+    };
+  }
+
+  saveFleetSettings(patch: FleetSettingsPatch): FleetSettings {
     const current = this.getFleetSettings();
     const next: FleetSettings = {
       auto_sync_enabled: patch.auto_sync_enabled ?? current.auto_sync_enabled,
@@ -914,6 +963,27 @@ export class FleetDB {
         patch.notify_webhook_url !== undefined
           ? patch.notify_webhook_url.trim()
           : current.notify_webhook_url,
+      custom_deploy_mode: patch.custom_deploy_mode ?? current.custom_deploy_mode ?? 'image',
+      custom_image_prefix:
+        patch.custom_image_prefix !== undefined
+          ? patch.custom_image_prefix.trim()
+          : (current.custom_image_prefix || ''),
+      custom_image_tag:
+        patch.custom_image_tag !== undefined
+          ? patch.custom_image_tag.trim()
+          : (current.custom_image_tag || ''),
+      custom_registry_user:
+        patch.custom_registry_user !== undefined
+          ? patch.custom_registry_user.trim()
+          : (current.custom_registry_user || ''),
+      custom_git_repo:
+        patch.custom_git_repo !== undefined
+          ? patch.custom_git_repo.trim()
+          : (current.custom_git_repo || ''),
+      custom_git_branch:
+        patch.custom_git_branch !== undefined
+          ? patch.custom_git_branch.trim()
+          : (current.custom_git_branch || ''),
     };
 
     const ts = nowIso();
@@ -924,7 +994,23 @@ export class FleetDB {
     stmt.run('auto_sync_enabled', next.auto_sync_enabled ? 'true' : 'false', ts);
     stmt.run('auto_sync_interval_sec', String(next.auto_sync_interval_sec), ts);
     stmt.run('notify_webhook_url', next.notify_webhook_url, ts);
-    return next;
+    stmt.run('custom_deploy_mode', next.custom_deploy_mode || 'image', ts);
+    stmt.run('custom_image_prefix', next.custom_image_prefix || '', ts);
+    stmt.run('custom_image_tag', next.custom_image_tag || '', ts);
+    stmt.run('custom_registry_user', next.custom_registry_user || '', ts);
+    stmt.run('custom_git_repo', next.custom_git_repo || '', ts);
+    stmt.run('custom_git_branch', next.custom_git_branch || '', ts);
+
+    if (patch.custom_registry_password !== undefined) {
+      const val = patch.custom_registry_password.trim();
+      stmt.run('custom_registry_password_enc', val ? this.enc(val) : '', ts);
+    }
+    if (patch.custom_git_token !== undefined) {
+      const val = patch.custom_git_token.trim();
+      stmt.run('custom_git_token_enc', val ? this.enc(val) : '', ts);
+    }
+
+    return this.getFleetSettings();
   }
 
   addDispatchRecord(record: Omit<DispatchRecord, 'id' | 'created_at'>): DispatchRecord {
@@ -1471,5 +1557,68 @@ export class FleetDB {
       )
       .all(limit) as Row[];
     return rows.map((r) => this.toArchivedActivity(r));
+  }
+
+  private toTaskReport(row: Row): TaskReportRecord {
+    return {
+      node_id: String(row.node_id),
+      task_id: String(row.task_id),
+      node_name: String(row.node_name || ''),
+      task_name: String(row.task_name || ''),
+      task_status: String(row.task_status || ''),
+      findings_count: Number(row.findings_count || 0),
+      markdown: String(row.markdown || ''),
+      fetched_at: String(row.fetched_at || ''),
+      error: String(row.error || ''),
+    };
+  }
+
+  upsertTaskReport(rec: TaskReportRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO task_reports (
+          node_id, task_id, node_name, task_name, task_status,
+          findings_count, markdown, fetched_at, error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(node_id, task_id) DO UPDATE SET
+          node_name = CASE WHEN excluded.node_name != '' THEN excluded.node_name ELSE task_reports.node_name END,
+          task_name = CASE WHEN excluded.task_name != '' THEN excluded.task_name ELSE task_reports.task_name END,
+          task_status = CASE WHEN excluded.task_status != '' THEN excluded.task_status ELSE task_reports.task_status END,
+          findings_count = CASE WHEN excluded.findings_count >= 0 THEN excluded.findings_count ELSE task_reports.findings_count END,
+          markdown = CASE WHEN excluded.markdown != '' THEN excluded.markdown ELSE task_reports.markdown END,
+          fetched_at = excluded.fetched_at,
+          error = excluded.error`,
+      )
+      .run(
+        rec.node_id,
+        rec.task_id,
+        rec.node_name,
+        rec.task_name,
+        rec.task_status,
+        rec.findings_count,
+        rec.markdown,
+        rec.fetched_at,
+        rec.error,
+      );
+  }
+
+  getTaskReport(nodeId: string, taskId: string): TaskReportRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM task_reports WHERE node_id = ? AND task_id = ?')
+      .get(nodeId, taskId) as Row | undefined;
+    return row ? this.toTaskReport(row) : null;
+  }
+
+  listTaskReports(filter?: { nodeId?: string }): TaskReportRecord[] {
+    if (filter?.nodeId) {
+      const rows = this.db
+        .prepare('SELECT * FROM task_reports WHERE node_id = ? ORDER BY node_name ASC, CAST(task_id AS INTEGER) DESC')
+        .all(filter.nodeId) as Row[];
+      return rows.map((r) => this.toTaskReport(r));
+    }
+    const rows = this.db
+      .prepare('SELECT * FROM task_reports ORDER BY node_name ASC, CAST(task_id AS INTEGER) DESC')
+      .all() as Row[];
+    return rows.map((r) => this.toTaskReport(r));
   }
 }

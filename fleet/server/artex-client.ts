@@ -1,6 +1,179 @@
 import type { FleetDB } from './db.js';
 import type { TunnelManager } from './tunnel.js';
-import type { AssetInterceptRuleInput, LLMTemplatePublic, NodePublic } from './types.js';
+import type {
+  AssetInterceptRuleInput,
+  DirectProbeResult,
+  LLMTemplatePublic,
+  NodePublic,
+} from './types.js';
+
+export async function probeDirectArtexUrl(
+  rawUrl: string,
+  password?: string,
+): Promise<DirectProbeResult> {
+  let parsed: URL;
+  try {
+    parsed = new URL((rawUrl || '').trim());
+  } catch {
+    return {
+      ok: false,
+      normalized_url: '',
+      host: '',
+      port: 0,
+      version: '',
+      initialized: false,
+      auth_ok: false,
+      tasks_count: 0,
+      error: 'URL 格式无效，请输入完整 http:// 或 https:// 地址',
+    };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      normalized_url: '',
+      host: parsed.hostname,
+      port: 0,
+      version: '',
+      initialized: false,
+      auth_ok: false,
+      tasks_count: 0,
+      error: '仅支持 http:// 或 https:// 协议',
+    };
+  }
+
+  const normalizedUrl = parsed.origin;
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+
+  try {
+    const hRes = await fetch(`${normalizedUrl}/api/health`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!hRes.ok) {
+      return {
+        ok: false,
+        normalized_url: normalizedUrl,
+        host: parsed.hostname,
+        port,
+        version: '',
+        initialized: false,
+        auth_ok: false,
+        tasks_count: 0,
+        error: `/api/health 返回 HTTP ${hRes.status}`,
+      };
+    }
+    const hJson = (await hRes.json().catch(() => ({}))) as { ok?: boolean; version?: string };
+    if (!hJson.ok) {
+      return {
+        ok: false,
+        normalized_url: normalizedUrl,
+        host: parsed.hostname,
+        port,
+        version: '',
+        initialized: false,
+        auth_ok: false,
+        tasks_count: 0,
+        error: '/api/health 响应缺少 ok=true',
+      };
+    }
+
+    let initialized = false;
+    try {
+      const stRes = await fetch(`${normalizedUrl}/api/auth/status`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (stRes.ok) {
+        const stJson = (await stRes.json().catch(() => ({}))) as { initialized?: boolean };
+        initialized = Boolean(stJson.initialized);
+      }
+    } catch {
+      // ignore optional status probe error
+    }
+
+    let version = typeof hJson.version === 'string' ? hJson.version : '';
+    let authOk = false;
+    let tasksCount = 0;
+
+    if (password && password.trim() !== '') {
+      const loginRes = await fetch(`${normalizedUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'ARTEX', password }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const loginJson = (await loginRes.json().catch(() => ({}))) as {
+        token?: string;
+        error?: string;
+      };
+      if (!loginRes.ok || !loginJson.token) {
+        return {
+          ok: false,
+          normalized_url: normalizedUrl,
+          host: parsed.hostname,
+          port,
+          version,
+          initialized,
+          auth_ok: false,
+          tasks_count: 0,
+          error: `ARTEX 登录校验失败 (${loginRes.status}): ${loginJson.error || '请检查管理员密码'}`,
+        };
+      }
+      authOk = true;
+      initialized = true;
+
+      const [authedHealth, tasksRes] = await Promise.allSettled([
+        fetch(`${normalizedUrl}/api/health`, {
+          headers: { Authorization: `Bearer ${loginJson.token}` },
+          signal: AbortSignal.timeout(8000),
+        }),
+        fetch(`${normalizedUrl}/api/tasks`, {
+          headers: { Authorization: `Bearer ${loginJson.token}` },
+          signal: AbortSignal.timeout(10_000),
+        }),
+      ]);
+
+      if (authedHealth.status === 'fulfilled' && authedHealth.value.ok) {
+        const ah = (await authedHealth.value.json().catch(() => ({}))) as { version?: string };
+        if (typeof ah.version === 'string' && ah.version) version = ah.version;
+      }
+      if (tasksRes.status === 'fulfilled' && tasksRes.value.ok) {
+        const tj = (await tasksRes.value.json().catch(() => ({}))) as
+          | unknown[]
+          | { tasks?: unknown[]; items?: unknown[] };
+        if (Array.isArray(tj)) {
+          tasksCount = tj.length;
+        } else if (Array.isArray(tj.tasks)) {
+          tasksCount = tj.tasks.length;
+        } else if (Array.isArray(tj.items)) {
+          tasksCount = tj.items.length;
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      normalized_url: normalizedUrl,
+      host: parsed.hostname,
+      port,
+      version,
+      initialized,
+      auth_ok: authOk,
+      tasks_count: tasksCount,
+      error: '',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      normalized_url: normalizedUrl,
+      host: parsed.hostname,
+      port,
+      version: '',
+      initialized: false,
+      auth_ok: false,
+      tasks_count: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
 
 export interface ArtexProfileDTO {
   id: number | string;
@@ -53,6 +226,8 @@ export class ArtexClient {
 
   async resolveBaseUrl(node: NodePublic): Promise<string> {
     if (node.access_mode === 'direct') {
+      const explicit = (node.artex_url || '').trim().replace(/\/+$/, '');
+      if (explicit) return explicit;
       return `http://${node.host}:${node.artex_port}`;
     }
     const info = await this.tunnels.ensureTunnel(node.id);
@@ -757,6 +932,21 @@ export class ArtexClient {
       throw new Error(`GET /api/exploration/nodes 失败 (${status})`);
     }
     return Array.isArray(data.items) ? data.items : [];
+  }
+
+  async getTaskReport(node: NodePublic, taskId: string): Promise<string> {
+    const token = await this.ensureJWT(node);
+    const base = await this.resolveBaseUrl(node);
+    const res = await fetch(`${base}/api/report?task=${encodeURIComponent(taskId)}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(30_000),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`GET /api/report 失败 (${res.status}): ${text.slice(0, 200)}`);
+    }
+    return text;
   }
 
   async fetchClusterSnapshot(node: NodePublic): Promise<{

@@ -5,7 +5,7 @@ import { CopyButton } from '../components/CopyButton';
 import { Modal } from '../components/Modal';
 import { StatusBadge } from '../components/StatusBadge';
 import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from '../components/ui';
-import type { DeployMode, HealthInfo, JobRecord, LLMTemplatePublic, NavTab, NodePublic } from '../types';
+import type { DeployMode, FleetSettings, HealthInfo, JobRecord, LLMTemplatePublic, NavTab, NodePublic } from '../types';
 
 interface DeployPageProps {
   nodes: NodePublic[];
@@ -42,6 +42,9 @@ export const DeployPage: React.FC<DeployPageProps> = ({
   const [registryPassword, setRegistryPassword] = useState('');
   const [gitRepo, setGitRepo] = useState(defaults?.git_repo || 'https://github.com/QWQcool/ARTEX.git');
   const [gitBranch, setGitBranch] = useState(defaults?.git_branch || 'main');
+  const [gitToken, setGitToken] = useState('');
+  const [savedCustomRegPw, setSavedCustomRegPw] = useState(false);
+  const [savedCustomGitTok, setSavedCustomGitTok] = useState(false);
   const [deployDir, setDeployDir] = useState('/opt/artex');
   const [bindAddr, setBindAddr] = useState('127.0.0.1');
   const [artexPort, setArtexPort] = useState(8787);
@@ -73,6 +76,29 @@ export const DeployPage: React.FC<DeployPageProps> = ({
       setSelectedIds(preselectedNodeIds);
     }
   }, [preselectedNodeIds]);
+
+  useEffect(() => {
+    let active = true;
+    apiFetch<{ settings: FleetSettings }>('/api/settings/fleet')
+      .then((res) => {
+        if (!active) return;
+        const s = res.settings;
+        if (s.custom_deploy_mode === 'source' || s.custom_deploy_mode === 'image') {
+          setDeployMode(s.custom_deploy_mode);
+        }
+        if (s.custom_image_prefix) setImagePrefix(s.custom_image_prefix);
+        if (s.custom_image_tag) setImageTag(s.custom_image_tag);
+        if (s.custom_registry_user) setRegistryUser(s.custom_registry_user);
+        if (s.custom_git_repo) setGitRepo(s.custom_git_repo);
+        if (s.custom_git_branch) setGitBranch(s.custom_git_branch);
+        setSavedCustomRegPw(Boolean(s.has_custom_registry_password));
+        setSavedCustomGitTok(Boolean(s.has_custom_git_token));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (defaults) {
@@ -138,6 +164,7 @@ export const DeployPage: React.FC<DeployPageProps> = ({
     registry_password: registryPassword,
     git_repo: gitRepo,
     git_branch: gitBranch,
+    git_token: gitToken || undefined,
     deploy_dir: deployDir,
     artex_bind_addr: bindAddr,
     artex_port: Number(artexPort) || 8787,
@@ -280,7 +307,7 @@ export const DeployPage: React.FC<DeployPageProps> = ({
                   deployMode === 'image' ? 'bg-brand text-white' : 'text-ink-muted hover:text-ink'
                 }`}
               >
-                预构建镜像模式（推荐）
+                预构建镜像
               </button>
               <button
                 type="button"
@@ -289,7 +316,7 @@ export const DeployPage: React.FC<DeployPageProps> = ({
                   deployMode === 'source' ? 'bg-brand text-white' : 'text-ink-muted hover:text-ink'
                 }`}
               >
-                GitHub 源码构建模式
+                Git 源码构建
               </button>
             </div>
           </div>
@@ -322,20 +349,22 @@ export const DeployPage: React.FC<DeployPageProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-ink-muted mb-1">仓库 Token/密码（可选）</label>
+                <label className="block text-ink-muted mb-1">
+                  仓库 Token/密码（可选{savedCustomRegPw ? '，留空沿用已保存凭据' : ''}）
+                </label>
                 <input
                   type="password"
                   value={registryPassword}
                   onChange={(e) => setRegistryPassword(e.target.value)}
-                  placeholder="仅本次部署下发 docker login"
+                  placeholder={savedCustomRegPw ? '留空沿用自定义发行源已保存凭据' : '仅本次部署下发 docker login'}
                   className={`${INPUT_CLS} text-xs`}
                 />
               </div>
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
               <div className="md:col-span-2">
-                <label className="block text-ink-muted mb-1">GitHub Fork 仓库地址</label>
+                <label className="block text-ink-muted mb-1">Git 仓库地址</label>
                 <input
                   value={gitRepo}
                   onChange={(e) => setGitRepo(e.target.value)}
@@ -347,6 +376,18 @@ export const DeployPage: React.FC<DeployPageProps> = ({
                 <input
                   value={gitBranch}
                   onChange={(e) => setGitBranch(e.target.value)}
+                  className={`${INPUT_CLS} font-mono text-xs`}
+                />
+              </div>
+              <div>
+                <label className="block text-ink-muted mb-1">
+                  私有仓库 Token{savedCustomGitTok ? '（已保存）' : ''}
+                </label>
+                <input
+                  type="password"
+                  value={gitToken}
+                  onChange={(e) => setGitToken(e.target.value)}
+                  placeholder={savedCustomGitTok ? '留空沿用已保存 Token' : '公开仓库留空'}
                   className={`${INPUT_CLS} font-mono text-xs`}
                 />
               </div>
@@ -369,7 +410,7 @@ export const DeployPage: React.FC<DeployPageProps> = ({
                 onChange={(e) => setBindAddr(e.target.value)}
                 className={`${SELECT_CLS} text-xs`}
               >
-                <option value="127.0.0.1">127.0.0.1 (推荐)</option>
+                <option value="127.0.0.1">127.0.0.1</option>
                 <option value="0.0.0.0">0.0.0.0 (直连)</option>
               </select>
             </div>

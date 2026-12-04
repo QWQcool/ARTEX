@@ -9,7 +9,6 @@ import {
   Search,
   Send,
   ShieldAlert,
-  Sparkles,
   Trash2,
   Upload,
   UserCheck,
@@ -291,9 +290,6 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-ink">集群任务模板库</h2>
-          <p className="text-xs text-ink-muted mt-0.5">
-            统一定义渗透任务描述、目标 Goal、分类、测试账号、拦截规则与公共附件；支持多模板分组下发或一键同步到子节点原生 ARTEX。
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -309,7 +305,7 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
             onClick={handleImportStarters}
             className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
           >
-            <Sparkles className="w-3.5 h-3.5 text-brand-fg" /> 导入推荐渗透模板
+            <FileText className="w-3.5 h-3.5 text-brand-fg" /> 载入内置模板
           </button>
           <button
             type="button"
@@ -385,16 +381,13 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
       {templates.length === 0 ? (
         <div className="bg-surface border border-dashed border-line rounded-xl py-16 px-6 text-center space-y-3">
           <FileText className="w-8 h-8 text-ink-muted mx-auto" />
-          <div className="text-sm font-medium text-ink">尚未创建任何任务模板</div>
-          <p className="text-xs text-ink-muted max-w-md mx-auto">
-            你可以直接导入 4 套标准渗透测试模板（Web 综合、API 审计、暴露面排查、多账号越权），或按需新建自定义模板与附件。
-          </p>
+          <div className="text-sm font-medium text-ink">暂无任务模板</div>
           <div className="flex justify-center gap-2 pt-1">
             <button type="button" onClick={handleImportStarters} className={`px-4 py-2 text-xs ${BTN_SECONDARY}`}>
-              一键导入推荐模板
+              载入内置模板
             </button>
             <button type="button" onClick={openCreate} className={`px-4 py-2 text-xs ${BTN_PRIMARY}`}>
-              新建空白模板
+              新建模板
             </button>
           </div>
         </div>

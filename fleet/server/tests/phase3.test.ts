@@ -34,6 +34,7 @@ function makeFakeNode(id: string, name: string, tags: string[] = []): NodePublic
     deploy_mode: 'image',
     artex_bind_addr: '127.0.0.1',
     artex_port: 8787,
+    artex_url: '',
     access_mode: 'tunnel',
     status: 'running',
     os_info: {},

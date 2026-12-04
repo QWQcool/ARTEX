@@ -186,9 +186,6 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-ink">LLM 模型与 Failover 中心</h2>
-          <p className="text-xs text-ink-muted mt-0.5">
-            集中维护全局加密 API Key、批量下发多套主/备模型到集群，并在「部署」「任务模板」「任务分发」中随时按需点选绑定。
-          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button

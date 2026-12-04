@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ArtexClient } from './artex-client.js';
+import { probeDirectArtexUrl, type ArtexClient } from './artex-client.js';
 import type { FleetConfig } from './config.js';
 import { generateArtexPassword, generateRandomSecret, sha256File } from './crypto.js';
 import type { FleetDB } from './db.js';
@@ -368,15 +368,20 @@ export class FleetOrchestrator {
     const secrets = this.db.getNodeSecrets(initialNode.id);
     if (!secrets) throw new Error('节点凭据读取失败');
 
+    const fleetSettings = this.db.getFleetSettings();
+    const customSecrets = this.db.getFleetCustomSourceSecrets();
     const deployDir = (params.deploy_dir || initialNode.deploy_dir || '/opt/artex').trim();
     const bindAddr = (params.artex_bind_addr || initialNode.artex_bind_addr || '127.0.0.1').trim();
     const artexPort = params.artex_port ?? initialNode.artex_port ?? 8787;
     const proxyPort = params.artex_proxy_port ?? 8788;
-    const deployMode = params.deploy_mode || initialNode.deploy_mode || 'image';
-    const imagePrefix = (params.image_prefix || this.config.defaultImagePrefix).trim();
-    const imageTag = (params.image_tag || 'latest').trim();
-    const gitRepo = (params.git_repo || this.config.defaultGitRepo).trim();
-    const gitBranch = (params.git_branch || this.config.defaultGitBranch).trim();
+    const deployMode = params.deploy_mode || initialNode.deploy_mode || fleetSettings.custom_deploy_mode || 'image';
+    const imagePrefix = (params.image_prefix || fleetSettings.custom_image_prefix || this.config.defaultImagePrefix).trim();
+    const imageTag = (params.image_tag || fleetSettings.custom_image_tag || 'latest').trim();
+    const registryUser = (params.registry_user ?? fleetSettings.custom_registry_user ?? '').trim();
+    const registryPassword = params.registry_password || customSecrets.registry_password || '';
+    const gitRepo = (params.git_repo || fleetSettings.custom_git_repo || this.config.defaultGitRepo).trim();
+    const gitBranch = (params.git_branch || fleetSettings.custom_git_branch || this.config.defaultGitBranch).trim();
+    const gitToken = params.git_token || customSecrets.git_token || '';
     const useSudo = Boolean(initialNode.use_sudo && initialNode.ssh_user !== 'root');
 
     this.db.updateNodeRuntime(initialNode.id, {
@@ -471,14 +476,14 @@ export class FleetOrchestrator {
             sudoPassword: secrets.sudo_password,
           });
         }
-        if (params.registry_user && params.registry_password) {
+        if (registryUser && registryPassword) {
           const registryHost = imagePrefix.includes('/') ? imagePrefix.split('/')[0] : 'ghcr.io';
           this.log(jobId, node.id, `[distribute] 登录镜像仓库 ${registryHost}...`);
           const tmpPw = `/tmp/.fleet-reg-${crypto.randomUUID()}`;
-          await conn.writeFile(tmpPw, params.registry_password + '\n', { mode: 0o600 });
+          await conn.writeFile(tmpPw, registryPassword + '\n', { mode: 0o600 });
           try {
             await conn.execChecked(
-              `cat ${shellQuote(tmpPw)} | docker login ${shellQuote(registryHost)} -u ${shellQuote(params.registry_user)} --password-stdin`,
+              `cat ${shellQuote(tmpPw)} | docker login ${shellQuote(registryHost)} -u ${shellQuote(registryUser)} --password-stdin`,
               execOpts(60000),
             );
           } finally {
@@ -497,17 +502,40 @@ export class FleetOrchestrator {
            fi`,
           execOpts(120000),
         );
-        await conn.execChecked(
-          `if [ -d ${shellQuote(deployDir + '/.git')} ]; then
+        const gitSyncCmd = `if [ -d ${shellQuote(deployDir + '/.git')} ]; then
              git -C ${shellQuote(deployDir)} fetch --all --prune &&
              git -C ${shellQuote(deployDir)} checkout ${shellQuote(gitBranch)} &&
              git -C ${shellQuote(deployDir)} pull --ff-only
            else
              mkdir -p ${shellQuote(path.posix.dirname(deployDir))} &&
              git clone --branch ${shellQuote(gitBranch)} ${shellQuote(gitRepo)} ${shellQuote(deployDir)}
-           fi`,
-          execOpts(300000),
-        );
+           fi`;
+        if (gitToken && gitRepo.startsWith('https://')) {
+          const askPassPath = `/tmp/.fleet-git-askpass-${crypto.randomUUID()}.sh`;
+          const askPassScript = [
+            '#!/bin/sh',
+            'case "$1" in',
+            '  *Username*|*username*) printf "%s\\n" "x-access-token" ;;',
+            `  *) printf "%s\\n" ${shellQuote(gitToken)} ;;`,
+            'esac',
+            '',
+          ].join('\n');
+          await conn.writeFile(askPassPath, askPassScript, {
+            mode: 0o700,
+            sudo: useSudo,
+            sudoPassword: secrets.sudo_password,
+          });
+          try {
+            await conn.execChecked(
+              `GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=${shellQuote(askPassPath)} bash -c ${shellQuote(gitSyncCmd)}`,
+              execOpts(300000),
+            );
+          } finally {
+            await conn.exec(`rm -f ${shellQuote(askPassPath)}`).catch(() => undefined);
+          }
+        } else {
+          await conn.execChecked(gitSyncCmd, execOpts(300000));
+        }
         const verRes = await conn.execChecked(
           `cd ${shellQuote(deployDir)} && echo "VER=$(git describe --tags --always --dirty 2>/dev/null || git rev-parse --short HEAD)" && echo "REV=$(git rev-parse HEAD 2>/dev/null || true)"`,
           execOpts(15000),
@@ -739,6 +767,27 @@ export class FleetOrchestrator {
       async (jobId, node, steps) => {
         const secrets = this.db.getNodeSecrets(node.id)!;
         this.updateStep(jobId, node.id, steps, 'preflight', 'running');
+        if (node.access_mode === 'direct' && !node.has_ssh_password && !node.has_ssh_private_key) {
+          const targetUrl = await this.artexClient.resolveBaseUrl(node);
+          const probe = await probeDirectArtexUrl(targetUrl, secrets.artex_password);
+          this.db.updateNodeRuntime(node.id, {
+            status: probe.ok ? 'running' : 'error',
+            ...(probe.version ? { artex_version: probe.version } : {}),
+            artex_initialized: probe.initialized,
+            last_seen_at: nowIso(),
+            last_error: probe.ok ? '' : probe.error,
+          });
+          this.log(
+            jobId,
+            node.id,
+            `[direct-probe] url=${probe.normalized_url || targetUrl} ok=${probe.ok} auth_ok=${probe.auth_ok} version=${probe.version || '-'} tasks=${probe.tasks_count}${probe.error ? ` err=${probe.error}` : ''}`,
+          );
+          if (!probe.ok) {
+            throw new Error(probe.error || '直连 ARTEX 节点探测失败');
+          }
+          this.updateStep(jobId, node.id, steps, 'preflight', 'success', `direct · ${probe.version || 'ok'}`);
+          return;
+        }
         const conn = await SSHConnection.connect(node, secrets);
         try {
           const res = await runPreflight(conn, node, secrets);

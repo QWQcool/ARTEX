@@ -472,9 +472,6 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-ink">多模板分组任务分发</h2>
-          <p className="text-xs text-ink-muted mt-0.5">
-            支持全选服务器使用同一模板，或建立多个分发组为不同服务器池分配不同渗透模板与目标列表。
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

@@ -17,7 +17,6 @@ import {
   RefreshCw,
   Search,
   Send,
-  Sparkles,
   Square,
   Terminal,
   X,
@@ -584,9 +583,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
         <div className="min-w-0">
           <h2 className="text-base font-semibold text-ink">战果与会话聚合中心</h2>
-          <p className="text-xs text-ink-muted mt-0.5">
-            全宽度聚合各节点主 Agent 重要成果清单、自动抽取凭据/API Key 与播报里程碑；单机深度对话可一键弹出抽屉或免密进入原生 ARTEX 子面板。
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
@@ -606,7 +602,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
             onClick={openSummaryBroadcast}
             className={`px-3.5 py-2 flex items-center gap-1.5 ${BTN_ACCENT}`}
           >
-            <Sparkles className="w-3.5 h-3.5" /> 一键让主 Agent 汇报战果
+            <Megaphone className="w-3.5 h-3.5" /> 批量拉取汇总
           </button>
         </div>
       </div>
@@ -685,12 +681,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           </div>
 
           {filteredHighlights.length === 0 ? (
-            <div className="bg-surface border border-dashed border-line rounded-xl py-16 px-6 text-center space-y-2.5">
-              <Sparkles className="w-8 h-8 text-ink-muted mx-auto" />
-              <div className="text-sm font-medium text-ink">暂未聚合到主 Agent 重要成果摘要</div>
-              <p className="text-xs text-ink-muted max-w-lg mx-auto">
-                点击顶部「收集全集群战果与会话」会自动拉取每台机最近主 Agent 对话并提取带表格/漏洞/Key 的成果清单；也可点击「一键让主 Agent 汇报战果」立即向所有活跃节点索取汇总。
-              </p>
+            <div className="bg-surface border border-dashed border-line rounded-xl py-16 px-6 text-center space-y-2 text-xs text-ink-muted">
+              <div className="text-sm font-medium text-ink">暂无已聚合战果数据</div>
+              <div>可点击右上角「收集全集群战果与会话」同步各节点数据。</div>
             </div>
           ) : (
             <div className="space-y-4">

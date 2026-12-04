@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   Cpu,
   ExternalLink,
+  FileSpreadsheet,
+  Link2,
   MessageSquare,
   Network,
   Play,
@@ -74,13 +76,6 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     { label: '活跃 SSH 隧道', value: tunnels.length, icon: Network, color: tunnels.length > 0 ? 'text-brand-fg' : 'text-ink-muted' },
   ];
 
-  const onboardingSteps: Array<{ step: string; title: string; desc: string; tab: NavTab }> = [
-    { step: '01', title: '添加或批量导入服务器', desc: '填入 IP、端口、账密或 SSH 私钥', tab: 'nodes' },
-    { step: '02', title: '并发环境探测', desc: '检查 OS、SELinux、Docker 与 Buildx', tab: 'nodes' },
-    { step: '03', title: '预构建镜像批量部署', desc: '自动完成 .env 与 Setup token 初始化', tab: 'deploy' },
-    { step: '04', title: '分发任务与统一审批', desc: '集中派发目标、审批拦截并导出报告', tab: 'dispatch' },
-  ];
-
   return (
     <div className="space-y-6">
       {/* KPI Cards: clean 4 columns on lg+ */}
@@ -102,30 +97,24 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         })}
       </div>
 
-      {/* Onboarding guide when cluster has 0 nodes */}
       {!hasNodes && (
-        <div className="bg-surface border border-line rounded-xl p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-semibold text-ink">快速上手引导 · 4 步搭建分布式 ARTEX 集群</h2>
-              <p className="text-xs text-ink-muted mt-0.5">
-                本地凭据使用 AES-256-GCM 加密存储，目标机默认仅绑定 127.0.0.1 并通过 SSH 隧道安全接管。
-              </p>
-            </div>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-            {onboardingSteps.map((s) => (
-              <button
-                key={s.step}
-                type="button"
-                onClick={() => onNavigate(s.tab)}
-                className="text-left p-3.5 rounded-lg bg-subtle hover:bg-muted-bg border border-line transition-colors"
-              >
-                <div className="text-[11px] font-mono font-semibold text-brand-fg">STEP {s.step}</div>
-                <div className="text-sm font-medium text-ink mt-1">{s.title}</div>
-                <div className="text-xs text-ink-muted mt-0.5">{s.desc}</div>
-              </button>
-            ))}
+        <div className="bg-surface border border-dashed border-line rounded-xl px-5 py-6 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-ink-muted">暂未接入 ARTEX 节点，可直连已有实例或添加 SSH 服务器进行批量部署。</div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => onNavigate('connect')}
+              className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_PRIMARY}`}
+            >
+              <Link2 className="w-3.5 h-3.5" /> 接入 ARTEX
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('nodes')}
+              className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+            >
+              <Server className="w-3.5 h-3.5" /> 添加服务器
+            </button>
           </div>
         </div>
       )}
@@ -134,10 +123,17 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       <div className="flex flex-wrap gap-2">
         <button
           type="button"
-          onClick={() => onNavigate('nodes')}
+          onClick={() => onNavigate('connect')}
           className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${hasNodes ? BTN_SECONDARY : BTN_PRIMARY}`}
         >
-          <Server className="w-3.5 h-3.5" /> 添加 / 导入服务器
+          <Link2 className="w-3.5 h-3.5" /> 接入 ARTEX
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('nodes')}
+          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+        >
+          <Server className="w-3.5 h-3.5" /> 服务器管理
         </button>
         <button
           type="button"
@@ -159,7 +155,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           onClick={() => onNavigate('templates')}
           className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
         >
-          <ShieldAlert className="w-3.5 h-3.5 text-brand-fg" /> 管理任务模板
+          <ShieldAlert className="w-3.5 h-3.5 text-brand-fg" /> 任务模板库
         </button>
         <button
           type="button"
@@ -175,6 +171,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
         >
           <MessageSquare className="w-3.5 h-3.5 text-brand-fg" /> 战果与会话
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('reports')}
+          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+        >
+          <FileSpreadsheet className="w-3.5 h-3.5 text-brand-fg" /> 报告中心
         </button>
         <button
           type="button"

@@ -507,11 +507,12 @@ export const NodesPage: React.FC<NodesPageProps> = ({
                     <td className="py-3 px-3">
                       <div className="font-medium text-ink">{n.name}</div>
                       <div className="text-xs text-ink-muted font-mono">
-                        {n.ssh_user}@{n.host}:{n.ssh_port} · {n.auth_type === 'key' ? '私钥' : '密码'}
-                        {n.use_sudo ? ' + sudo' : ''}
+                        {n.access_mode === 'direct' && !n.has_ssh_password && !n.has_ssh_private_key
+                          ? '免 SSH 直连'
+                          : `${n.ssh_user}@${n.host}:${n.ssh_port} · ${n.auth_type === 'key' ? '私钥' : '密码'}${n.use_sudo ? ' + sudo' : ''}`}
                       </div>
                       <div className="text-[11px] text-ink-muted font-mono">
-                        {n.deploy_dir} · {n.access_mode === 'tunnel' ? 'SSH隧道' : '直连'}:{n.artex_port}
+                        {n.artex_url ? `URL · ${n.artex_url}` : `${n.deploy_dir} · ${n.access_mode === 'tunnel' ? 'SSH隧道' : '直连'}:${n.artex_port}`}
                       </div>
                     </td>
                     <td className="py-3 px-3">
@@ -760,7 +761,7 @@ export const NodesPage: React.FC<NodesPageProps> = ({
                 onChange={(e) => setForm({ ...form, access_mode: e.target.value as AccessMode })}
                 className={`${SELECT_CLS} text-xs`}
               >
-                <option value="tunnel">SSH 隧道 (推荐)</option>
+                <option value="tunnel">SSH 隧道</option>
                 <option value="direct">直连主机端口</option>
               </select>
             </div>

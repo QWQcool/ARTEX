@@ -3,9 +3,11 @@ import {
   Cpu,
   Database,
   ExternalLink,
+  FileSpreadsheet,
   FileText,
   KeyRound,
   LayoutDashboard,
+  Link2,
   Lock,
   MessageSquare,
   Moon,
@@ -32,12 +34,14 @@ import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS } from './components/ui';
 import { AgentSessionsPage } from './pages/AgentSessionsPage';
 import { ClusterDataPage } from './pages/ClusterDataPage';
 import { CommandCenterPage } from './pages/CommandCenterPage';
+import { ConnectArtexPage } from './pages/ConnectArtexPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { DeployPage } from './pages/DeployPage';
 import { DispatchPage } from './pages/DispatchPage';
 import { LLMHubPage } from './pages/LLMHubPage';
 import { NodesPage } from './pages/NodesPage';
 import { OperationsPage } from './pages/OperationsPage';
+import { ReportsPage } from './pages/ReportsPage';
 import { TaskTemplatesPage } from './pages/TaskTemplatesPage';
 import type {
   BackupRecord,
@@ -54,6 +58,7 @@ import type {
 
 const VALID_TABS: NavTab[] = [
   'dashboard',
+  'connect',
   'nodes',
   'deploy',
   'llm',
@@ -61,6 +66,7 @@ const VALID_TABS: NavTab[] = [
   'templates',
   'dispatch',
   'sessions',
+  'reports',
   'command',
   'cluster',
 ];
@@ -296,7 +302,10 @@ export const App: React.FC = () => {
 
   const handleOpenConsole = async (node: NodePublic) => {
     try {
-      let url = `http://${node.host}:${node.artex_port}`;
+      let url =
+        node.access_mode === 'direct'
+          ? (node.artex_url || `http://${node.host}:${node.artex_port}`).replace(/\/+$/, '')
+          : `http://${node.host}:${node.artex_port}`;
       if (node.access_mode !== 'direct') {
         const tRes = await apiFetch<{ tunnel: TunnelInfo }>(`/api/nodes/${node.id}/tunnel`, {
           method: 'POST',
@@ -386,6 +395,7 @@ export const App: React.FC = () => {
       section: '基础设施',
       items: [
         { id: 'dashboard', label: '集群总览', icon: LayoutDashboard },
+        { id: 'connect', label: '接入 ARTEX', icon: Link2 },
         { id: 'nodes', label: '服务器管理', icon: Server },
         { id: 'deploy', label: '批量部署', icon: Rocket },
         { id: 'llm', label: 'LLM 模型中心', icon: Cpu, badge: templates.length || undefined },
@@ -403,6 +413,7 @@ export const App: React.FC = () => {
       section: '战果与监控',
       items: [
         { id: 'sessions', label: '战果与会话', icon: MessageSquare },
+        { id: 'reports', label: '报告中心', icon: FileSpreadsheet },
         { id: 'command', label: '审批与监控', icon: ShieldCheck, badge: pendingCount },
         { id: 'cluster', label: '数据汇总', icon: Database },
       ],
@@ -645,6 +656,16 @@ export const App: React.FC = () => {
             />
           )}
 
+          {tab === 'connect' && (
+            <ConnectArtexPage
+              nodes={nodes}
+              onRefresh={refreshAll}
+              onNavigate={navigateTab}
+              onEnterNodePanel={(node) => void handleEnterNodePanel(node)}
+              notify={notify}
+            />
+          )}
+
           {tab === 'nodes' && (
             <NodesPage
               nodes={nodes}
@@ -724,6 +745,14 @@ export const App: React.FC = () => {
               focusTarget={sessionFocus}
               onClearFocusTarget={() => setSessionFocus(null)}
               onEnterNodePanel={(node, nextPath) => void handleEnterNodePanel(node, nextPath)}
+              notify={notify}
+            />
+          )}
+
+          {tab === 'reports' && (
+            <ReportsPage
+              nodes={nodes}
+              onEnterNodeById={(nodeId, nextPath) => void handleEnterNodePanel(nodeId, nextPath)}
               notify={notify}
             />
           )}

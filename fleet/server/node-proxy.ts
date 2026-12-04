@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
+import tls from 'node:tls';
 import zlib from 'node:zlib';
 
 export const PROXY_NODE_COOKIE = '__fleet_proxy_node';
@@ -46,6 +48,7 @@ const FLEET_EXCLUSIVE_API_PREFIXES = [
   '/api/cluster',
   '/api/attachments',
   '/api/sessions',
+  '/api/reports',
 ] as const;
 
 const ARTEX_SUBPANEL_PREFIXES = [
@@ -292,6 +295,12 @@ export class NodeProxyManager {
     maxFreeSockets: 8,
     timeout: 60_000,
   });
+  private readonly httpsAgent = new https.Agent({
+    keepAlive: true,
+    maxSockets: 24,
+    maxFreeSockets: 8,
+    timeout: 60_000,
+  });
   private fallbackResolver?: (nodeId: string) => Promise<string | null>;
 
   constructor(bindHost = '127.0.0.1', cookieSecret?: string) {
@@ -510,11 +519,13 @@ export class NodeProxyManager {
         delete forwardHeaders.cookie;
       }
 
-      const proxyReq = http.request(
+      const isHttps = upstreamUrl.protocol === 'https:';
+      const requester = isHttps ? https.request : http.request;
+      const proxyReq = requester(
         {
-          agent: this.agent,
+          agent: isHttps ? this.httpsAgent : this.agent,
           hostname: upstreamUrl.hostname,
-          port: upstreamUrl.port ? Number(upstreamUrl.port) : 80,
+          port: upstreamUrl.port ? Number(upstreamUrl.port) : isHttps ? 443 : 80,
           method,
           path: req.url || '/',
           headers: forwardHeaders,
@@ -622,8 +633,9 @@ export class NodeProxyManager {
     }
 
     const upstreamUrl = new URL(targetUrl);
-    const port = upstreamUrl.port ? Number(upstreamUrl.port) : 80;
-    const upstreamSocket = net.connect(port, upstreamUrl.hostname, () => {
+    const isHttps = upstreamUrl.protocol === 'https:';
+    const port = upstreamUrl.port ? Number(upstreamUrl.port) : isHttps ? 443 : 80;
+    const onUpstreamConnected = () => {
       const headerLines = [`${req.method || 'GET'} ${req.url || '/'} HTTP/${req.httpVersion}`];
       for (const [k, v] of Object.entries(req.headers)) {
         if (v === undefined) continue;
@@ -647,7 +659,13 @@ export class NodeProxyManager {
       if (head.length > 0) upstreamSocket.write(head);
       upstreamSocket.pipe(clientSocket);
       clientSocket.pipe(upstreamSocket);
-    });
+    };
+    const upstreamSocket: net.Socket = isHttps
+      ? tls.connect(
+          { host: upstreamUrl.hostname, port, servername: upstreamUrl.hostname },
+          onUpstreamConnected,
+        )
+      : net.connect(port, upstreamUrl.hostname, onUpstreamConnected);
 
     const cleanup = () => {
       if (!clientSocket.destroyed) clientSocket.destroy();
@@ -776,5 +794,6 @@ export class NodeProxyManager {
     this.targets.clear();
     this.tickets.clear();
     this.agent.destroy();
+    this.httpsAgent.destroy();
   }
 }

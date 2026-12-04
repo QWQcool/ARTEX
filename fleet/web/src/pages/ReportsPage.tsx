@@ -1,0 +1,438 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Archive,
+  CheckSquare,
+  Download,
+  ExternalLink,
+  FileCode2,
+  FileText,
+  RefreshCw,
+  Search,
+} from 'lucide-react';
+import { apiFetch, withTokenQuery } from '../api';
+import { CopyButton } from '../components/CopyButton';
+import { MarkdownContent } from '../components/MarkdownContent';
+import { StatusBadge } from '../components/StatusBadge';
+import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from '../components/ui';
+import type { ClusterReportSummaryItem, NodePublic, TaskReportRecord } from '../types';
+
+interface ReportsPageProps {
+  nodes: NodePublic[];
+  onEnterNodeById: (nodeId: string, nextPath?: string) => void;
+  notify: (type: 'success' | 'error', msg: string) => void;
+}
+
+function itemKey(item: { node_id: string; task_id: string }): string {
+  return `${item.node_id}:${item.task_id}`;
+}
+
+export const ReportsPage: React.FC<ReportsPageProps> = ({
+  nodes,
+  onEnterNodeById,
+  notify,
+}) => {
+  const [items, setItems] = useState<ClusterReportSummaryItem[]>([]);
+  const [loadingList, setLoadingList] = useState(false);
+  const [batchFetching, setBatchFetching] = useState(false);
+
+  const [nodeFilter, setNodeFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [search, setSearch] = useState('');
+
+  const [checkedKeys, setCheckedKeys] = useState<Record<string, boolean>>({});
+  const [selectedKey, setSelectedKey] = useState('');
+  const [activeReport, setActiveReport] = useState<TaskReportRecord | null>(null);
+  const [loadingReport, setLoadingReport] = useState(false);
+  const [reportError, setReportError] = useState('');
+
+  const loadCatalog = useCallback(async () => {
+    setLoadingList(true);
+    try {
+      const res = await apiFetch<{ items: ClusterReportSummaryItem[] }>('/api/reports');
+      setItems(res.items || []);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingList(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void loadCatalog();
+  }, [loadCatalog]);
+
+  const filteredItems = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return items.filter((item) => {
+      if (nodeFilter && item.node_id !== nodeFilter) return false;
+      if (statusFilter && item.task_status.toLowerCase() !== statusFilter.toLowerCase()) return false;
+      if (!q) return true;
+      return (
+        item.node_name.toLowerCase().includes(q) ||
+        item.task_name.toLowerCase().includes(q) ||
+        item.task_id.toLowerCase().includes(q)
+      );
+    });
+  }, [items, nodeFilter, statusFilter, search]);
+
+  const openReport = useCallback(
+    async (item: { node_id: string; task_id: string }, forceRefresh = false) => {
+      const key = itemKey(item);
+      setSelectedKey(key);
+      setLoadingReport(true);
+      setReportError('');
+      try {
+        const qs = forceRefresh ? '?refresh=1' : '';
+        const res = await apiFetch<{ report: TaskReportRecord; stale_error?: string }>(
+          `/api/nodes/${encodeURIComponent(item.node_id)}/tasks/${encodeURIComponent(item.task_id)}/report${qs}`,
+        );
+        setActiveReport(res.report);
+        if (res.stale_error) {
+          notify('error', `拉取最新报告失败（已显示缓存）：${res.stale_error}`);
+        }
+        setItems((prev) =>
+          prev.map((x) =>
+            itemKey(x) === key
+              ? {
+                  ...x,
+                  has_report: Boolean(res.report.markdown),
+                  fetched_at: res.report.fetched_at,
+                  error: res.stale_error || '',
+                }
+              : x,
+          ),
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setReportError(msg);
+        setActiveReport(null);
+      } finally {
+        setLoadingReport(false);
+      }
+    },
+    [notify],
+  );
+
+  // Auto-open first item when list loads and nothing selected
+  useEffect(() => {
+    if (!selectedKey && filteredItems.length > 0) {
+      void openReport(filteredItems[0], false);
+    }
+  }, [filteredItems, selectedKey, openReport]);
+
+  const checkedList = useMemo(
+    () => filteredItems.filter((i) => checkedKeys[itemKey(i)]),
+    [filteredItems, checkedKeys],
+  );
+
+  const toggleAllVisible = () => {
+    if (checkedList.length === filteredItems.length && filteredItems.length > 0) {
+      setCheckedKeys({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const it of filteredItems) next[itemKey(it)] = true;
+      setCheckedKeys(next);
+    }
+  };
+
+  const handleBatchFetch = async () => {
+    const targets = checkedList.length > 0 ? checkedList : filteredItems;
+    if (targets.length === 0) {
+      notify('error', '当前列表没有可拉取的任务');
+      return;
+    }
+    setBatchFetching(true);
+    try {
+      const res = await apiFetch<{
+        total: number;
+        succeeded: number;
+        failed: number;
+        items: ClusterReportSummaryItem[];
+      }>('/api/reports/batch-fetch', {
+        method: 'POST',
+        body: JSON.stringify({
+          targets: targets.map((t) => ({ node_id: t.node_id, task_id: t.task_id })),
+        }),
+      });
+      setItems(res.items || []);
+      notify('success', `报告拉取完成：成功 ${res.succeeded} / ${res.total}（失败 ${res.failed}）`);
+      if (selectedKey) {
+        const [nid, tid] = selectedKey.split(':');
+        if (nid && tid) {
+          void openReport({ node_id: nid, task_id: tid }, false);
+        }
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBatchFetching(false);
+    }
+  };
+
+  const exportKeysQs = useMemo(() => {
+    if (checkedList.length === 0) return '';
+    return `&keys=${encodeURIComponent(checkedList.map((i) => itemKey(i)).join(','))}`;
+  }, [checkedList]);
+
+  const hasAnyCached = useMemo(() => items.some((i) => i.has_report), [items]);
+  const exportCls = hasAnyCached
+    ? `px-3 py-2 text-xs inline-flex items-center gap-1.5 ${BTN_SECONDARY}`
+    : 'px-3 py-2 text-xs inline-flex items-center gap-1.5 rounded-lg border border-line bg-muted-bg text-ink-muted pointer-events-none opacity-60';
+
+  const handleDownloadSingleMd = () => {
+    if (!activeReport?.markdown) return;
+    const blob = new Blob([activeReport.markdown], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeReport.node_name || activeReport.node_id}_task${activeReport.task_id}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Header Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-base font-semibold text-ink">报告中心</h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={batchFetching || filteredItems.length === 0}
+            onClick={() => void handleBatchFetch()}
+            className={`px-3.5 py-2 text-xs inline-flex items-center gap-1.5 ${BTN_PRIMARY}`}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${batchFetching ? 'animate-spin' : ''}`} />
+            {batchFetching
+              ? '拉取中...'
+              : checkedList.length > 0
+                ? `批量拉取已选 (${checkedList.length})`
+                : `批量拉取全部 (${filteredItems.length})`}
+          </button>
+          <a href={withTokenQuery(`/api/reports/export?format=md${exportKeysQs}`)} className={exportCls}>
+            <FileText className="w-3.5 h-3.5 text-brand-fg" /> 导出 MD
+          </a>
+          <a href={withTokenQuery(`/api/reports/export?format=html${exportKeysQs}`)} className={exportCls}>
+            <FileCode2 className="w-3.5 h-3.5 text-amber-500" /> 导出 HTML
+          </a>
+          <a href={withTokenQuery(`/api/reports/export?format=tar${exportKeysQs}`)} className={exportCls}>
+            <Archive className="w-3.5 h-3.5 text-emerald-500" /> 打包 .tar
+          </a>
+        </div>
+      </div>
+
+      {/* Filters Bar */}
+      <div className="bg-surface border border-line rounded-xl p-3 flex flex-wrap items-center gap-2.5 text-xs">
+        <div className="w-44 shrink-0">
+          <select
+            value={nodeFilter}
+            onChange={(e) => setNodeFilter(e.target.value)}
+            className={`${SELECT_CLS} h-8 text-xs`}
+          >
+            <option value="">全部节点</option>
+            {nodes.map((n) => (
+              <option key={n.id} value={n.id}>
+                {n.name}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="w-36 shrink-0">
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className={`${SELECT_CLS} h-8 text-xs`}
+          >
+            <option value="">全部状态</option>
+            <option value="running">运行中</option>
+            <option value="completed">已完成</option>
+            <option value="stopped">已停止</option>
+            <option value="failed">失败</option>
+          </select>
+        </div>
+        <div className="relative flex-1 min-w-52">
+          <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="搜索任务名称、ID 或节点..."
+            className={`${INPUT_CLS} h-8 pl-8 text-xs`}
+          />
+        </div>
+        <button
+          type="button"
+          disabled={loadingList}
+          onClick={() => void loadCatalog()}
+          className={`px-3 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? 'animate-spin' : ''}`} /> 刷新目录
+        </button>
+      </div>
+
+      {/* Split Pane */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        {/* Left Task Catalog */}
+        <div className="lg:col-span-4 bg-surface border border-line rounded-xl overflow-hidden">
+          <div className="px-3.5 py-2.5 border-b border-line flex items-center justify-between text-xs bg-subtle/40">
+            <button
+              type="button"
+              onClick={toggleAllVisible}
+              className="inline-flex items-center gap-1.5 text-ink-secondary hover:text-ink"
+            >
+              <CheckSquare className="w-3.5 h-3.5 text-brand-fg" />
+              {checkedList.length === filteredItems.length && filteredItems.length > 0
+                ? '取消全选'
+                : `全选 (${filteredItems.length})`}
+            </button>
+            <span className="text-ink-muted">
+              已缓存 {items.filter((i) => i.has_report).length}/{items.length}
+            </span>
+          </div>
+
+          <div className="divide-y divide-line max-h-[calc(100vh-17rem)] overflow-y-auto">
+            {filteredItems.length === 0 ? (
+              <div className="py-14 px-4 text-center text-xs text-ink-muted">
+                暂无任务数据（请先在总览同步集群或启动任务）
+              </div>
+            ) : (
+              filteredItems.map((item) => {
+                const key = itemKey(item);
+                const selected = key === selectedKey;
+                const checked = Boolean(checkedKeys[key]);
+                return (
+                  <div
+                    key={key}
+                    className={`px-3.5 py-2.5 flex items-start gap-2.5 transition-colors cursor-pointer ${
+                      selected ? 'bg-brand-soft/60' : 'hover:bg-subtle/60'
+                    }`}
+                    onClick={() => void openReport(item, false)}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) =>
+                        setCheckedKeys((prev) => ({ ...prev, [key]: e.target.checked }))
+                      }
+                      className="mt-1 shrink-0"
+                    />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-ink truncate">{item.task_name}</span>
+                        {item.task_status && <StatusBadge status={item.task_status} />}
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
+                        <span className="font-mono truncate">
+                          {item.node_name} · #{item.task_id}
+                        </span>
+                        <span className="flex items-center gap-1.5 shrink-0">
+                          <span>{item.findings_count} 漏洞</span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] ${
+                              item.error
+                                ? 'bg-rose-500/15 text-rose-500'
+                                : item.has_report
+                                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                  : 'bg-subtle text-ink-muted'
+                            }`}
+                          >
+                            {item.error ? '失败' : item.has_report ? '已缓存' : '未拉取'}
+                          </span>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Right Markdown Viewer */}
+        <div className="lg:col-span-8 bg-surface border border-line rounded-xl overflow-hidden min-h-[460px] flex flex-col">
+          {activeReport ? (
+            <>
+              <div className="px-4 py-3 border-b border-line flex flex-wrap items-center justify-between gap-2 bg-subtle/40">
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-ink truncate flex items-center gap-2">
+                    <FileText className="w-4 h-4 text-brand-fg shrink-0" />
+                    <span className="truncate">{activeReport.task_name}</span>
+                  </div>
+                  <div className="text-[11px] text-ink-muted mt-0.5 font-mono">
+                    {activeReport.node_name} · #{activeReport.task_id} · 漏洞 {activeReport.findings_count} ·{' '}
+                    {activeReport.fetched_at ? new Date(activeReport.fetched_at).toLocaleString() : '-'}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <button
+                    type="button"
+                    disabled={loadingReport}
+                    onClick={() => void openReport(activeReport, true)}
+                    className={`px-2.5 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingReport ? 'animate-spin' : ''}`} /> 刷新
+                  </button>
+                  <CopyButton text={activeReport.markdown} label="复制 MD" />
+                  <button
+                    type="button"
+                    onClick={handleDownloadSingleMd}
+                    className={`px-2.5 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                  >
+                    <Download className="w-3.5 h-3.5" /> 下载 .md
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onEnterNodeById(
+                        activeReport.node_id,
+                        `/function/tasks/detail/?id=${encodeURIComponent(activeReport.task_id)}&tab=report`,
+                      )
+                    }
+                    className={`px-2.5 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 text-brand-fg" /> 子面板报告
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-5 flex-1 max-h-[calc(100vh-17rem)] overflow-y-auto">
+                {loadingReport && !activeReport.markdown ? (
+                  <div className="py-20 text-center text-xs text-ink-muted">正在加载报告...</div>
+                ) : activeReport.markdown ? (
+                  <MarkdownContent content={activeReport.markdown} />
+                ) : (
+                  <div className="py-20 text-center text-xs text-ink-muted">暂无报告内容</div>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center p-10 text-center text-xs text-ink-muted space-y-3">
+              <FileText className="w-8 h-8 opacity-40" />
+              {loadingReport ? (
+                <span>正在拉取原生 ARTEX Markdown 报告...</span>
+              ) : reportError ? (
+                <div className="space-y-2">
+                  <div className="text-rose-500">{reportError}</div>
+                  {selectedKey && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const [nid, tid] = selectedKey.split(':');
+                        if (nid && tid) void openReport({ node_id: nid, task_id: tid }, true);
+                      }}
+                      className={`px-3 py-1.5 ${BTN_SECONDARY}`}
+                    >
+                      重试
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <span>选择左侧任务以查看原生 Markdown 报告</span>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
