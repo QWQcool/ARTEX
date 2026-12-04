@@ -31,14 +31,17 @@ import type {
   BroadcastResultItem,
   BroadcastTarget,
   DeployParams,
+  FileDispatchBatchRecord,
   JobKind,
   JobNodeRecord,
   JobRecord,
   JobStepState,
+  NodeIdleStatus,
   NodePublic,
   NodeSecrets,
   SessionIndexRecord,
 } from './types.js';
+import { ensureGoalPassesArtexGate, extractScopesFromAttachmentBuffer } from './xlsx-scope.js';
 
 export type JobStreamEvent =
   | { type: 'snapshot'; job: JobRecord }
@@ -173,6 +176,9 @@ export class FleetOrchestrator {
   private readonly tunnels: TunnelManager;
   private readonly artexClient: ArtexClient;
   private readonly emitter = new EventEmitter();
+  private readonly inFlightFileNodes = new Set<string>();
+  private fileBatchQueue: Promise<unknown> = Promise.resolve();
+  private autoWatchRunning = false;
 
   constructor(
     db: FleetDB,
@@ -1931,6 +1937,48 @@ export class FleetOrchestrator {
     );
   }
 
+  private async resolveRemoteLlmProfileIds(
+    node: NodePublic,
+    desiredIds: string[],
+    autoSyncMissing: boolean,
+    onWarn?: (msg: string) => void,
+    onInfo?: (msg: string) => void,
+  ): Promise<number[]> {
+    if (desiredIds.length === 0) return [];
+    const resolvedIds: number[] = [];
+    try {
+      let profiles = await this.artexClient.listLLMProfiles(node);
+      let syncedNew = false;
+      for (const lid of desiredIds) {
+        const llmTpl = this.db.getLLMTemplate(lid);
+        if (!llmTpl) continue;
+        const hit = profiles.find((p) => p.name.trim() === llmTpl.name.trim());
+        if (!hit && autoSyncMissing) {
+          await this.artexClient.saveLLMProfile(node, llmTpl);
+          syncedNew = true;
+          onInfo?.(`自动向节点补全缺少的 LLM 模型 "${llmTpl.name}"`);
+        } else if (hit) {
+          const numId = Number(hit.id);
+          if (Number.isSafeInteger(numId) && numId > 0) resolvedIds.push(numId);
+        }
+      }
+      if (syncedNew) {
+        profiles = await this.artexClient.listLLMProfiles(node);
+        resolvedIds.length = 0;
+        for (const lid of desiredIds) {
+          const llmTpl = this.db.getLLMTemplate(lid);
+          if (!llmTpl) continue;
+          const hit = profiles.find((p) => p.name.trim() === llmTpl.name.trim());
+          const numId = hit ? Number(hit.id) : NaN;
+          if (Number.isSafeInteger(numId) && numId > 0) resolvedIds.push(numId);
+        }
+      }
+    } catch (err) {
+      onWarn?.(err instanceof Error ? err.message : String(err));
+    }
+    return resolvedIds;
+  }
+
   retryDeployNode(jobId: string, nodeId: string): JobRecord {
     const job = this.db.getJob(jobId);
     if (!job) throw new Error('任务不存在');
@@ -1954,5 +2002,356 @@ export class FleetOrchestrator {
       this.runDeployNode(jid, n, steps, params),
     );
     return this.db.getJob(jobId)!;
+  }
+
+  async probeNodesIdleStatus(opts?: {
+    node_ids?: string[];
+    tag_filter?: string;
+    paused_as_idle?: boolean;
+  }): Promise<NodeIdleStatus[]> {
+    let candidates = this.db
+      .listNodes()
+      .filter((n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt);
+
+    if (opts?.node_ids && opts.node_ids.length > 0) {
+      const wanted = new Set(opts.node_ids);
+      candidates = candidates.filter((n) => wanted.has(n.id));
+    }
+    if (opts?.tag_filter && opts.tag_filter.trim() !== '') {
+      const tag = opts.tag_filter.trim().toLowerCase();
+      candidates = candidates.filter((n) => n.tags.some((t) => t.toLowerCase() === tag));
+    }
+
+    const pausedAsIdle = Boolean(opts?.paused_as_idle);
+    const out: NodeIdleStatus[] = new Array(candidates.length);
+
+    await runWithConcurrency(candidates, 6, async (node, idx) => {
+      const inFlight = this.inFlightFileNodes.has(node.id);
+      try {
+        const tasks = await this.artexClient.listTasks(node);
+        let runningCount = 0;
+        let queuedCount = 0;
+        let pausedCount = 0;
+        for (const t of tasks) {
+          const st = String(t.status || '').toLowerCase();
+          if (st === 'running' || st === 'in_progress' || st === 'active') runningCount++;
+          else if (st === 'queued' || st === 'pending') queuedCount++;
+          else if (st === 'paused') pausedCount++;
+        }
+        const isIdle =
+          !inFlight &&
+          runningCount === 0 &&
+          queuedCount === 0 &&
+          (pausedAsIdle || pausedCount === 0);
+
+        let reason = '空闲';
+        if (inFlight) reason = '正在下发中';
+        else if (runningCount > 0 || queuedCount > 0) reason = `忙碌 (运行 ${runningCount} / 排队 ${queuedCount})`;
+        else if (!pausedAsIdle && pausedCount > 0) reason = `存在暂停任务 (${pausedCount})`;
+        else if (pausedAsIdle && pausedCount > 0) reason = `空闲 (忽略 ${pausedCount} 个暂停任务)`;
+
+        out[idx] = {
+          node_id: node.id,
+          node_name: node.name,
+          reachable: true,
+          is_idle: isIdle,
+          running_count: runningCount,
+          queued_count: queuedCount,
+          paused_count: pausedCount,
+          total_tasks: tasks.length,
+          in_flight: inFlight,
+          reason,
+          error: '',
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        out[idx] = {
+          node_id: node.id,
+          node_name: node.name,
+          reachable: false,
+          is_idle: false,
+          running_count: 0,
+          queued_count: 0,
+          paused_count: 0,
+          total_tasks: 0,
+          in_flight: inFlight,
+          reason: '节点不可达',
+          error: msg,
+        };
+      }
+    });
+
+    return out;
+  }
+
+  async processFileDispatchBatch(batchId: string): Promise<{
+    batch: FileDispatchBatchRecord;
+    dispatched_now: number;
+    skipped_pending: number;
+    node_statuses: NodeIdleStatus[];
+  }> {
+    const run = this.fileBatchQueue.then(() => this.runFileDispatchBatchInternal(batchId));
+    this.fileBatchQueue = run.catch(() => {});
+    return run;
+  }
+
+  private async runFileDispatchBatchInternal(batchId: string): Promise<{
+    batch: FileDispatchBatchRecord;
+    dispatched_now: number;
+    skipped_pending: number;
+    node_statuses: NodeIdleStatus[];
+  }> {
+    const batch = this.db.getFileDispatchBatch(batchId);
+    if (!batch) throw new Error('文件分发批次不存在');
+
+    const pendingItems = batch.items.filter((i) => i.status === 'pending');
+    const nodeStatuses = await this.probeNodesIdleStatus({
+      node_ids: batch.config.node_ids,
+      tag_filter: batch.config.tag_filter,
+      paused_as_idle: batch.paused_as_idle,
+    });
+
+    const idleStatuses = nodeStatuses.filter((s) => s.is_idle);
+    const pairCount = Math.min(pendingItems.length, idleStatuses.length);
+    const nowStr = new Date().toISOString();
+
+    if (pairCount === 0) {
+      const nextStatus = pendingItems.length === 0 ? 'completed' : batch.status;
+      const note =
+        pendingItems.length === 0
+          ? '全部文件已分发完成'
+          : `当前无空闲 ARTEX 节点，剩余 ${pendingItems.length} 个文件等待分发`;
+      const updated = this.db.updateFileDispatchBatch(batchId, {
+        status: nextStatus,
+        last_tick_at: nowStr,
+        last_note: note,
+      })!;
+      return {
+        batch: updated,
+        dispatched_now: 0,
+        skipped_pending: updated.counts.pending,
+        node_statuses: nodeStatuses,
+      };
+    }
+
+    const pairs = Array.from({ length: pairCount }, (_, idx) => ({
+      item: pendingItems[idx],
+      node: this.db.getNode(idleStatuses[idx].node_id)!,
+    })).filter((p) => Boolean(p.node));
+
+    let dispatchedNow = 0;
+    const touchedNodeIds: string[] = [];
+
+    await Promise.all(
+      pairs.map(async ({ item, node }) => {
+        this.inFlightFileNodes.add(node.id);
+        this.db.updateFileDispatchItem(item.id, {
+          status: 'dispatching',
+          assigned_node_id: node.id,
+          assigned_node_name: node.name,
+          error: '',
+        });
+
+        try {
+          const files = this.readStoredAttachmentFiles([item.attachment_id]);
+          if (files.length === 0) {
+            this.db.updateFileDispatchItem(item.id, {
+              status: 'failed',
+              error: '附件文件已丢失或被删除',
+            });
+            return;
+          }
+          const file = files[0];
+          const parsed = batch.config.parse_scope_from_file !== false
+            ? extractScopesFromAttachmentBuffer(item.file_name, file.buffer, batch.config.scope_mode || 'auto')
+            : {
+                parsed: false,
+                scopes: [],
+                raw_targets_count: 0,
+                sample_targets: [],
+                fallback_to_agent: true,
+                note: '已关闭 Scope 解析，直接由 Agent 读取附件',
+              };
+
+          const uploaded = await this.artexClient.uploadChatFiles(
+            node,
+            'staging',
+            `fleet-f-${batch.id.slice(0, 8)}-${item.seq}`,
+            [file],
+          );
+          const uploadedPath = uploaded[0]?.abs || uploaded[0]?.path || item.file_name;
+          const baseFileName = item.file_name.replace(/\.[^.]+$/, '') || item.file_name;
+          const targetAnchor = parsed.sample_targets[0] || baseFileName;
+
+          const fillVars = (tpl: string): string =>
+            tpl
+              .replace(/\{file_path\}/g, uploadedPath)
+              .replace(/\{filename\}/g, baseFileName)
+              .replace(/\{file\}/g, item.file_name)
+              .replace(/\{target\}/g, targetAnchor);
+
+          const taskName = fillVars(batch.config.name_template || '{filename}').trim() || baseFileName;
+          let description = fillVars(
+            batch.config.description_template || 'Assess targets from attachment {file}',
+          ).trim();
+          if (!description.includes(uploadedPath)) {
+            description += formatAttachmentsDescriptionBlock(uploaded);
+          }
+          const goal = ensureGoalPassesArtexGate(
+            fillVars(batch.config.goal_template || ''),
+            uploadedPath,
+            item.file_name,
+          );
+
+          let categoryId: number | null = null;
+          if ((batch.config.category || '').trim()) {
+            categoryId = await this.artexClient.ensureTaskCategoryId(node, batch.config.category).catch(() => null);
+          }
+
+          const llmProfileIds = await this.resolveRemoteLlmProfileIds(
+            node,
+            batch.config.llm_template_ids || [],
+            batch.config.auto_sync_missing_llm !== false,
+          );
+
+          const body: Record<string, unknown> = {
+            name: taskName,
+            description,
+            goal,
+          };
+          if (categoryId !== null) body.category_id = categoryId;
+          if (batch.config.timeout_seconds > 0) body.timeout_seconds = batch.config.timeout_seconds;
+          if (batch.config.target_gate !== undefined) body.target_gate = batch.config.target_gate;
+          if (batch.config.seed_first_intent !== undefined) body.seed_first_intent = batch.config.seed_first_intent;
+          if (batch.config.llm_rotate !== undefined) body.llm_rotate = batch.config.llm_rotate;
+          if (batch.config.coverage_enabled !== undefined) body.coverage_enabled = batch.config.coverage_enabled;
+          if (batch.config.intercept_rules.length > 0) {
+            body.intercept_rules = batch.config.intercept_rules.filter((r) => r.pattern && r.pattern.trim() !== '');
+          }
+          if (batch.config.credentials.length > 0) {
+            body.credentials = batch.config.credentials.filter((c) => c.domain.trim() && c.username.trim());
+          }
+          if (batch.config.source_task_ids.length > 0) {
+            body.source_task_ids = batch.config.source_task_ids;
+          }
+          if (llmProfileIds.length > 0) {
+            body.llm_profile_ids = llmProfileIds;
+          }
+
+          const created = await this.artexClient.createTask(node, body);
+          const remoteId = String(created.id ?? '');
+
+          let writtenScopes = 0;
+          if (remoteId && parsed.scopes.length > 0) {
+            await runWithConcurrency(parsed.scopes, 5, async (sc) => {
+              try {
+                await this.artexClient.addTaskScope(node, remoteId, sc.kind, sc.value, `Parsed from ${item.file_name}`);
+                writtenScopes++;
+              } catch {
+                // individual scope validation errors remain non-fatal; raw file is already attached
+              }
+            });
+          }
+
+          const scopeNote =
+            parsed.scopes.length > 0
+              ? `已写入 ${writtenScopes}/${parsed.scopes.length} 条 Scope`
+              : parsed.note;
+
+          this.db.updateFileDispatchItem(item.id, {
+            status: 'dispatched',
+            parsed_scopes_count: writtenScopes,
+            parsed_scope_note: scopeNote,
+            assigned_node_id: node.id,
+            assigned_node_name: node.name,
+            remote_task_id: remoteId,
+            error: '',
+            dispatched_at: new Date().toISOString(),
+          });
+          this.db.addDispatchRecord({
+            job_id: `file-batch:${batch.id}`,
+            node_id: node.id,
+            node_name: node.name,
+            target: item.file_name,
+            remote_task_id: remoteId,
+            status: 'success',
+            error: '',
+            group_label: batch.label || '附件 1:1 分发',
+            template_name: batch.template_name || '',
+          });
+          dispatchedNow++;
+          touchedNodeIds.push(node.id);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.db.updateFileDispatchItem(item.id, {
+            status: 'failed',
+            assigned_node_id: node.id,
+            assigned_node_name: node.name,
+            error: msg,
+          });
+          this.db.addDispatchRecord({
+            job_id: `file-batch:${batch.id}`,
+            node_id: node.id,
+            node_name: node.name,
+            target: item.file_name,
+            remote_task_id: '',
+            status: 'failed',
+            error: msg,
+            group_label: batch.label || '附件 1:1 分发',
+            template_name: batch.template_name || '',
+          });
+        } finally {
+          this.inFlightFileNodes.delete(node.id);
+        }
+      }),
+    );
+
+    if (touchedNodeIds.length > 0) {
+      void this.syncClusterQuiet(touchedNodeIds);
+    }
+
+    const refreshed = this.db.getFileDispatchBatch(batchId)!;
+    const nextStatus = refreshed.counts.pending === 0 && refreshed.counts.dispatching === 0 ? 'completed' : refreshed.status;
+    const summaryNote =
+      refreshed.counts.pending === 0
+        ? `全部文件已处理（成功 ${refreshed.counts.dispatched} / 失败 ${refreshed.counts.failed}）`
+        : `本轮下发 ${dispatchedNow} 个，剩余 ${refreshed.counts.pending} 个待发`;
+
+    const finalBatch = this.db.updateFileDispatchBatch(batchId, {
+      status: nextStatus,
+      last_tick_at: new Date().toISOString(),
+      last_note: summaryNote,
+    })!;
+
+    return {
+      batch: finalBatch,
+      dispatched_now: dispatchedNow,
+      skipped_pending: finalBatch.counts.pending,
+      node_statuses: nodeStatuses,
+    };
+  }
+
+  async tickAutoWatchFileBatches(): Promise<number> {
+    if (this.autoWatchRunning) return 0;
+    this.autoWatchRunning = true;
+    try {
+      const activeBatches = this.db
+        .listFileDispatchBatches({ status: 'active' })
+        .filter((b) => b.auto_watch && b.counts.pending > 0);
+      if (activeBatches.length === 0) return 0;
+
+      let totalDispatched = 0;
+      for (const batch of [...activeBatches].reverse()) {
+        try {
+          const res = await this.processFileDispatchBatch(batch.id);
+          totalDispatched += res.dispatched_now;
+        } catch {
+          // non-fatal per batch
+        }
+      }
+      return totalDispatched;
+    } finally {
+      this.autoWatchRunning = false;
+    }
   }
 }

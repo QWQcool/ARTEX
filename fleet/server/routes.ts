@@ -53,12 +53,17 @@ import type {
   BroadcastTarget,
   ClusterReportSummaryItem,
   DeployParams,
+  FileDispatchBatchConfig,
+  FileDispatchBatchStatus,
   FleetSettingsPatch,
   LLMTemplateInput,
   NodeInput,
+  RemoteNodeTaskTemplate,
+  ScopeKindMode,
   TaskReportRecord,
   TaskTemplateInput,
 } from './types.js';
+import { extractScopesFromAttachmentBuffer } from './xlsx-scope.js';
 
 function signPanelToken(secret: string): string {
   const payload = Buffer.from(
@@ -1175,6 +1180,240 @@ export function createApiApp(deps: RouterDeps): express.Express {
     res.json({ records: db.listDispatchRecords(limit) });
   });
 
+  // ── Idle-Only 1:1 File Dispatch Queue & .xlsx Scope Parsing ───────────────
+  app.post('/api/dispatch/attachments/inspect', (req, res) => {
+    try {
+      const attachmentIds = Array.isArray(req.body?.attachment_ids)
+        ? (req.body.attachment_ids as string[])
+        : [];
+      const scopeMode = (typeof req.body?.scope_mode === 'string' ? req.body.scope_mode : 'auto') as ScopeKindMode;
+      const results: Record<string, unknown> = {};
+      for (const id of attachmentIds) {
+        const att = db.getAttachment(id);
+        if (!att) continue;
+        const resolved = resolveAttachmentPath(att.stored_path);
+        if (!resolved || !fs.existsSync(resolved)) {
+          results[id] = {
+            parsed: false,
+            scopes: [],
+            raw_targets_count: 0,
+            sample_targets: [],
+            fallback_to_agent: true,
+            note: '附件文件丢失或路径无效',
+          };
+          continue;
+        }
+        const buf = fs.readFileSync(resolved);
+        results[id] = extractScopesFromAttachmentBuffer(att.original_name, buf, scopeMode);
+      }
+      res.json({ results });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/dispatch/idle-nodes', async (req, res) => {
+    try {
+      const rawIds = typeof req.query.node_ids === 'string' ? req.query.node_ids.trim() : '';
+      const node_ids = rawIds ? rawIds.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+      const tag_filter = typeof req.query.tag_filter === 'string' ? req.query.tag_filter.trim() : undefined;
+      const paused_as_idle = req.query.paused_as_idle === '1' || req.query.paused_as_idle === 'true';
+      const nodes = await orchestrator.probeNodesIdleStatus({ node_ids, tag_filter, paused_as_idle });
+      res.json({ nodes });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/dispatch/file-batches', (req, res) => {
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 30));
+    res.json({
+      batches: db.listFileDispatchBatches({ limit }),
+      scheduler: scheduler?.getStatus() ?? null,
+    });
+  });
+
+  app.post('/api/dispatch/file-batches', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        label?: string;
+        template_id?: string;
+        template_name?: string;
+        attachment_ids?: string[];
+        config?: Partial<FileDispatchBatchConfig>;
+        paused_as_idle?: boolean;
+        auto_watch?: boolean;
+        dispatch_immediately?: boolean;
+      };
+      const attIds = Array.isArray(body.attachment_ids)
+        ? body.attachment_ids.filter((id) => typeof id === 'string' && id.trim() !== '')
+        : [];
+      if (attIds.length === 0) {
+        res.status(400).json({ error: '请至少上传一个 .xlsx 或清单附件' });
+        return;
+      }
+
+      const tpl = body.template_id ? db.getTaskTemplate(body.template_id) : null;
+      const rawCfg = body.config || {};
+      const configBatch: FileDispatchBatchConfig = {
+        name_template: (rawCfg.name_template ?? tpl?.name_template ?? '{filename}').trim() || '{filename}',
+        category: (rawCfg.category ?? tpl?.category ?? '').trim(),
+        description_template: rawCfg.description_template ?? tpl?.description ?? '对附件清单 {file} 中的目标开展安全测试',
+        goal_template: rawCfg.goal_template ?? tpl?.goal ?? '',
+        intercept_rules: Array.isArray(rawCfg.intercept_rules) ? rawCfg.intercept_rules : (tpl?.intercept_rules ?? []),
+        credentials: Array.isArray(rawCfg.credentials) ? rawCfg.credentials : (tpl?.credentials ?? []),
+        source_task_ids: Array.isArray(rawCfg.source_task_ids)
+          ? rawCfg.source_task_ids
+          : (tpl?.linked_task_hint || '').split(/[,\s]+/).map((s) => s.trim()).filter(Boolean),
+        llm_template_ids: Array.isArray(rawCfg.llm_template_ids) ? rawCfg.llm_template_ids : (tpl?.llm_template_ids ?? []),
+        auto_sync_missing_llm: rawCfg.auto_sync_missing_llm !== false,
+        scope_mode: rawCfg.scope_mode ?? tpl?.scope_mode ?? 'auto',
+        parse_scope_from_file: rawCfg.parse_scope_from_file !== false,
+        timeout_seconds: rawCfg.timeout_seconds ?? tpl?.timeout_seconds ?? 3600,
+        target_gate: rawCfg.target_gate ?? tpl?.target_gate ?? true,
+        seed_first_intent: rawCfg.seed_first_intent ?? tpl?.seed_first_intent ?? false,
+        llm_rotate: rawCfg.llm_rotate ?? tpl?.llm_rotate ?? false,
+        coverage_enabled: rawCfg.coverage_enabled ?? tpl?.coverage_enabled ?? true,
+        node_ids: Array.isArray(rawCfg.node_ids) ? rawCfg.node_ids : [],
+        tag_filter: (rawCfg.tag_filter || '').trim(),
+      };
+
+      const itemsInput: Array<{
+        attachment_id: string;
+        file_name: string;
+        size_bytes: number;
+        parsed_scopes_count: number;
+        parsed_scope_note: string;
+      }> = [];
+
+      for (const attId of attIds) {
+        const att = db.getAttachment(attId);
+        if (!att) continue;
+        let scopeCount = 0;
+        let scopeNote = '';
+        if (configBatch.parse_scope_from_file) {
+          const resolved = resolveAttachmentPath(att.stored_path);
+          if (resolved && fs.existsSync(resolved)) {
+            const parsed = extractScopesFromAttachmentBuffer(
+              att.original_name,
+              fs.readFileSync(resolved),
+              configBatch.scope_mode,
+            );
+            scopeCount = parsed.scopes.length;
+            scopeNote = parsed.note;
+          }
+        } else {
+          scopeNote = '直接交由 Agent 读取原文件';
+        }
+        itemsInput.push({
+          attachment_id: att.id,
+          file_name: att.original_name,
+          size_bytes: att.size_bytes,
+          parsed_scopes_count: scopeCount,
+          parsed_scope_note: scopeNote,
+        });
+      }
+
+      if (itemsInput.length === 0) {
+        res.status(400).json({ error: '未找到有效的已上传附件记录' });
+        return;
+      }
+
+      const batch = db.createFileDispatchBatch({
+        label: body.label?.trim() || `${tpl?.name || '附件清单'} (${itemsInput.length} 个文件)`,
+        template_id: tpl?.id || body.template_id || '',
+        template_name: body.template_name || tpl?.name || '',
+        config: configBatch,
+        paused_as_idle: Boolean(body.paused_as_idle),
+        auto_watch: Boolean(body.auto_watch),
+        items: itemsInput,
+      });
+
+      if (body.dispatch_immediately === false) {
+        res.status(201).json({
+          batch,
+          dispatched_now: 0,
+          skipped_pending: batch.counts.pending,
+          node_statuses: [],
+        });
+        return;
+      }
+
+      const result = await orchestrator.processFileDispatchBatch(batch.id);
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/dispatch/file-batches/:id/dispatch-now', async (req, res) => {
+    try {
+      const result = await orchestrator.processFileDispatchBatch(req.params.id);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/dispatch/file-batches/:id', (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        status?: FileDispatchBatchStatus;
+        paused_as_idle?: boolean;
+        auto_watch?: boolean;
+      };
+      const updated = db.updateFileDispatchBatch(req.params.id, {
+        status: body.status,
+        paused_as_idle: body.paused_as_idle,
+        auto_watch: body.auto_watch,
+      });
+      if (!updated) {
+        res.status(404).json({ error: '文件分发批次不存在' });
+        return;
+      }
+      if (body.auto_watch === true && updated.status === 'active' && updated.counts.pending > 0) {
+        void scheduler?.tickFileWatch();
+      }
+      res.json({ batch: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/dispatch/file-batches/:id/retry-failed', async (req, res) => {
+    try {
+      const b = db.getFileDispatchBatch(req.params.id);
+      if (!b) {
+        res.status(404).json({ error: '文件分发批次不存在' });
+        return;
+      }
+      db.resetFailedItemsToPending(b.id);
+      const result = await orchestrator.processFileDispatchBatch(b.id);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/dispatch/file-batches/:id/cancel-pending', (req, res) => {
+    const b = db.getFileDispatchBatch(req.params.id);
+    if (!b) {
+      res.status(404).json({ error: '文件分发批次不存在' });
+      return;
+    }
+    const cancelled = db.cancelPendingItems(b.id);
+    res.json({ cancelled, batch: db.getFileDispatchBatch(b.id) });
+  });
+
+  app.delete('/api/dispatch/file-batches/:id', (req, res) => {
+    const ok = db.deleteFileDispatchBatch(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: '文件分发批次不存在' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
   app.post('/api/jobs/tasks/control', (req, res) => {
     try {
       const action = req.body?.action as 'pause' | 'resume';
@@ -1422,6 +1661,113 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   app.get('/api/task-templates', (_req, res) => {
     res.json({ templates: db.listTaskTemplates() });
+  });
+
+  app.get('/api/task-templates/remote', async (req, res) => {
+    try {
+      const singleNodeId = typeof req.query.node_id === 'string' ? req.query.node_id.trim() : '';
+      const allNodes = singleNodeId
+        ? [db.getNode(singleNodeId)].filter((n): n is NonNullable<typeof n> => Boolean(n))
+        : db.listNodes();
+      const readyNodes = allNodes.filter(
+        (n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt,
+      );
+
+      const results = await Promise.all(
+        readyNodes.map(async (node) => {
+          try {
+            const [rawTemplates, categories] = await Promise.all([
+              artexClient.listRemoteTaskTemplates(node),
+              artexClient.listTaskCategories(node).catch(() => []),
+            ]);
+            const catMap = new Map(categories.map((c) => [Number(c.id), c.name]));
+            const templates: RemoteNodeTaskTemplate[] = rawTemplates.map((t) => ({
+              remote_id: Number(t.id),
+              name: String(t.name || ''),
+              description: String(t.description || ''),
+              goal: String(t.goal || ''),
+              category: t.category_id ? catMap.get(Number(t.category_id)) || '' : '',
+              intercept_rules: Array.isArray(t.intercept_rules) ? t.intercept_rules : [],
+            }));
+            return { node_id: node.id, node_name: node.name, templates, error: '' };
+          } catch (err) {
+            return {
+              node_id: node.id,
+              node_name: node.name,
+              templates: [] as RemoteNodeTaskTemplate[],
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+        }),
+      );
+
+      res.json({ nodes: results });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/task-templates/pull-from-nodes', (req, res) => {
+    try {
+      const rawList = Array.isArray(req.body?.templates)
+        ? (req.body.templates as Array<Partial<TaskTemplateInput>>)
+        : [];
+      if (rawList.length === 0) {
+        res.status(400).json({ error: '请至少选择一个远端 ARTEX 模板' });
+        return;
+      }
+      const overwrite = Boolean(req.body?.overwrite);
+      const existingByName = new Map(db.listTaskTemplates().map((t) => [t.name.trim().toLowerCase(), t]));
+      let importedCount = 0;
+      let skipped = 0;
+
+      for (const item of rawList) {
+        if (!item.name?.trim() || !item.goal?.trim()) continue;
+        const key = item.name.trim().toLowerCase();
+        const defaultNameTpl = /\{target\}/i.test(`${item.description || ''} ${item.goal || ''}`)
+          ? '{target}'
+          : '{filename}';
+        const hit = existingByName.get(key);
+        if (hit) {
+          if (overwrite) {
+            db.updateTaskTemplate(hit.id, {
+              category: item.category ?? hit.category,
+              name_template: item.name_template || hit.name_template,
+              description: item.description ?? hit.description,
+              goal: item.goal.trim(),
+              intercept_rules: Array.isArray(item.intercept_rules) ? item.intercept_rules : hit.intercept_rules,
+            });
+            importedCount++;
+          } else {
+            skipped++;
+          }
+          continue;
+        }
+        const created = db.createTaskTemplate({
+          name: item.name.trim(),
+          category: item.category || '',
+          name_template: item.name_template || defaultNameTpl,
+          description: item.description || '',
+          goal: item.goal.trim(),
+          intercept_rules: Array.isArray(item.intercept_rules) ? item.intercept_rules : [],
+          credentials: Array.isArray(item.credentials) ? item.credentials : [],
+          linked_task_hint: item.linked_task_hint || '',
+          scope_mode: item.scope_mode || 'auto',
+          timeout_seconds: item.timeout_seconds ?? 3600,
+          target_gate: item.target_gate ?? true,
+          seed_first_intent: item.seed_first_intent ?? false,
+          llm_rotate: item.llm_rotate ?? false,
+          coverage_enabled: item.coverage_enabled ?? true,
+          llm_template_ids: Array.isArray(item.llm_template_ids) ? item.llm_template_ids : [],
+        });
+        existingByName.set(key, created);
+        importedCount++;
+      }
+
+      res.json({ imported_count: importedCount, skipped, templates: db.listTaskTemplates() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   app.post('/api/task-templates', (req, res) => {

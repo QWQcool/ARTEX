@@ -3,9 +3,12 @@ import {
   Copy,
   Download,
   FileText,
+  FolderDown,
+  Loader2,
   Paperclip,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Send,
   ShieldAlert,
@@ -18,9 +21,16 @@ import { ConfirmModal } from '../components/ConfirmModal';
 import { Drawer } from '../components/Drawer';
 import { Modal } from '../components/Modal';
 import { emptyTemplateDraft, TaskTemplateEditor, type TaskTemplateDraft } from '../components/TaskTemplateEditor';
-import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS } from '../components/ui';
+import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from '../components/ui';
 import { STARTER_TASK_TEMPLATES, validateGoalGate } from '../taskTemplates';
-import type { JobRecord, LLMTemplatePublic, NavTab, NodePublic, TaskTemplateRecord } from '../types';
+import type {
+  JobRecord,
+  LLMTemplatePublic,
+  NavTab,
+  NodePublic,
+  RemoteNodeTaskTemplate,
+  TaskTemplateRecord,
+} from '../types';
 
 interface TaskTemplatesPageProps {
   templates: TaskTemplateRecord[];
@@ -81,6 +91,17 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
   const [syncTemplateIds, setSyncTemplateIds] = useState<string[]>([]);
   const [syncNodeIds, setSyncNodeIds] = useState<string[]>([]);
   const [syncing, setSyncing] = useState(false);
+
+  // Pull from remote ARTEX nodes modal
+  const [pullModalOpen, setPullModalOpen] = useState(false);
+  const [pullNodeFilter, setPullNodeFilter] = useState('');
+  const [pullLoading, setPullLoading] = useState(false);
+  const [pullOverwrite, setPullOverwrite] = useState(false);
+  const [pullSaving, setPullSaving] = useState(false);
+  const [remoteNodes, setRemoteNodes] = useState<
+    Array<{ node_id: string; node_name: string; templates: RemoteNodeTaskTemplate[]; error: string }>
+  >([]);
+  const [selectedRemoteKeys, setSelectedRemoteKeys] = useState<Record<string, boolean>>({});
 
   // Import JSON
   const importInputRef = useRef<HTMLInputElement>(null);
@@ -263,6 +284,64 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
     setSyncModalOpen(true);
   };
 
+  const fetchRemoteTemplates = async (nodeId = pullNodeFilter) => {
+    setPullLoading(true);
+    try {
+      const qs = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : '';
+      const res = await apiFetch<{
+        nodes: Array<{ node_id: string; node_name: string; templates: RemoteNodeTaskTemplate[]; error: string }>;
+      }>(`/api/task-templates/remote${qs}`);
+      setRemoteNodes(res.nodes || []);
+      const existingNames = new Set(templates.map((t) => t.name.trim().toLowerCase()));
+      const initialSel: Record<string, boolean> = {};
+      for (const n of res.nodes || []) {
+        for (const t of n.templates) {
+          const k = `${n.node_id}:${t.remote_id}`;
+          initialSel[k] = !existingNames.has(t.name.trim().toLowerCase());
+        }
+      }
+      setSelectedRemoteKeys(initialSel);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setPullLoading(false);
+    }
+  };
+
+  const openPullModal = () => {
+    setPullModalOpen(true);
+    void fetchRemoteTemplates(pullNodeFilter);
+  };
+
+  const handlePullImport = async () => {
+    const picked: RemoteNodeTaskTemplate[] = [];
+    for (const n of remoteNodes) {
+      for (const t of n.templates) {
+        if (selectedRemoteKeys[`${n.node_id}:${t.remote_id}`]) {
+          picked.push(t);
+        }
+      }
+    }
+    if (picked.length === 0) {
+      notify('error', '请至少选择一个远端 ARTEX 模板');
+      return;
+    }
+    setPullSaving(true);
+    try {
+      const res = await apiFetch<{ imported_count: number; skipped: number }>('/api/task-templates/pull-from-nodes', {
+        method: 'POST',
+        body: JSON.stringify({ templates: picked, overwrite: pullOverwrite }),
+      });
+      notify('success', `已从节点导入 ${res.imported_count} 个模板（跳过已存在 ${res.skipped} 个）`);
+      setPullModalOpen(false);
+      await onRefresh();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setPullSaving(false);
+    }
+  };
+
   const handleSyncToNodes = async () => {
     if (syncTemplateIds.length === 0 || syncNodeIds.length === 0) {
       notify('error', '请至少选择一个模板和一个就绪节点');
@@ -302,10 +381,18 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
           />
           <button
             type="button"
+            disabled={readyNodes.length === 0}
+            onClick={openPullModal}
+            className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <FolderDown className="w-3.5 h-3.5 text-brand-fg" /> 从 ARTEX 节点导入
+          </button>
+          <button
+            type="button"
             onClick={handleImportStarters}
             className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
           >
-            <FileText className="w-3.5 h-3.5 text-brand-fg" /> 载入内置模板
+            <FileText className="w-3.5 h-3.5 text-brand-fg" /> 载入预置模板
           </button>
           <button
             type="button"
@@ -382,9 +469,14 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
         <div className="bg-surface border border-dashed border-line rounded-xl py-16 px-6 text-center space-y-3">
           <FileText className="w-8 h-8 text-ink-muted mx-auto" />
           <div className="text-sm font-medium text-ink">暂无任务模板</div>
-          <div className="flex justify-center gap-2 pt-1">
+          <div className="flex flex-wrap justify-center gap-2 pt-1">
+            {readyNodes.length > 0 && (
+              <button type="button" onClick={openPullModal} className={`px-4 py-2 text-xs ${BTN_SECONDARY}`}>
+                从 ARTEX 节点导入
+              </button>
+            )}
             <button type="button" onClick={handleImportStarters} className={`px-4 py-2 text-xs ${BTN_SECONDARY}`}>
-              载入内置模板
+              载入预置模板
             </button>
             <button type="button" onClick={openCreate} className={`px-4 py-2 text-xs ${BTN_PRIMARY}`}>
               新建模板
@@ -606,6 +698,134 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
             </button>
             <button type="button" disabled={syncing} onClick={() => void handleSyncToNodes()} className={`px-4 py-2 text-xs ${BTN_PRIMARY}`}>
               {syncing ? '下发中...' : '开始同步'}
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Pull templates from remote ARTEX nodes modal */}
+      <Modal
+        open={pullModalOpen}
+        onClose={() => setPullModalOpen(false)}
+        title="从纳管 ARTEX 节点拉取任务模板"
+        subtitle="读取各节点原生 PostgreSQL /api/task-templates 中的已有模板并汇入总控模板库"
+        maxWidth="max-w-2xl"
+      >
+        <div className="space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <select
+                value={pullNodeFilter}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setPullNodeFilter(val);
+                  void fetchRemoteTemplates(val);
+                }}
+                className={`${SELECT_CLS} h-8 text-xs w-48 px-2`}
+              >
+                <option value="">全部就绪节点 ({readyNodes.length})</option>
+                {readyNodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={pullLoading}
+                onClick={() => void fetchRemoteTemplates()}
+                className={`px-3 h-8 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${pullLoading ? 'animate-spin' : ''}`} /> 重新扫描
+              </button>
+            </div>
+
+            <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+              <input
+                type="checkbox"
+                checked={pullOverwrite}
+                onChange={(e) => setPullOverwrite(e.target.checked)}
+              />
+              覆盖总控同名模板
+            </label>
+          </div>
+
+          <div className="max-h-80 overflow-y-auto border border-line rounded-xl divide-y divide-line bg-subtle/30">
+            {pullLoading ? (
+              <div className="py-12 text-center text-ink-muted inline-flex w-full items-center justify-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin" /> 正在从 ARTEX 节点拉取模板...
+              </div>
+            ) : remoteNodes.every((n) => n.templates.length === 0) ? (
+              <div className="py-10 px-4 text-center text-ink-muted space-y-1">
+                <div>当前纳管节点上的 /api/task-templates 均为空</div>
+                <div className="text-[11px]">
+                  ARTEX 原生镜像默认不自带预置任务模板；你可在节点 WebUI 保存模板后再拉取，或使用「载入预置模板」。
+                </div>
+                {remoteNodes.some((n) => n.error) && (
+                  <div className="text-rose-500 pt-1">
+                    {remoteNodes.filter((n) => n.error).map((n) => `${n.node_name}: ${n.error}`).join('；')}
+                  </div>
+                )}
+              </div>
+            ) : (
+              remoteNodes.map((rn) =>
+                rn.templates.map((rt) => {
+                  const key = `${rn.node_id}:${rt.remote_id}`;
+                  const existsLocal = templates.some(
+                    (lt) => lt.name.trim().toLowerCase() === rt.name.trim().toLowerCase(),
+                  );
+                  return (
+                    <label
+                      key={key}
+                      className="flex items-start gap-2.5 p-3 hover:bg-subtle/60 cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 shrink-0"
+                        checked={Boolean(selectedRemoteKeys[key])}
+                        onChange={(e) =>
+                          setSelectedRemoteKeys((prev) => ({ ...prev, [key]: e.target.checked }))
+                        }
+                      />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="px-1.5 py-0.5 rounded bg-brand-soft text-brand-fg font-medium">
+                            {rn.node_name}
+                          </span>
+                          <span className="font-semibold text-ink">{rt.name}</span>
+                          {rt.category && (
+                            <span className="px-1.5 py-0.5 rounded bg-surface border border-line text-ink-secondary">
+                              {rt.category}
+                            </span>
+                          )}
+                          {existsLocal && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-600 dark:text-amber-400">
+                              总控已存在
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-ink-muted line-clamp-2">{rt.description || rt.goal}</div>
+                      </div>
+                    </label>
+                  );
+                }),
+              )
+            )}
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2 border-t border-line">
+            <button type="button" onClick={() => setPullModalOpen(false)} className={`px-4 py-2 text-xs ${BTN_SECONDARY}`}>
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={pullSaving || pullLoading}
+              onClick={() => void handlePullImport()}
+              className={`px-4 py-2 text-xs ${BTN_PRIMARY}`}
+            >
+              {pullSaving
+                ? '导入中...'
+                : `导入已选 (${Object.values(selectedRemoteKeys).filter(Boolean).length})`}
             </button>
           </div>
         </div>

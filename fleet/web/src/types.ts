@@ -294,6 +294,8 @@ export interface AutoSyncStatus {
   running: boolean;
   last_run_at: string;
   last_error: string;
+  auto_watch_batches?: number;
+  last_file_watch_at?: string;
 }
 
 export interface FleetSettings {
@@ -711,6 +713,110 @@ export interface ClusterSummary {
   tasks: Array<Record<string, unknown>>;
   findings: Array<Record<string, unknown>>;
   deduped_findings?: Array<Record<string, unknown>>;
+}
+
+export interface AttachmentScopeItem {
+  kind: 'cidr' | 'ip' | 'subdomain' | 'root_domain';
+  value: string;
+}
+
+export interface AttachmentScopeParseResult {
+  parsed: boolean;
+  scopes: AttachmentScopeItem[];
+  raw_targets_count: number;
+  sample_targets: string[];
+  fallback_to_agent: boolean;
+  note: string;
+}
+
+export interface NodeIdleStatus {
+  node_id: string;
+  node_name: string;
+  reachable: boolean;
+  is_idle: boolean;
+  running_count: number;
+  queued_count: number;
+  paused_count: number;
+  total_tasks: number;
+  in_flight: boolean;
+  reason: string;
+  error: string;
+}
+
+export interface RemoteNodeTaskTemplate {
+  remote_id: number;
+  name: string;
+  description: string;
+  goal: string;
+  category: string;
+  intercept_rules: AssetInterceptRuleInput[];
+}
+
+export interface FileDispatchBatchConfig {
+  name_template: string;
+  category: string;
+  description_template: string;
+  goal_template: string;
+  intercept_rules: AssetInterceptRuleInput[];
+  credentials: TaskCredentialInput[];
+  source_task_ids: string[];
+  llm_template_ids: string[];
+  auto_sync_missing_llm: boolean;
+  scope_mode: ScopeKindMode;
+  parse_scope_from_file: boolean;
+  timeout_seconds: number;
+  target_gate: boolean;
+  seed_first_intent: boolean;
+  llm_rotate: boolean;
+  coverage_enabled: boolean;
+  node_ids: string[];
+  tag_filter: string;
+}
+
+export type FileDispatchItemStatus = 'pending' | 'dispatching' | 'dispatched' | 'failed' | 'cancelled';
+export type FileDispatchBatchStatus = 'active' | 'paused' | 'completed' | 'cancelled';
+
+export interface FileDispatchItemRecord {
+  id: string;
+  batch_id: string;
+  seq: number;
+  attachment_id: string;
+  file_name: string;
+  size_bytes: number;
+  status: FileDispatchItemStatus;
+  parsed_scopes_count: number;
+  parsed_scope_note: string;
+  assigned_node_id: string;
+  assigned_node_name: string;
+  remote_task_id: string;
+  error: string;
+  dispatched_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FileDispatchBatchRecord {
+  id: string;
+  label: string;
+  template_id: string;
+  template_name: string;
+  config: FileDispatchBatchConfig;
+  paused_as_idle: boolean;
+  auto_watch: boolean;
+  status: FileDispatchBatchStatus;
+  last_tick_at: string;
+  last_note: string;
+  created_at: string;
+  updated_at: string;
+  items: FileDispatchItemRecord[];
+  counts: {
+    total: number;
+    pending: number;
+    dispatching: number;
+    dispatched: number;
+    failed: number;
+    cancelled: number;
+  };
 }
 
 export type JobStreamEvent =

@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   Eye,
+  FileSpreadsheet,
   History,
   Layers,
   MessageSquare,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, openJobStream } from '../api';
 import { Drawer } from '../components/Drawer';
+import { FileDispatchPanel } from '../components/FileDispatchPanel';
 import { Modal } from '../components/Modal';
 import { StatusBadge } from '../components/StatusBadge';
 import { emptyTemplateDraft, TaskTemplateEditor, type TaskTemplateDraft } from '../components/TaskTemplateEditor';
@@ -169,6 +171,7 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
     return Array.from(s).sort();
   }, [taskTemplates]);
 
+  const [dispatchMode, setDispatchMode] = useState<'files' | 'targets'>('files');
   const [groups, setGroups] = useState<DispatchGroupUI[]>(() => [createGroupFromTemplate(0, null)]);
   const [preview, setPreview] = useState<DispatchPreview | null>(null);
   const [dispatchJob, setDispatchJob] = useState<JobRecord | null>(null);
@@ -470,12 +473,32 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
     <div className="space-y-5">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-semibold text-ink">多模板分组任务分发</h2>
+        <div className="flex flex-wrap items-center gap-3">
+          <h2 className="text-base font-semibold text-ink">批量任务分发</h2>
+          <div className="inline-flex rounded-lg bg-surface border border-line p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setDispatchMode('files')}
+              className={`px-3 py-1 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
+                dispatchMode === 'files' ? 'bg-primary text-primary-ink' : 'text-ink-muted hover:text-ink'
+              }`}
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" /> 附件批量分发（1 文件 → 1 空闲节点）
+            </button>
+            <button
+              type="button"
+              onClick={() => setDispatchMode('targets')}
+              className={`px-3 py-1 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
+                dispatchMode === 'targets' ? 'bg-primary text-primary-ink' : 'text-ink-muted hover:text-ink'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" /> 文本目标分发（每行 1 目标）
+            </button>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {groups.length > 1 && (
+          {dispatchMode === 'targets' && groups.length > 1 && (
             <button
               type="button"
               onClick={() => {
@@ -505,11 +528,28 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
           >
             <Settings2 className="w-3.5 h-3.5" /> 管理模板库 ({taskTemplates.length})
           </button>
-          <button type="button" onClick={addGroup} className={`px-3.5 py-2 text-xs flex items-center gap-1.5 ${BTN_PRIMARY}`}>
-            <Plus className="w-3.5 h-3.5" /> 添加分发组
-          </button>
+          {dispatchMode === 'targets' && (
+            <button type="button" onClick={addGroup} className={`px-3.5 py-2 text-xs flex items-center gap-1.5 ${BTN_PRIMARY}`}>
+              <Plus className="w-3.5 h-3.5" /> 添加分发组
+            </button>
+          )}
         </div>
       </div>
+
+      {dispatchMode === 'files' ? (
+        <FileDispatchPanel
+          nodes={nodes}
+          taskTemplates={taskTemplates}
+          llmTemplates={llmTemplates}
+          preselectedTemplateId={preselectedTemplateId}
+          onClearPreselectedTemplate={onClearPreselectedTemplate}
+          onNavigate={onNavigate}
+          onOpenSession={onOpenSession}
+          onRefresh={onRefresh}
+          notify={notify}
+        />
+      ) : (
+        <>
 
       {/* Main 2-Column Workbench: Left Groups + Right Sticky Execution Bar */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
@@ -996,6 +1036,8 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
           )}
         </div>
       </div>
+        </>
+      )}
 
       {/* Save As Template Modal */}
       <Modal

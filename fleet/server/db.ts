@@ -12,6 +12,11 @@ import type {
   DeployMode,
   DispatchRecord,
   DockerInfo,
+  FileDispatchBatchConfig,
+  FileDispatchBatchRecord,
+  FileDispatchBatchStatus,
+  FileDispatchItemRecord,
+  FileDispatchItemStatus,
   FleetSettings,
   FleetSettingsPatch,
   JobKind,
@@ -301,7 +306,48 @@ export class FleetDB {
         error TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (node_id, task_id)
       );
+
+      CREATE TABLE IF NOT EXISTS file_dispatch_batches (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL DEFAULT '',
+        template_id TEXT NOT NULL DEFAULT '',
+        template_name TEXT NOT NULL DEFAULT '',
+        config_json TEXT NOT NULL DEFAULT '{}',
+        paused_as_idle INTEGER NOT NULL DEFAULT 0,
+        auto_watch INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        last_tick_at TEXT NOT NULL DEFAULT '',
+        last_note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS file_dispatch_items (
+        id TEXT PRIMARY KEY,
+        batch_id TEXT NOT NULL REFERENCES file_dispatch_batches(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        attachment_id TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        parsed_scopes_count INTEGER NOT NULL DEFAULT 0,
+        parsed_scope_note TEXT NOT NULL DEFAULT '',
+        assigned_node_id TEXT NOT NULL DEFAULT '',
+        assigned_node_name TEXT NOT NULL DEFAULT '',
+        remote_task_id TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        dispatched_at TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_file_dispatch_items_batch ON file_dispatch_items(batch_id, seq);
     `);
+
+    // Recover any interrupted 'dispatching' file items back to 'pending' on startup
+    this.db
+      .prepare("UPDATE file_dispatch_items SET status = 'pending', updated_at = ? WHERE status = 'dispatching'")
+      .run(nowIso());
 
     const nodeCols = this.db.prepare('PRAGMA table_info(nodes)').all() as Array<{ name: string }>;
     const existingNodeCols = new Set(nodeCols.map((c) => c.name));
@@ -1715,5 +1761,266 @@ export class FleetDB {
       .prepare('SELECT * FROM task_reports ORDER BY node_name ASC, CAST(task_id AS INTEGER) DESC')
       .all() as Row[];
     return rows.map((r) => this.toTaskReport(r));
+  }
+
+  private toFileDispatchItem(row: Row): FileDispatchItemRecord {
+    return {
+      id: String(row.id),
+      batch_id: String(row.batch_id),
+      seq: Number(row.seq || 0),
+      attachment_id: String(row.attachment_id),
+      file_name: String(row.file_name),
+      size_bytes: Number(row.size_bytes || 0),
+      status: (row.status as FileDispatchItemStatus) || 'pending',
+      parsed_scopes_count: Number(row.parsed_scopes_count || 0),
+      parsed_scope_note: String(row.parsed_scope_note || ''),
+      assigned_node_id: String(row.assigned_node_id || ''),
+      assigned_node_name: String(row.assigned_node_name || ''),
+      remote_task_id: String(row.remote_task_id || ''),
+      error: String(row.error || ''),
+      dispatched_at: String(row.dispatched_at || ''),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  private toFileDispatchBatch(row: Row): FileDispatchBatchRecord {
+    const id = String(row.id);
+    const itemRows = this.db
+      .prepare('SELECT * FROM file_dispatch_items WHERE batch_id = ? ORDER BY seq ASC')
+      .all(id) as Row[];
+    const items = itemRows.map((r) => this.toFileDispatchItem(r));
+    const counts = {
+      total: items.length,
+      pending: items.filter((i) => i.status === 'pending').length,
+      dispatching: items.filter((i) => i.status === 'dispatching').length,
+      dispatched: items.filter((i) => i.status === 'dispatched').length,
+      failed: items.filter((i) => i.status === 'failed').length,
+      cancelled: items.filter((i) => i.status === 'cancelled').length,
+    };
+    const rawCfg = parseJsonObject<Partial<FileDispatchBatchConfig>>(row.config_json, {});
+    const config: FileDispatchBatchConfig = {
+      name_template: rawCfg.name_template || '{filename}',
+      category: rawCfg.category || '',
+      description_template: rawCfg.description_template || 'Assess target from {file}',
+      goal_template: rawCfg.goal_template || '',
+      intercept_rules: Array.isArray(rawCfg.intercept_rules) ? rawCfg.intercept_rules : [],
+      credentials: Array.isArray(rawCfg.credentials) ? rawCfg.credentials : [],
+      source_task_ids: Array.isArray(rawCfg.source_task_ids) ? rawCfg.source_task_ids : [],
+      llm_template_ids: Array.isArray(rawCfg.llm_template_ids) ? rawCfg.llm_template_ids : [],
+      auto_sync_missing_llm: rawCfg.auto_sync_missing_llm !== false,
+      scope_mode: rawCfg.scope_mode || 'auto',
+      parse_scope_from_file: rawCfg.parse_scope_from_file !== false,
+      timeout_seconds: rawCfg.timeout_seconds ?? 3600,
+      target_gate: rawCfg.target_gate !== false,
+      seed_first_intent: Boolean(rawCfg.seed_first_intent),
+      llm_rotate: Boolean(rawCfg.llm_rotate),
+      coverage_enabled: rawCfg.coverage_enabled !== false,
+      node_ids: Array.isArray(rawCfg.node_ids) ? rawCfg.node_ids : [],
+      tag_filter: rawCfg.tag_filter || '',
+    };
+    return {
+      id,
+      label: String(row.label || ''),
+      template_id: String(row.template_id || ''),
+      template_name: String(row.template_name || ''),
+      config,
+      paused_as_idle: Boolean(row.paused_as_idle),
+      auto_watch: Boolean(row.auto_watch),
+      status: (row.status as FileDispatchBatchStatus) || 'active',
+      last_tick_at: String(row.last_tick_at || ''),
+      last_note: String(row.last_note || ''),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+      items,
+      counts,
+    };
+  }
+
+  createFileDispatchBatch(input: {
+    label: string;
+    template_id?: string;
+    template_name?: string;
+    config: FileDispatchBatchConfig;
+    paused_as_idle: boolean;
+    auto_watch: boolean;
+    items: Array<{
+      attachment_id: string;
+      file_name: string;
+      size_bytes: number;
+      parsed_scopes_count?: number;
+      parsed_scope_note?: string;
+    }>;
+  }): FileDispatchBatchRecord {
+    const batchId = crypto.randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO file_dispatch_batches (
+          id, label, template_id, template_name, config_json,
+          paused_as_idle, auto_watch, status, last_tick_at, last_note, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', '', '', ?, ?)`,
+      )
+      .run(
+        batchId,
+        input.label.trim(),
+        (input.template_id || '').trim(),
+        (input.template_name || '').trim(),
+        JSON.stringify(input.config),
+        input.paused_as_idle ? 1 : 0,
+        input.auto_watch ? 1 : 0,
+        ts,
+        ts,
+      );
+
+    const itemStmt = this.db.prepare(
+      `INSERT INTO file_dispatch_items (
+        id, batch_id, seq, attachment_id, file_name, size_bytes,
+        status, parsed_scopes_count, parsed_scope_note,
+        assigned_node_id, assigned_node_name, remote_task_id, error, dispatched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, '', '', '', '', '', ?, ?)`,
+    );
+    input.items.forEach((it, idx) => {
+      itemStmt.run(
+        crypto.randomUUID(),
+        batchId,
+        idx + 1,
+        it.attachment_id,
+        it.file_name,
+        it.size_bytes,
+        it.parsed_scopes_count ?? 0,
+        it.parsed_scope_note || '',
+        ts,
+        ts,
+      );
+    });
+
+    return this.getFileDispatchBatch(batchId)!;
+  }
+
+  getFileDispatchBatch(id: string): FileDispatchBatchRecord | null {
+    const row = this.db.prepare('SELECT * FROM file_dispatch_batches WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.toFileDispatchBatch(row) : null;
+  }
+
+  listFileDispatchBatches(opts?: { status?: FileDispatchBatchStatus; limit?: number }): FileDispatchBatchRecord[] {
+    const limit = Math.max(1, Math.min(200, opts?.limit ?? 30));
+    if (opts?.status) {
+      const rows = this.db
+        .prepare('SELECT * FROM file_dispatch_batches WHERE status = ? ORDER BY created_at DESC LIMIT ?')
+        .all(opts.status, limit) as Row[];
+      return rows.map((r) => this.toFileDispatchBatch(r));
+    }
+    const rows = this.db
+      .prepare('SELECT * FROM file_dispatch_batches ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Row[];
+    return rows.map((r) => this.toFileDispatchBatch(r));
+  }
+
+  updateFileDispatchBatch(
+    id: string,
+    patch: {
+      status?: FileDispatchBatchStatus;
+      paused_as_idle?: boolean;
+      auto_watch?: boolean;
+      last_tick_at?: string;
+      last_note?: string;
+    },
+  ): FileDispatchBatchRecord | null {
+    const row = this.db.prepare('SELECT * FROM file_dispatch_batches WHERE id = ?').get(id) as Row | undefined;
+    if (!row) return null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE file_dispatch_batches SET
+          status = ?, paused_as_idle = ?, auto_watch = ?,
+          last_tick_at = ?, last_note = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? String(row.status),
+        patch.paused_as_idle !== undefined ? (patch.paused_as_idle ? 1 : 0) : Number(row.paused_as_idle),
+        patch.auto_watch !== undefined ? (patch.auto_watch ? 1 : 0) : Number(row.auto_watch),
+        patch.last_tick_at !== undefined ? patch.last_tick_at : String(row.last_tick_at),
+        patch.last_note !== undefined ? patch.last_note : String(row.last_note),
+        ts,
+        id,
+      );
+    return this.getFileDispatchBatch(id);
+  }
+
+  deleteFileDispatchBatch(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM file_dispatch_batches WHERE id = ?').run(id);
+    return Number(info.changes) > 0;
+  }
+
+  updateFileDispatchItem(
+    itemId: string,
+    patch: Partial<
+      Pick<
+        FileDispatchItemRecord,
+        | 'status'
+        | 'parsed_scopes_count'
+        | 'parsed_scope_note'
+        | 'assigned_node_id'
+        | 'assigned_node_name'
+        | 'remote_task_id'
+        | 'error'
+        | 'dispatched_at'
+      >
+    >,
+  ): void {
+    const row = this.db.prepare('SELECT * FROM file_dispatch_items WHERE id = ?').get(itemId) as Row | undefined;
+    if (!row) return;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE file_dispatch_items SET
+          status = ?, parsed_scopes_count = ?, parsed_scope_note = ?,
+          assigned_node_id = ?, assigned_node_name = ?, remote_task_id = ?,
+          error = ?, dispatched_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? String(row.status),
+        patch.parsed_scopes_count ?? Number(row.parsed_scopes_count || 0),
+        patch.parsed_scope_note ?? String(row.parsed_scope_note || ''),
+        patch.assigned_node_id ?? String(row.assigned_node_id || ''),
+        patch.assigned_node_name ?? String(row.assigned_node_name || ''),
+        patch.remote_task_id ?? String(row.remote_task_id || ''),
+        patch.error ?? String(row.error || ''),
+        patch.dispatched_at ?? String(row.dispatched_at || ''),
+        ts,
+        itemId,
+      );
+  }
+
+  resetFailedItemsToPending(batchId: string): number {
+    const ts = nowIso();
+    const info = this.db
+      .prepare(
+        "UPDATE file_dispatch_items SET status = 'pending', error = '', updated_at = ? WHERE batch_id = ? AND status = 'failed'",
+      )
+      .run(ts, batchId);
+    const changed = Number(info.changes);
+    if (changed > 0) {
+      this.db
+        .prepare("UPDATE file_dispatch_batches SET status = 'active', updated_at = ? WHERE id = ?")
+        .run(ts, batchId);
+    }
+    return changed;
+  }
+
+  cancelPendingItems(batchId: string): number {
+    const ts = nowIso();
+    const info = this.db
+      .prepare(
+        "UPDATE file_dispatch_items SET status = 'cancelled', updated_at = ? WHERE batch_id = ? AND status = 'pending'",
+      )
+      .run(ts, batchId);
+    this.db
+      .prepare("UPDATE file_dispatch_batches SET status = 'cancelled', auto_watch = 0, updated_at = ? WHERE id = ?")
+      .run(ts, batchId);
+    return Number(info.changes);
   }
 }

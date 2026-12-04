@@ -201,11 +201,13 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <div>
-          <label className="block text-ink-secondary font-medium mb-1">任务名称模板（可用 {'{target}'}）</label>
+          <label className="block text-ink-secondary font-medium mb-1">
+            任务名称模板（可用 {'{target}'} / {'{filename}'}）
+          </label>
           <input
             value={draft.name_template}
             onChange={(e) => onChange({ ...draft, name_template: e.target.value })}
-            placeholder="例如：{target} · Web 渗透"
+            placeholder="例如：{filename} 或 {target} · Web 渗透"
             className={`${INPUT_CLS} font-mono`}
           />
         </div>
@@ -236,9 +238,11 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
         </div>
       </div>
 
-      {/* 描述 + 附件上传（对齐 ARTEX 图三） */}
+      {/* 描述 + 附件上传 */}
       <div className="space-y-2">
-        <label className="block text-ink-secondary font-medium">描述（支持 {'{target}'} 占位符）</label>
+        <label className="block text-ink-secondary font-medium">
+          描述（支持 {'{target}'} / {'{file}'} / {'{filename}'} / {'{file_path}'}）
+        </label>
         <textarea
           rows={3}
           value={draft.description}
@@ -297,12 +301,14 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
 
       {/* 目标 Goal + goal_gate 实时校验 */}
       <div className="space-y-1.5">
-        <label className="block text-ink-secondary font-medium">目标 Goal *（支持 {'{target}'} 占位符）</label>
+        <label className="block text-ink-secondary font-medium">
+          目标 Goal *（支持 {'{target}'} / {'{file_path}'} 占位符）
+        </label>
         <textarea
           rows={3}
           value={draft.goal}
           onChange={(e) => onChange({ ...draft, goal: e.target.value })}
-          placeholder="要达成什么，例如：对 {target} 进行授权 Web 渗透测试，排查注入、越权与敏感信息泄露..."
+          placeholder="要达成什么，例如：对 {target} 进行授权渗透测试，或读取 {file_path} 中的目标清单完成安全评估..."
           className={TEXTAREA_CLS}
         />
         <div
@@ -315,7 +321,7 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
             <span>符合 ARTEX goal_gate 校验（{goalCheck.bytes} UTF-8 字节，含有效目标锚点）</span>
           ) : (
             <span>
-              当前 {goalCheck.bytes} UTF-8 字节（ARTEX 要求 &gt;= 80 字节且包含 {'{target}'} / URL / 域名 / IP）
+              当前 {goalCheck.bytes} UTF-8 字节（ARTEX 要求 &gt;= 80 字节；使用附件分发时下发器会自动补充容器路径锚点）
             </span>
           )}
         </div>

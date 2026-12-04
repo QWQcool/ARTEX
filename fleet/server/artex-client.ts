@@ -630,10 +630,26 @@ export class ArtexClient {
 
   async listRemoteTaskTemplates(
     node: NodePublic,
-  ): Promise<Array<{ id: number; name: string; description: string; goal: string; category_id?: number | null }>> {
+  ): Promise<
+    Array<{
+      id: number;
+      name: string;
+      description: string;
+      goal: string;
+      category_id?: number | null;
+      intercept_rules?: AssetInterceptRuleInput[];
+    }>
+  > {
     const token = await this.ensureJWT(node);
     const { status, data } = await this.request<{
-      templates?: Array<{ id: number; name: string; description: string; goal: string; category_id?: number | null }>;
+      templates?: Array<{
+        id: number;
+        name: string;
+        description: string;
+        goal: string;
+        category_id?: number | null;
+        intercept_rules?: AssetInterceptRuleInput[];
+      }>;
       error?: string;
     }>(node, 'GET', '/api/task-templates', { token });
     if (status !== 200) {
