@@ -511,11 +511,11 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
             {draft.intercept_rules.map((r, idx) => {
               const kindMeta = INTERCEPT_KIND_OPTIONS.find((k) => k.value === r.kind);
               return (
-                <div key={idx} className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                <div key={idx} className="grid grid-cols-1 sm:grid-cols-[5.5rem_8.5rem_minmax(0,1fr)_7.5rem_auto] gap-2 items-center">
                   <select
                     value={r.action}
                     onChange={(e) => updateRule(idx, { action: e.target.value as AssetInterceptAction })}
-                    className={`${SELECT_CLS} w-20 shrink-0 text-xs`}
+                    className={`${SELECT_CLS} text-xs`}
                   >
                     <option value="block">拦截</option>
                     <option value="allow">允许</option>
@@ -523,7 +523,7 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
                   <select
                     value={r.kind}
                     onChange={(e) => updateRule(idx, { kind: e.target.value as AssetInterceptKind })}
-                    className={`${SELECT_CLS} w-32 shrink-0 text-xs`}
+                    className={`${SELECT_CLS} text-xs`}
                   >
                     {INTERCEPT_KIND_OPTIONS.map((k) => (
                       <option key={k.value} value={k.value}>
@@ -535,18 +535,18 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
                     value={r.pattern}
                     onChange={(e) => updateRule(idx, { pattern: e.target.value })}
                     placeholder={kindMeta?.placeholder || '规则匹配内容'}
-                    className={`${INPUT_CLS} flex-1 min-w-[140px] font-mono text-xs`}
+                    className={`${INPUT_CLS} font-mono text-xs`}
                   />
                   <input
                     value={r.note}
                     onChange={(e) => updateRule(idx, { note: e.target.value })}
                     placeholder="备注（可选）"
-                    className={`${INPUT_CLS} w-28 shrink-0 text-xs`}
+                    className={`${INPUT_CLS} text-xs`}
                   />
                   <button
                     type="button"
                     onClick={() => removeRule(idx)}
-                    className="p-1.5 text-ink-muted hover:text-rose-500 shrink-0"
+                    className="p-1.5 text-ink-muted hover:text-rose-500 justify-self-end sm:justify-self-center"
                     title="删除行"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -700,17 +700,17 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
                     className={`${INPUT_CLS} text-xs`}
                   />
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 items-center">
                   <input
                     value={c.note || ''}
                     onChange={(e) => updateCredential(idx, { note: e.target.value })}
                     placeholder="备注（可选，例如角色或权限说明）"
-                    className={`${INPUT_CLS} flex-1 text-xs`}
+                    className={`${INPUT_CLS} text-xs`}
                   />
                   <button
                     type="button"
                     onClick={() => removeCredential(idx)}
-                    className="p-1.5 text-ink-muted hover:text-rose-500 shrink-0"
+                    className="p-1.5 text-ink-muted hover:text-rose-500"
                     title="删除账号"
                   >
                     <Trash2 className="w-3.5 h-3.5" />

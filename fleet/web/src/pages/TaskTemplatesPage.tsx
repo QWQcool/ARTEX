@@ -752,7 +752,7 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
                   setPullNodeFilter(val);
                   void fetchRemoteTemplates(val);
                 }}
-                className={`${SELECT_CLS} h-8 text-xs w-48 px-2`}
+                className={`${SELECT_CLS} h-8 text-xs max-w-48 px-2`}
               >
                 <option value="">全部就绪节点 ({readyNodes.length})</option>
                 {readyNodes.map((n) => (
