@@ -25,6 +25,13 @@ import {
   sanitizeReportFilePart,
 } from './reports.js';
 import {
+  createSub2ApiUserKey,
+  deriveArtexTemplateFromSub2Api,
+  fetchSub2ApiModelsForKey,
+  fetchSub2ApiOverviewInternal,
+  normalizeSub2ApiOrigin,
+} from './sub2api.js';
+import {
   isArtexSubpanelPath,
   isFleetExclusiveApiPath,
   normalizeSubpanelEntryPath,
@@ -103,6 +110,34 @@ export function createApiApp(deps: RouterDeps): express.Express {
     .createHmac('sha256', masterKey)
     .update('artex-fleet-panel-session-v1')
     .digest('hex');
+
+  const sub2apiKeyCache = new Map<string, string>();
+  const cacheSub2ApiKeys = (rawMap: Map<string, string>) => {
+    sub2apiKeyCache.clear();
+    for (const [k, v] of rawMap.entries()) {
+      sub2apiKeyCache.set(k, v);
+    }
+  };
+  const resolveSub2ApiKey = async (apiKeyId?: string, explicitKey?: string): Promise<string> => {
+    if (explicitKey && explicitKey.trim()) return explicitKey.trim();
+    const secrets = db.getSub2ApiSecrets();
+    if (apiKeyId === '__client__') return secrets.client_api_key;
+    if (apiKeyId && sub2apiKeyCache.has(apiKeyId)) {
+      return sub2apiKeyCache.get(apiKeyId) || '';
+    }
+    if (apiKeyId && secrets.base_url) {
+      try {
+        const res = await fetchSub2ApiOverviewInternal(secrets);
+        cacheSub2ApiKeys(res.rawKeysById);
+        if (sub2apiKeyCache.has(apiKeyId)) {
+          return sub2apiKeyCache.get(apiKeyId) || '';
+        }
+      } catch {
+        // fall through to client key
+      }
+    }
+    return secrets.client_api_key;
+  };
 
   const panelAuthEnabled = config.adminPassword !== '';
 
@@ -769,6 +804,251 @@ export function createApiApp(deps: RouterDeps): express.Express {
       return;
     }
     res.json({ ok: true });
+  });
+
+  // ── Wei-Shaw/sub2api Gateway Integration ──────────────────────────────────
+  app.get('/api/sub2api/config', (_req, res) => {
+    res.json({ config: db.getSub2ApiConfig() });
+  });
+
+  app.put('/api/sub2api/config', (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const patch = {
+        base_url:
+          typeof body.base_url === 'string'
+            ? body.base_url.trim()
+              ? normalizeSub2ApiOrigin(body.base_url)
+              : ''
+            : undefined,
+        email: typeof body.email === 'string' ? body.email.trim() : undefined,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        admin_api_key: typeof body.admin_api_key === 'string' ? body.admin_api_key : undefined,
+        password: typeof body.password === 'string' ? body.password : undefined,
+        client_api_key: typeof body.client_api_key === 'string' ? body.client_api_key : undefined,
+      };
+      const saved = db.saveSub2ApiConfig(patch);
+      sub2apiKeyCache.clear();
+      res.json({ config: saved });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/sub2api/test', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const saved = db.getSub2ApiSecrets();
+      const secrets = {
+        base_url:
+          typeof body.base_url === 'string' && body.base_url.trim()
+            ? normalizeSub2ApiOrigin(body.base_url)
+            : saved.base_url,
+        email:
+          typeof body.email === 'string' && body.email.trim()
+            ? body.email.trim()
+            : saved.email,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : saved.enabled,
+        admin_api_key:
+          typeof body.admin_api_key === 'string' && body.admin_api_key.trim()
+            ? body.admin_api_key.trim()
+            : saved.admin_api_key,
+        password:
+          typeof body.password === 'string' && body.password
+            ? body.password
+            : saved.password,
+        client_api_key:
+          typeof body.client_api_key === 'string' && body.client_api_key.trim()
+            ? body.client_api_key.trim()
+            : saved.client_api_key,
+      };
+      if (!secrets.base_url) {
+        res.status(400).json({ error: '请填写 Sub2API 网关地址' });
+        return;
+      }
+      const { overview, rawKeysById } = await fetchSub2ApiOverviewInternal(secrets);
+      if (secrets.base_url === saved.base_url || !saved.base_url) {
+        cacheSub2ApiKeys(rawKeysById);
+      }
+      res.json({ ok: overview.connected, overview });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/sub2api/overview', async (_req, res) => {
+    try {
+      const configPub = db.getSub2ApiConfig();
+      const secrets = db.getSub2ApiSecrets();
+      if (!secrets.base_url) {
+        res.json({ config: configPub, overview: null });
+        return;
+      }
+      const { overview, rawKeysById } = await fetchSub2ApiOverviewInternal(secrets);
+      cacheSub2ApiKeys(rawKeysById);
+      res.json({ config: configPub, overview });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/sub2api/models', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        base_url?: string;
+        api_key_id?: string;
+        api_key?: string;
+        platform?: string;
+        group_name?: string;
+      };
+      const secrets = db.getSub2ApiSecrets();
+      const targetUrl = body.base_url?.trim() || secrets.base_url;
+      if (!targetUrl) {
+        res.status(400).json({ error: '请先配置 Sub2API 网关地址' });
+        return;
+      }
+      const key = await resolveSub2ApiKey(body.api_key_id, body.api_key);
+      if (!key) {
+        res.status(400).json({ error: '未找到可用的 API Key，请在下拉框选择已有 Key 或配置 Client API Key' });
+        return;
+      }
+      const models = await fetchSub2ApiModelsForKey(targetUrl, key, {
+        platform: body.platform,
+        groupName: body.group_name,
+      });
+      res.json({ models });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/sub2api/keys', async (req, res) => {
+    try {
+      const body = (req.body || {}) as { name?: string; group_id?: number | null };
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      if (!name) {
+        res.status(400).json({ error: '请输入 API Key 名称' });
+        return;
+      }
+      const secrets = db.getSub2ApiSecrets();
+      if (!secrets.base_url) {
+        res.status(400).json({ error: '请先配置 Sub2API 网关地址' });
+        return;
+      }
+      const created = await createSub2ApiUserKey(secrets, {
+        name,
+        group_id: body.group_id !== undefined && body.group_id !== null ? Number(body.group_id) : null,
+      });
+      if (created.raw_key) {
+        sub2apiKeyCache.set(created.key.id, created.raw_key);
+      }
+      res.status(201).json({ key: created.key });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/sub2api/import-templates', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        items?: Array<{
+          name?: string;
+          model?: string;
+          format?: LLMTemplateInput['format'];
+          base_url?: string;
+          platform?: string;
+          group_name?: string;
+          api_key_id?: string;
+          api_key?: string;
+          priority?: number;
+          context_window_k?: number;
+          max_tokens?: number;
+          is_default?: boolean;
+          streaming?: boolean;
+        }>;
+        sync_node_ids?: string[];
+      };
+      const items = Array.isArray(body.items) ? body.items : [];
+      if (items.length === 0) {
+        res.status(400).json({ error: '请至少选择一个要导入的模型' });
+        return;
+      }
+      const secrets = db.getSub2ApiSecrets();
+      if (!secrets.base_url && items.some((it) => !it.base_url)) {
+        res.status(400).json({ error: '请先配置 Sub2API 网关地址' });
+        return;
+      }
+
+      const imported = [];
+      let createdCount = 0;
+      let updatedCount = 0;
+
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const model = String(it.model || '').trim();
+        if (!model) continue;
+
+        const apiKey = await resolveSub2ApiKey(it.api_key_id, it.api_key);
+        const derived = secrets.base_url
+          ? deriveArtexTemplateFromSub2Api(secrets.base_url, model, {
+              platform: it.platform,
+              groupName: it.group_name,
+              format: it.format,
+            })
+          : {
+              format: it.format || 'openai',
+              base_url: (it.base_url || '').trim(),
+              name: (it.name || '').trim() || `sub2api/${model}`,
+              context_window_k: 200,
+            };
+
+        const format = it.format || derived.format;
+        const baseUrl = it.base_url?.trim() || derived.base_url;
+        const name = it.name?.trim() || derived.name;
+
+        const out = db.upsertLLMTemplateByName({
+          name,
+          format,
+          base_url: baseUrl,
+          proxy: '',
+          model,
+          api_key: apiKey,
+          is_default: it.is_default ?? i === 0,
+          priority: it.priority ?? 10 + i,
+          streaming: it.streaming ?? true,
+          context_window_k: it.context_window_k ?? derived.context_window_k,
+          max_tokens: it.max_tokens ?? 0,
+        });
+        imported.push(out.template);
+        if (out.action === 'created') createdCount++;
+        else updatedCount++;
+      }
+
+      if (imported.length === 0) {
+        res.status(400).json({ error: '没有可导入的有效模型条目' });
+        return;
+      }
+
+      let job = null;
+      const syncNodeIds = Array.isArray(body.sync_node_ids)
+        ? body.sync_node_ids.filter((id) => typeof id === 'string' && id.trim() !== '')
+        : [];
+      if (syncNodeIds.length > 0) {
+        job = orchestrator.startLLMSyncJob(
+          syncNodeIds,
+          imported.map((t) => t.id),
+        );
+      }
+
+      res.json({
+        imported,
+        created_count: createdCount,
+        updated_count: updatedCount,
+        job,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // ── Backups ───────────────────────────────────────────────────────────────

@@ -23,9 +23,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, apiUploadRawFile, openNodeSessionStream, withTokenQuery } from '../api';
 import { CopyButton } from '../components/CopyButton';
-import { Drawer } from '../components/Drawer';
 import { MarkdownContent } from '../components/MarkdownContent';
-import { Modal } from '../components/Modal';
 import { StatusBadge } from '../components/StatusBadge';
 import { BTN_ACCENT, BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS, TEXTAREA_CLS } from '../components/ui';
 import { formatBytes } from '../taskTemplates';
@@ -48,9 +46,9 @@ interface AgentSessionsPageProps {
   notify: (type: 'success' | 'error', msg: string) => void;
 }
 
-type HubTab = 'highlights' | 'credentials' | 'sessions' | 'archive';
+type HubTab = 'chat' | 'highlights' | 'credentials' | 'archive';
 
-type DrawerSessionKind =
+type SessionChannel =
   | { kind: 'main'; seg?: number }
   | { kind: 'plan' }
   | { kind: 'audit' }
@@ -79,7 +77,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   onEnterNodePanel,
   notify,
 }) => {
-  const [tab, setTab] = useState<HubTab>('highlights');
+  const [tab, setTab] = useState<HubTab>('chat');
   const [sessionsIndex, setSessionsIndex] = useState<SessionIndexRecord[]>([]);
   const [intel, setIntel] = useState<ClusterHighlightsResponse | null>(null);
   const [collecting, setCollecting] = useState(false);
@@ -93,24 +91,25 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [onlyTables, setOnlyTables] = useState(false);
   const [revealSecrets, setRevealSecrets] = useState(false);
 
-  // Checked targets for Batch Archive / Broadcast
+  // Multi-select checkboxes on the left task pane (drives Broadcast Mode & Batch Archive)
   const [checkedTargets, setCheckedTargets] = useState<
     Record<string, { nodeId: string; taskId: string; label: string }>
   >({});
 
-  // Quick Chat Drawer state
-  const [drawerTask, setDrawerTask] = useState<{
+  // Selected active task on the right conversation pane
+  const [activeTask, setActiveTask] = useState<{
     nodeId: string;
     taskId: string;
     taskName?: string;
   } | null>(null);
+
   const [dirLoading, setDirLoading] = useState(false);
   const [dirError, setDirError] = useState('');
   const [mainSegments, setMainSegments] = useState<Array<{ seq: number; created_at: string }>>([]);
   const [currentMainSeg, setCurrentMainSeg] = useState<number>(0);
   const [intents, setIntents] = useState<TaskIntentItem[]>([]);
   const [chatRunning, setChatRunning] = useState(false);
-  const [activeSession, setActiveSession] = useState<DrawerSessionKind>({ kind: 'main' });
+  const [activeSession, setActiveSession] = useState<SessionChannel>({ kind: 'main' });
   const [dataSource, setDataSource] = useState<'auto' | 'archive'>('auto');
   const [liveStreamEnabled, setLiveStreamEnabled] = useState(true);
   const [activities, setActivities] = useState<AgentActivityItem[]>([]);
@@ -124,23 +123,17 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   >({});
   const streamEndRef = useRef<HTMLDivElement>(null);
 
-  // Drawer Main Agent Chat Composer
+  // Unified Bottom Composer state (Single-chat mode vs Multi-target Broadcast mode)
   const [chatText, setChatText] = useState('');
   const [chatAttachments, setChatAttachments] = useState<Array<{ name: string; path: string; size: number }>>([]);
+  const [broadcastAttachments, setBroadcastAttachments] = useState<TemplateAttachmentRecord[]>([]);
   const [uploadingChat, setUploadingChat] = useState(false);
   const [sendingChat, setSendingChat] = useState(false);
+  const [broadcastSending, setBroadcastSending] = useState(false);
+  const [broadcastResults, setBroadcastResults] = useState<BroadcastResultItem[] | null>(null);
   const chatFileRef = useRef<HTMLInputElement>(null);
-
-  // Broadcast Modal (used for both custom broadcast & "1-click summarize outcomes")
-  const [broadcastModal, setBroadcastModal] = useState<{
-    open: boolean;
-    targets: Array<{ nodeId: string; taskId: string; label: string }>;
-    message: string;
-    attachments: TemplateAttachmentRecord[];
-    sending: boolean;
-    results: BroadcastResultItem[] | null;
-  } | null>(null);
   const broadcastFileRef = useRef<HTMLInputElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
 
   // Archive Search
   const [archiveQuery, setArchiveQuery] = useState('');
@@ -159,7 +152,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       setSessionsIndex(idxRes.sessions || []);
       setIntel(hlRes);
     } catch {
-      // ignore
+      // ignore initial empty state
     }
   }, [nodeFilter]);
 
@@ -172,13 +165,34 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     if (!focusTarget) return;
     setNodeFilter(focusTarget.taskId ? '' : focusTarget.nodeId);
     if (focusTarget.taskId) {
-      setDrawerTask({ nodeId: focusTarget.nodeId, taskId: focusTarget.taskId });
-      setTab('sessions');
-    } else {
-      setTab('highlights');
+      setActiveTask({ nodeId: focusTarget.nodeId, taskId: focusTarget.taskId });
     }
+    setTab('chat');
     onClearFocusTarget();
   }, [focusTarget, onClearFocusTarget]);
+
+  const filteredSessions = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return sessionsIndex.filter((s) => {
+      if (nodeFilter && s.node_id !== nodeFilter) return false;
+      if (statusFilter && s.task_status.toLowerCase() !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        s.node_name.toLowerCase().includes(q) ||
+        s.task_name.toLowerCase().includes(q) ||
+        s.task_id.toLowerCase().includes(q) ||
+        s.last_activity_summary.toLowerCase().includes(q)
+      );
+    });
+  }, [sessionsIndex, nodeFilter, statusFilter, search]);
+
+  // Auto-open the first task into the right pane if nothing is selected yet
+  useEffect(() => {
+    if (!activeTask && filteredSessions.length > 0) {
+      const first = filteredSessions[0];
+      setActiveTask({ nodeId: first.node_id, taskId: first.task_id, taskName: first.task_name });
+    }
+  }, [activeTask, filteredSessions]);
 
   const handleCollectAll = async () => {
     setCollecting(true);
@@ -193,7 +207,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       await loadHubData();
       notify(
         res.errors.length > 0 && res.collected === 0 ? 'error' : 'success',
-        `已收集 ${res.collected} 个节点任务战果与会话索引${res.errors.length > 0 ? `（${res.errors.length} 台失败）` : ''}`,
+        `已同步 ${res.collected} 个任务会话与战果索引${res.errors.length > 0 ? `（${res.errors.length} 台失败）` : ''}`,
       );
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
@@ -202,8 +216,8 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   };
 
-  // Load drawer directory when opening a specific task
-  const loadDrawerDirectory = useCallback(async (nodeId: string, taskId: string) => {
+  // Load session directory when activeTask changes
+  const loadDirectory = useCallback(async (nodeId: string, taskId: string) => {
     setDirLoading(true);
     setDirError('');
     try {
@@ -227,12 +241,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!drawerTask) return;
+    if (!activeTask) return;
     setActiveSession({ kind: 'main' });
     setExpandedTools({});
     setChatAttachments([]);
-    void loadDrawerDirectory(drawerTask.nodeId, drawerTask.taskId);
-  }, [drawerTask, loadDrawerDirectory]);
+    void loadDirectory(activeTask.nodeId, activeTask.taskId);
+  }, [activeTask, loadDirectory]);
 
   const sessionQueryKey = useMemo(() => {
     if (activeSession.kind === 'plan') return 'plan';
@@ -242,7 +256,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
   const loadHistory = useCallback(
     async (before = 0, appendOlder = false) => {
-      if (!drawerTask) return;
+      if (!activeTask) return;
       setHistLoading(true);
       try {
         const qs = new URLSearchParams({
@@ -258,7 +272,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           earliest_cursor: number;
           has_more: boolean;
         }>(
-          `/api/nodes/${encodeURIComponent(drawerTask.nodeId)}/tasks/${encodeURIComponent(drawerTask.taskId)}/sessions/history?${qs.toString()}`,
+          `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/sessions/history?${qs.toString()}`,
         );
         setHistSource(res.source);
         setHasMore(Boolean(res.has_more));
@@ -281,17 +295,17 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         setHistLoading(false);
       }
     },
-    [drawerTask, sessionQueryKey, dataSource, notify],
+    [activeTask, sessionQueryKey, dataSource, notify],
   );
 
   useEffect(() => {
-    if (!drawerTask) return;
+    if (!activeTask) return;
     void loadHistory(0, false);
-  }, [drawerTask, sessionQueryKey, dataSource, loadHistory]);
+  }, [activeTask, sessionQueryKey, dataSource, loadHistory]);
 
   useEffect(() => {
-    if (!drawerTask || !liveStreamEnabled || histSource !== 'live') return;
-    return openNodeSessionStream(drawerTask.nodeId, drawerTask.taskId, snapshotCursor, (incoming) => {
+    if (!activeTask || !liveStreamEnabled || histSource !== 'live') return;
+    return openNodeSessionStream(activeTask.nodeId, activeTask.taskId, snapshotCursor, (incoming) => {
       const targetKey =
         incoming.intent_id !== undefined && incoming.intent_id !== null && String(incoming.intent_id) !== ''
           ? `intent:${incoming.intent_id}`
@@ -301,7 +315,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       if (targetKey !== sessionQueryKey) return;
       setActivities((prev) => (prev.some((a) => a.seq === incoming.seq) ? prev : [...prev, incoming]));
     });
-  }, [drawerTask, liveStreamEnabled, histSource, snapshotCursor, sessionQueryKey]);
+  }, [activeTask, liveStreamEnabled, histSource, snapshotCursor, sessionQueryKey]);
 
   const toggleToolDetail = async (act: AgentActivityItem) => {
     const cur = expandedTools[act.seq];
@@ -309,7 +323,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       setExpandedTools((prev) => ({ ...prev, [act.seq]: { ...cur, open: false } }));
       return;
     }
-    if (act.detail !== undefined || cur?.detail !== undefined || !drawerTask) {
+    if (act.detail !== undefined || cur?.detail !== undefined || !activeTask) {
       setExpandedTools((prev) => ({
         ...prev,
         [act.seq]: { open: true, detail: cur?.detail ?? act.detail ?? '' },
@@ -319,7 +333,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     setExpandedTools((prev) => ({ ...prev, [act.seq]: { open: true, loading: true } }));
     try {
       const res = await apiFetch<{ detail: string }>(
-        `/api/nodes/${encodeURIComponent(drawerTask.nodeId)}/tasks/${encodeURIComponent(drawerTask.taskId)}/activity/${act.seq}`,
+        `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/activity/${act.seq}`,
       );
       setExpandedTools((prev) => ({ ...prev, [act.seq]: { open: true, detail: res.detail || '(无详情)' } }));
     } catch {
@@ -328,13 +342,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   };
 
   const handleUploadChatFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0 || !drawerTask) return;
+    if (!files || files.length === 0 || !activeTask) return;
     setUploadingChat(true);
     try {
       const added: Array<{ name: string; path: string; size: number }> = [];
       for (const f of Array.from(files)) {
         const res = await apiUploadRawFile<{ attachments: Array<{ name: string; path: string; size: number }> }>(
-          `/api/nodes/${encodeURIComponent(drawerTask.nodeId)}/tasks/${encodeURIComponent(drawerTask.taskId)}/chat/upload`,
+          `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/chat/upload`,
           f,
         );
         added.push(...(res.attachments || []));
@@ -349,13 +363,35 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   };
 
-  const handleSendChat = async () => {
-    if (!drawerTask || (!chatText.trim() && chatAttachments.length === 0)) return;
+  const handleUploadBroadcastFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setUploadingChat(true);
+    try {
+      const added: TemplateAttachmentRecord[] = [];
+      for (const f of Array.from(files)) {
+        const res = await apiUploadRawFile<{ attachment: TemplateAttachmentRecord }>(
+          '/api/attachments/upload',
+          f,
+        );
+        added.push(res.attachment);
+      }
+      setBroadcastAttachments((prev) => [...prev, ...added]);
+      notify('success', `已上传 ${added.length} 个群发公共附件`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingChat(false);
+      if (broadcastFileRef.current) broadcastFileRef.current.value = '';
+    }
+  };
+
+  const handleSendSingleChat = async () => {
+    if (!activeTask || (!chatText.trim() && chatAttachments.length === 0)) return;
     setSendingChat(true);
     try {
       const seg = activeSession.kind === 'main' ? activeSession.seg : undefined;
       await apiFetch(
-        `/api/nodes/${encodeURIComponent(drawerTask.nodeId)}/tasks/${encodeURIComponent(drawerTask.taskId)}/chat`,
+        `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/chat`,
         {
           method: 'POST',
           body: JSON.stringify({ message: chatText.trim(), attachments: chatAttachments, seg }),
@@ -371,11 +407,46 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   };
 
+  const checkedList = Object.values(checkedTargets);
+
+  const handleSendBroadcast = async () => {
+    if (checkedList.length === 0) return;
+    if (!chatText.trim() && broadcastAttachments.length === 0) {
+      notify('error', '请输入群发指令或添加附件');
+      return;
+    }
+    setBroadcastSending(true);
+    setBroadcastResults(null);
+    try {
+      const res = await apiFetch<{ results: BroadcastResultItem[] }>('/api/sessions/broadcast', {
+        method: 'POST',
+        body: JSON.stringify({
+          targets: checkedList.map((t) => ({ node_id: t.nodeId, task_id: t.taskId })),
+          message: chatText.trim(),
+          attachment_ids: broadcastAttachments.map((a) => a.id),
+        }),
+      });
+      setBroadcastResults(res.results || []);
+      setChatText('');
+      setBroadcastAttachments([]);
+      const okCount = (res.results || []).filter((r) => r.ok).length;
+      notify('success', `群发完成：${okCount}/${res.results.length} 个主 Agent 已接收指令`);
+      if (activeTask && checkedTargets[`${activeTask.nodeId}:${activeTask.taskId}`]) {
+        void loadHistory(0, false);
+      }
+      void apiFetch('/api/sessions/collect', { method: 'POST', body: '{}' }).then(() => void loadHubData());
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBroadcastSending(false);
+    }
+  };
+
   const handleStopChat = async () => {
-    if (!drawerTask) return;
+    if (!activeTask) return;
     try {
       await apiFetch(
-        `/api/nodes/${encodeURIComponent(drawerTask.nodeId)}/tasks/${encodeURIComponent(drawerTask.taskId)}/chat/stop`,
+        `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/chat/stop`,
         { method: 'POST', body: '{}' },
       );
       setChatRunning(false);
@@ -386,14 +457,14 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   };
 
   const handleNewMainSegment = async () => {
-    if (!drawerTask) return;
+    if (!activeTask) return;
     try {
       const out = await apiFetch<{ seq: number; current: number }>(
-        `/api/nodes/${encodeURIComponent(drawerTask.nodeId)}/tasks/${encodeURIComponent(drawerTask.taskId)}/sessions/new-main`,
+        `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/sessions/new-main`,
         { method: 'POST', body: '{}' },
       );
       notify('success', `已新建主 Agent 会话段 #${out.seq}`);
-      await loadDrawerDirectory(drawerTask.nodeId, drawerTask.taskId);
+      await loadDirectory(activeTask.nodeId, activeTask.taskId);
       setActiveSession({ kind: 'main', seg: out.current });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
@@ -422,79 +493,33 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   };
 
-  const openSummaryBroadcast = () => {
-    const checked = Object.values(checkedTargets);
-    const defaultTargets =
-      checked.length > 0
-        ? checked
-        : sessionsIndex
-            .filter((s) => ['running', 'paused', 'queued'].includes(s.task_status.toLowerCase()))
-            .concat(
-              sessionsIndex.filter((s) => !['running', 'paused', 'queued'].includes(s.task_status.toLowerCase())),
-            )
-            .slice(0, 20)
-            .map((s) => ({
-              nodeId: s.node_id,
-              taskId: s.task_id,
-              label: `${s.node_name} · ${s.task_name} (#${s.task_id})`,
-            }));
-
-    if (defaultTargets.length === 0) {
-      notify('error', '请先点击「收集战果与会话」获取远端节点任务列表');
-      return;
+  // Prepares inline multi-target broadcast in the unified bottom composer (no modal!)
+  const prepareSummaryBroadcast = () => {
+    const existingChecked = Object.values(checkedTargets);
+    if (existingChecked.length === 0) {
+      const pool = filteredSessions
+        .filter((s) => ['running', 'paused', 'queued'].includes(s.task_status.toLowerCase()))
+        .concat(
+          filteredSessions.filter((s) => !['running', 'paused', 'queued'].includes(s.task_status.toLowerCase())),
+        )
+        .slice(0, 20);
+      if (pool.length === 0) {
+        notify('error', '请先点击「收集全集群会话」获取远端节点任务列表');
+        return;
+      }
+      const next: typeof checkedTargets = {};
+      for (const s of pool) {
+        next[`${s.node_id}:${s.task_id}`] = {
+          nodeId: s.node_id,
+          taskId: s.task_id,
+          label: `${s.node_name} #${s.task_id}`,
+        };
+      }
+      setCheckedTargets(next);
     }
-
-    setBroadcastModal({
-      open: true,
-      targets: defaultTargets,
-      message: DEFAULT_REPORT_PROMPT,
-      attachments: [],
-      sending: false,
-      results: null,
-    });
-  };
-
-  const openCustomBroadcast = () => {
-    const checked = Object.values(checkedTargets);
-    if (checked.length === 0) {
-      notify('error', '请先勾选至少一个节点任务');
-      return;
-    }
-    setBroadcastModal({
-      open: true,
-      targets: checked,
-      message: '',
-      attachments: [],
-      sending: false,
-      results: null,
-    });
-  };
-
-  const handleBroadcastExecute = async () => {
-    if (!broadcastModal) return;
-    if (!broadcastModal.message.trim() && broadcastModal.attachments.length === 0) {
-      notify('error', '请输入广播指令或添加附件');
-      return;
-    }
-    setBroadcastModal((prev) => (prev ? { ...prev, sending: true, results: null } : null));
-    try {
-      const res = await apiFetch<{ results: BroadcastResultItem[] }>('/api/sessions/broadcast', {
-        method: 'POST',
-        body: JSON.stringify({
-          targets: broadcastModal.targets.map((t) => ({ node_id: t.nodeId, task_id: t.taskId })),
-          message: broadcastModal.message.trim(),
-          attachment_ids: broadcastModal.attachments.map((a) => a.id),
-        }),
-      });
-      setBroadcastModal((prev) => (prev ? { ...prev, sending: false, results: res.results || [] } : null));
-      const okCount = (res.results || []).filter((r) => r.ok).length;
-      notify('success', `广播完成：${okCount}/${res.results.length} 个主 Agent 已响应`);
-      // Re-collect so newly generated summary tables appear inside 重要战果聚合!
-      void apiFetch('/api/sessions/collect', { method: 'POST', body: '{}' }).then(() => void loadHubData());
-    } catch (err) {
-      setBroadcastModal((prev) => (prev ? { ...prev, sending: false } : null));
-      notify('error', err instanceof Error ? err.message : String(err));
-    }
+    setTab('chat');
+    setChatText(DEFAULT_REPORT_PROMPT);
+    window.setTimeout(() => composerRef.current?.focus(), 60);
   };
 
   const handleArchiveSearch = async () => {
@@ -549,22 +574,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     });
   }, [intel?.credentials, search]);
 
-  const filteredSessions = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return sessionsIndex.filter((s) => {
-      if (nodeFilter && s.node_id !== nodeFilter) return false;
-      if (statusFilter && s.task_status.toLowerCase() !== statusFilter) return false;
-      if (!q) return true;
-      return (
-        s.node_name.toLowerCase().includes(q) ||
-        s.task_name.toLowerCase().includes(q) ||
-        s.task_id.toLowerCase().includes(q) ||
-        s.last_activity_summary.toLowerCase().includes(q)
-      );
-    });
-  }, [sessionsIndex, nodeFilter, statusFilter, search]);
-
-  const drawerActivities = useMemo(() => {
+  const visibleActivities = useMemo(() => {
     let list = activities.filter((a) => a.kind !== 'usage');
     if (activeSession.kind === 'main' && activeSession.seg !== undefined && mainSegments.length > 1) {
       list = list.filter((a) => a.main_seg === undefined || a.main_seg === activeSession.seg);
@@ -575,14 +585,26 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     return list;
   }, [activities, activeSession, mainSegments.length]);
 
-  const checkedList = Object.values(checkedTargets);
+  const activeIndex = useMemo(
+    () =>
+      activeTask
+        ? sessionsIndex.find((s) => s.node_id === activeTask.nodeId && s.task_id === activeTask.taskId) || null
+        : null,
+    [activeTask, sessionsIndex],
+  );
+
+  const activeNodeName = activeTask
+    ? activeIndex?.node_name || nodeMap.get(activeTask.nodeId)?.name || activeTask.nodeId
+    : '';
+
+  const broadcastMode = checkedList.length > 0;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Top Header & Global Cluster Actions */}
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="text-base font-semibold text-ink">战果与会话聚合中心</h2>
+          <h2 className="text-base font-semibold text-ink">Agent 会话与群发工作台</h2>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
@@ -593,27 +615,27 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
             className={`px-3.5 py-2 flex items-center gap-1.5 ${BTN_PRIMARY}`}
           >
             <FolderSync className={`w-3.5 h-3.5 ${collecting ? 'animate-spin' : ''}`} />
-            {collecting ? '收集中...' : '收集全集群战果与会话'}
+            {collecting ? '收集中...' : '收集全集群会话'}
           </button>
 
           <button
             type="button"
             disabled={sessionsIndex.length === 0}
-            onClick={openSummaryBroadcast}
+            onClick={prepareSummaryBroadcast}
             className={`px-3.5 py-2 flex items-center gap-1.5 ${BTN_ACCENT}`}
           >
-            <Megaphone className="w-3.5 h-3.5" /> 批量拉取汇总
+            <Megaphone className="w-3.5 h-3.5" /> 一键群发汇总
           </button>
         </div>
       </div>
 
       {/* Sub-Tabs & Shared Filter Bar */}
-      <div className="bg-surface border border-line rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
+      <div className="bg-surface border border-line rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
           {[
+            { id: 'chat' as HubTab, label: 'Agent 会话台', count: sessionsIndex.length },
             { id: 'highlights' as HubTab, label: '重要战果聚合', count: intel?.highlights.length ?? 0 },
             { id: 'credentials' as HubTab, label: '凭据与 Key 池', count: intel?.credentials.length ?? 0 },
-            { id: 'sessions' as HubTab, label: '节点会话与广播', count: sessionsIndex.length },
             { id: 'archive' as HubTab, label: '归档全文检索' },
           ].map((t) => (
             <button
@@ -629,7 +651,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
             >
               <span>{t.label}</span>
               {t.count !== undefined && (
-                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${tab === t.id ? 'bg-white/20' : 'bg-subtle border border-line'}`}>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
+                    tab === t.id ? 'bg-white/20' : 'bg-subtle border border-line'
+                  }`}
+                >
                   {t.count}
                 </span>
               )}
@@ -659,7 +685,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="筛选节点、成果或关键词..."
+                placeholder="筛选节点、任务或关键词..."
                 className={`${INPUT_CLS} h-8 pl-8 text-xs`}
               />
             </div>
@@ -667,7 +693,679 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         </div>
       </div>
 
-      {/* Tab 1: Important Highlights Aggregation */}
+      {/* Tab 1 (Default): Native-Style Dual-Pane Agent Chat & Broadcast Workbench */}
+      {tab === 'chat' && (
+        <div className="bg-surface border border-line rounded-xl overflow-hidden grid grid-cols-1 lg:grid-cols-12 lg:h-[calc(100vh-235px)] lg:min-h-[560px]">
+          {/* Left Pane: Task List + Multi-Select Checkboxes */}
+          <div className="lg:col-span-4 xl:col-span-3 border-b lg:border-b-0 lg:border-r border-line flex flex-col min-h-0">
+            <div className="p-2.5 border-b border-line bg-subtle/40 space-y-2 shrink-0 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={
+                      filteredSessions.length > 0 &&
+                      filteredSessions.every((s) => Boolean(checkedTargets[`${s.node_id}:${s.task_id}`]))
+                    }
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        const next = { ...checkedTargets };
+                        for (const s of filteredSessions) {
+                          next[`${s.node_id}:${s.task_id}`] = {
+                            nodeId: s.node_id,
+                            taskId: s.task_id,
+                            label: `${s.node_name} #${s.task_id}`,
+                          };
+                        }
+                        setCheckedTargets(next);
+                      } else {
+                        setCheckedTargets({});
+                      }
+                    }}
+                  />
+                  <span>全选 ({filteredSessions.length})</span>
+                </label>
+
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className={`${SELECT_CLS} h-7 text-xs w-28 px-2`}
+                >
+                  <option value="">全部状态</option>
+                  <option value="running">运行中</option>
+                  <option value="paused">已暂停</option>
+                  <option value="completed">已完成</option>
+                </select>
+              </div>
+
+              {broadcastMode && (
+                <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-line/70">
+                  <span className="text-[11px] font-medium text-brand-fg">
+                    已勾选 {checkedList.length} 个任务
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <label className="inline-flex items-center gap-1 text-[11px] text-ink-muted cursor-pointer" title="归档含 Workers">
+                      <input
+                        type="checkbox"
+                        checked={includeWorkersOnArchive}
+                        onChange={(e) => setIncludeWorkersOnArchive(e.target.checked)}
+                      />
+                      Workers
+                    </label>
+                    <button
+                      type="button"
+                      disabled={archiving}
+                      onClick={() =>
+                        void handleArchiveTargets(
+                          checkedList.map((c) => ({ node_id: c.nodeId, task_id: c.taskId })),
+                        )
+                      }
+                      className={`px-2 py-0.5 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                    >
+                      <Archive className="w-3 h-3" /> {archiving ? '归档中' : '归档'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCheckedTargets({})}
+                      className="text-[11px] text-ink-muted hover:text-ink"
+                    >
+                      清空
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-line max-h-72 lg:max-h-none">
+              {filteredSessions.length === 0 ? (
+                <div className="py-14 px-4 text-center text-xs text-ink-muted space-y-2">
+                  <div>暂无任务会话记录</div>
+                  <button
+                    type="button"
+                    disabled={collecting || nodes.length === 0}
+                    onClick={() => void handleCollectAll()}
+                    className={`px-3 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                  >
+                    <FolderSync className="w-3.5 h-3.5" /> 立即收集节点会话
+                  </button>
+                </div>
+              ) : (
+                filteredSessions.map((s) => {
+                  const key = `${s.node_id}:${s.task_id}`;
+                  const isActive = activeTask?.nodeId === s.node_id && activeTask?.taskId === s.task_id;
+                  const isChecked = Boolean(checkedTargets[key]);
+                  return (
+                    <div
+                      key={key}
+                      onClick={() =>
+                        setActiveTask({ nodeId: s.node_id, taskId: s.task_id, taskName: s.task_name })
+                      }
+                      className={`p-3 cursor-pointer transition-colors flex items-start gap-2.5 text-xs ${
+                        isActive
+                          ? 'bg-brand-soft/60 border-l-2 border-l-brand'
+                          : 'hover:bg-subtle/60 border-l-2 border-l-transparent'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        className="mt-1 shrink-0 cursor-pointer"
+                        checked={isChecked}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setCheckedTargets((prev) => {
+                            const next = { ...prev };
+                            if (checked) {
+                              next[key] = {
+                                nodeId: s.node_id,
+                                taskId: s.task_id,
+                                label: `${s.node_name} #${s.task_id}`,
+                              };
+                            } else {
+                              delete next[key];
+                            }
+                            return next;
+                          });
+                        }}
+                      />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-semibold text-brand-fg truncate">{s.node_name}</span>
+                            <span className="font-mono text-ink-muted shrink-0">#{s.task_id}</span>
+                          </div>
+                          <StatusBadge status={s.task_status || 'unknown'} />
+                        </div>
+                        <div className="font-medium text-ink truncate">{s.task_name || `Task #${s.task_id}`}</div>
+                        <div className="flex flex-wrap items-center gap-x-2 text-[11px] font-mono text-ink-muted tabular-nums">
+                          <span>入 {fmtTokens(s.input_tokens)}</span>
+                          <span>缓 {fmtTokens(s.cache_read_tokens)}</span>
+                          <span>出 {fmtTokens(s.output_tokens)}</span>
+                          <span>W {s.active_worker_count}/{s.worker_count}</span>
+                          {s.archived_count > 0 && (
+                            <span className="text-emerald-600 dark:text-emerald-400">归档 {s.archived_count}</span>
+                          )}
+                        </div>
+                        {s.last_activity_summary && (
+                          <div className="text-[11px] text-ink-muted truncate">{s.last_activity_summary}</div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* Right Pane: Inline Agent Conversation Stream & Persistent Unified Composer */}
+          <div className="lg:col-span-8 xl:col-span-9 flex flex-col min-h-0 bg-canvas/30">
+            {!activeTask ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-xs text-ink-muted space-y-2">
+                <MessageSquare className="w-8 h-8 opacity-40" />
+                <div>从左侧选择任务查看实时主 Agent 对话流，或勾选多个任务在下方直接群发指令</div>
+              </div>
+            ) : (
+              <>
+                {/* Right Header: Task Meta + Channel Switcher */}
+                <div className="px-4 py-3 border-b border-line bg-surface space-y-2.5 shrink-0 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="px-2 py-0.5 rounded bg-brand-soft text-brand-fg font-semibold shrink-0">
+                        {activeNodeName}
+                      </span>
+                      <span className="font-mono text-ink-muted shrink-0">#{activeTask.taskId}</span>
+                      <span className="font-semibold text-ink truncate max-w-md">
+                        {activeIndex?.task_name || activeTask.taskName || `Task #${activeTask.taskId}`}
+                      </span>
+                      {activeIndex?.task_status && <StatusBadge status={activeIndex.task_status} />}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {activeIndex && (
+                        <span className="hidden sm:inline-flex items-center gap-2 font-mono text-[11px] text-ink-muted tabular-nums mr-1">
+                          <span>in {fmtTokens(activeIndex.input_tokens)}</span>
+                          <span>cache {fmtTokens(activeIndex.cache_read_tokens)}</span>
+                          <span>out {fmtTokens(activeIndex.output_tokens)}</span>
+                        </span>
+                      )}
+                      <a
+                        href={withTokenQuery(
+                          `/api/sessions/archive/export?node_id=${encodeURIComponent(activeTask.nodeId)}&task_id=${encodeURIComponent(activeTask.taskId)}&format=md`,
+                        )}
+                        className={`px-2.5 py-1 inline-flex items-center gap-1 whitespace-nowrap ${BTN_SECONDARY}`}
+                      >
+                        <Download className="w-3.5 h-3.5" /> 导出 MD
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => jumpNativeTaskPanel(activeTask.nodeId, activeTask.taskId)}
+                        className={`px-2.5 py-1 inline-flex items-center gap-1 whitespace-nowrap ${BTN_PRIMARY}`}
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" /> 进入子面板
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Channel Tabs Row (Main segments, + New Segment, Planner, System Audit, Workers, Source & Live SSE) */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(mainSegments.length > 0 ? mainSegments : [{ seq: currentMainSeg || 1, created_at: '' }]).map(
+                        (seg) => {
+                          const active =
+                            activeSession.kind === 'main' &&
+                            (activeSession.seg === undefined || activeSession.seg === seg.seq);
+                          return (
+                            <button
+                              key={seg.seq}
+                              type="button"
+                              onClick={() => setActiveSession({ kind: 'main', seg: seg.seq })}
+                              className={`px-2.5 py-1 rounded-md border transition-colors whitespace-nowrap ${
+                                active
+                                  ? 'bg-primary text-primary-ink border-primary'
+                                  : 'bg-subtle border-line text-ink-secondary hover:text-ink'
+                              }`}
+                            >
+                              主 Agent #{seg.seq}
+                            </button>
+                          );
+                        },
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleNewMainSegment()}
+                        disabled={Boolean(dirError)}
+                        className={`px-2 py-1 text-xs inline-flex items-center gap-1 whitespace-nowrap ${BTN_SECONDARY}`}
+                      >
+                        <Plus className="w-3 h-3" /> 新段
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveSession({ kind: 'plan' })}
+                        className={`px-2.5 py-1 rounded-md border whitespace-nowrap ${
+                          activeSession.kind === 'plan'
+                            ? 'bg-primary text-primary-ink border-primary'
+                            : 'bg-subtle border-line text-ink-secondary hover:text-ink'
+                        }`}
+                      >
+                        Planner
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveSession({ kind: 'audit' })}
+                        className={`px-2.5 py-1 rounded-md border whitespace-nowrap ${
+                          activeSession.kind === 'audit'
+                            ? 'bg-primary text-primary-ink border-primary'
+                            : 'bg-subtle border-line text-ink-secondary hover:text-ink'
+                        }`}
+                      >
+                        系统审计
+                      </button>
+                      {intents.length > 0 && (
+                        <div className="w-44 shrink-0">
+                          <select
+                            value={activeSession.kind === 'intent' ? activeSession.intentId : ''}
+                            onChange={(e) => {
+                              const iid = e.target.value;
+                              if (!iid) {
+                                setActiveSession({ kind: 'main' });
+                                return;
+                              }
+                              const hit = intents.find((it) => String(it.id) === iid);
+                              setActiveSession({
+                                kind: 'intent',
+                                intentId: iid,
+                                title: String(hit?.title || hit?.description || `Worker #${iid}`),
+                              });
+                            }}
+                            className={`${SELECT_CLS} h-7 text-xs px-2`}
+                          >
+                            <option value="">切换 Worker ({intents.length})...</option>
+                            {intents.map((it) => (
+                              <option key={String(it.id)} value={String(it.id)}>
+                                #{String(it.id)} {String(it.title || it.description || '')}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                      {dirLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin text-ink-muted" />}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {hasMore && (
+                        <button
+                          type="button"
+                          disabled={histLoading}
+                          onClick={() => void loadHistory(earliestCursor, true)}
+                          className="text-brand-fg hover:underline whitespace-nowrap"
+                        >
+                          ↑ 更早历史
+                        </button>
+                      )}
+                      <select
+                        value={dataSource}
+                        onChange={(e) => setDataSource(e.target.value as 'auto' | 'archive')}
+                        className={`${SELECT_CLS} h-7 text-xs w-44 px-2`}
+                      >
+                        <option value="auto">实时直连 (离线自动归档)</option>
+                        <option value="archive">只读本地归档</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => setLiveStreamEnabled((v) => !v)}
+                        className={`px-2 py-1 rounded border text-[11px] whitespace-nowrap ${
+                          liveStreamEnabled
+                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
+                            : 'bg-subtle border-line text-ink-muted'
+                        }`}
+                      >
+                        {liveStreamEnabled ? '● 实时' : '已暂停'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Conversation Activity Stream */}
+                <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3 min-h-0">
+                  {histLoading && visibleActivities.length === 0 ? (
+                    <div className="py-14 text-center text-xs text-ink-muted">正在加载会话记录...</div>
+                  ) : visibleActivities.length === 0 ? (
+                    <div className="py-14 text-center text-xs text-ink-muted border border-dashed border-line rounded-xl bg-surface/50">
+                      当前会话通道暂无活动记录。
+                    </div>
+                  ) : (
+                    visibleActivities.map((act) => {
+                      if (act.kind === 'usage') return null;
+                      if (act.kind === 'user') {
+                        return (
+                          <div key={act.seq} className="flex justify-end">
+                            <div className="max-w-[80%] rounded-xl bg-primary text-primary-ink px-4 py-2.5 text-xs">
+                              <div className="whitespace-pre-wrap break-words">{act.summary || act.detail}</div>
+                            </div>
+                          </div>
+                        );
+                      }
+                      if (act.kind === 'tool_use' || act.kind === 'tool_result') {
+                        const exp = expandedTools[act.seq];
+                        return (
+                          <div key={act.seq} className="border border-line rounded-lg bg-surface overflow-hidden">
+                            <button
+                              type="button"
+                              onClick={() => void toggleToolDetail(act)}
+                              className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-xs hover:bg-subtle/60"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                {exp?.open ? (
+                                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                                )}
+                                <Terminal className="w-3.5 h-3.5 text-brand-fg shrink-0" />
+                                <span className="font-mono font-semibold text-ink shrink-0">
+                                  {act.tool || act.kind}
+                                </span>
+                                <span className="font-mono text-ink-secondary truncate">{act.summary}</span>
+                              </div>
+                              <span className={`font-mono ${act.is_error ? 'text-rose-500' : 'text-emerald-500'}`}>
+                                {act.is_error ? '✗' : '✓'}
+                              </span>
+                            </button>
+                            {exp?.open && (
+                              <pre className="border-t border-line bg-terminal text-terminal-ink p-3 text-xs font-mono whitespace-pre-wrap break-all max-h-64 overflow-y-auto">
+                                {exp.loading ? '正在加载详情...' : exp.detail || act.detail || act.summary}
+                              </pre>
+                            )}
+                          </div>
+                        );
+                      }
+                      if (['llm_switch', 'llm_failover', 'intercept_request'].includes(act.kind)) {
+                        return (
+                          <div
+                            key={act.seq}
+                            className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs flex items-center gap-2"
+                          >
+                            <Cpu className="w-3.5 h-3.5 shrink-0" />
+                            <span className="font-medium">[{act.kind}]</span>
+                            <span className="truncate">{act.summary}</span>
+                          </div>
+                        );
+                      }
+                      if (act.kind === 'thinking') {
+                        return (
+                          <div
+                            key={act.seq}
+                            className="border-l-2 border-line-strong pl-3 text-xs text-ink-muted italic whitespace-pre-wrap"
+                          >
+                            {act.summary}
+                          </div>
+                        );
+                      }
+                      return (
+                        <div key={act.seq} className="bg-surface border border-line rounded-xl p-3.5 space-y-1.5">
+                          <div className="text-[11px] text-ink-muted flex justify-between">
+                            <span>
+                              {act.worker || 'mainagent'} · #{act.seq}
+                            </span>
+                            <span>{act.ts ? new Date(act.ts).toLocaleTimeString() : ''}</span>
+                          </div>
+                          <MarkdownContent content={act.detail || act.summary || ''} />
+                        </div>
+                      );
+                    })
+                  )}
+                  <div ref={streamEndRef} />
+                </div>
+
+                {/* Inline Broadcast Result Receipt Banner */}
+                {broadcastResults && (
+                  <div className="mx-4 mb-2 border border-line bg-surface rounded-xl overflow-hidden text-xs shrink-0">
+                    <div className="px-3 py-2 border-b border-line bg-subtle/50 flex items-center justify-between">
+                      <span className="font-semibold text-ink">
+                        群发执行回执（{broadcastResults.filter((r) => r.ok).length}/{broadcastResults.length} 成功）
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setBroadcastResults(null)}
+                        className="text-ink-muted hover:text-ink inline-flex items-center gap-1"
+                      >
+                        <X className="w-3.5 h-3.5" /> 收起
+                      </button>
+                    </div>
+                    <div className="max-h-36 overflow-y-auto divide-y divide-line">
+                      {broadcastResults.map((r, i) => (
+                        <div key={i} className="px-3 py-2 flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="font-medium text-ink">
+                              {r.node_name} · #{r.task_id}
+                            </div>
+                            {r.error ? (
+                              <div className="text-rose-500 text-[11px]">{r.error}</div>
+                            ) : (
+                              <div className="text-ink-secondary text-[11px] line-clamp-2 whitespace-pre-wrap">
+                                {r.reply || '已送达主 Agent 队列'}
+                              </div>
+                            )}
+                          </div>
+                          <StatusBadge status={r.ok ? 'success' : 'failed'} label={r.ok ? '成功' : '失败'} />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Persistent Unified Bottom Composer */}
+                <div className="px-4 py-3 border-t border-line bg-surface space-y-2 shrink-0 text-xs">
+                  {broadcastMode ? (
+                    <>
+                      {/* Multi-Target Broadcast Target Strip */}
+                      <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="font-semibold text-emerald-700 dark:text-emerald-300 inline-flex items-center gap-1 shrink-0">
+                            <Megaphone className="w-3.5 h-3.5" /> 群发模式 · 已勾选 {checkedList.length} 个主 Agent
+                          </span>
+                          {checkedList.slice(0, 6).map((t) => (
+                            <span
+                              key={`${t.nodeId}:${t.taskId}`}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface border border-line text-[11px] text-ink"
+                            >
+                              {t.label}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCheckedTargets((prev) => {
+                                    const next = { ...prev };
+                                    delete next[`${t.nodeId}:${t.taskId}`];
+                                    return next;
+                                  })
+                                }
+                              >
+                                <X className="w-3 h-3 text-ink-muted hover:text-ink" />
+                              </button>
+                            </span>
+                          ))}
+                          {checkedList.length > 6 && (
+                            <span className="text-[11px] text-ink-muted">+{checkedList.length - 6} 项</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setChatText(DEFAULT_REPORT_PROMPT);
+                              composerRef.current?.focus();
+                            }}
+                            className="text-brand-fg hover:underline"
+                          >
+                            填入汇总指令
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCheckedTargets({})}
+                            className="text-ink-muted hover:text-ink"
+                          >
+                            清空勾选
+                          </button>
+                        </div>
+                      </div>
+
+                      {broadcastAttachments.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {broadcastAttachments.map((att) => (
+                            <span
+                              key={att.id}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-[11px]"
+                            >
+                              <Paperclip className="w-3 h-3" /> {att.original_name} ({formatBytes(att.size_bytes)})
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setBroadcastAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                                }
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex items-end gap-2">
+                        <input
+                          ref={broadcastFileRef}
+                          type="file"
+                          multiple
+                          className="hidden"
+                          onChange={(e) => void handleUploadBroadcastFiles(e.target.files)}
+                        />
+                        <button
+                          type="button"
+                          disabled={uploadingChat}
+                          onClick={() => broadcastFileRef.current?.click()}
+                          className={`h-9 px-3 flex items-center ${BTN_SECONDARY}`}
+                          title="上传群发公共附件"
+                        >
+                          <Paperclip className={`w-4 h-4 ${uploadingChat ? 'animate-pulse' : ''}`} />
+                        </button>
+                        <textarea
+                          ref={composerRef}
+                          rows={2}
+                          value={chatText}
+                          onChange={(e) => setChatText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleSendBroadcast();
+                            }
+                          }}
+                          placeholder={`向已勾选的 ${checkedList.length} 个任务主 Agent 并发群发指令（Ctrl + Enter 发送）...`}
+                          className={`${TEXTAREA_CLS} text-xs resize-none min-h-[38px]`}
+                        />
+                        <button
+                          type="button"
+                          disabled={broadcastSending || (!chatText.trim() && broadcastAttachments.length === 0)}
+                          onClick={() => void handleSendBroadcast()}
+                          className={`h-9 px-4 text-xs flex items-center gap-1.5 whitespace-nowrap ${BTN_ACCENT}`}
+                        >
+                          <Megaphone className="w-3.5 h-3.5" />
+                          {broadcastSending ? '群发中...' : `并发群发 (${checkedList.length})`}
+                        </button>
+                      </div>
+                    </>
+                  ) : activeSession.kind === 'main' && histSource === 'live' ? (
+                    <>
+                      {chatAttachments.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {chatAttachments.map((att, i) => (
+                            <span
+                              key={i}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-[11px]"
+                            >
+                              <Paperclip className="w-3 h-3" /> {att.name}
+                              <button
+                                type="button"
+                                onClick={() => setChatAttachments((prev) => prev.filter((_, idx) => idx !== i))}
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex items-end gap-2">
+                        <input
+                          ref={chatFileRef}
+                          type="file"
+                          multiple
+                          className="hidden"
+                          onChange={(e) => void handleUploadChatFiles(e.target.files)}
+                        />
+                        <button
+                          type="button"
+                          disabled={uploadingChat}
+                          onClick={() => chatFileRef.current?.click()}
+                          className={`h-9 px-3 flex items-center ${BTN_SECONDARY}`}
+                          title="上传附件到当前任务"
+                        >
+                          <Paperclip className={`w-4 h-4 ${uploadingChat ? 'animate-pulse' : ''}`} />
+                        </button>
+                        <textarea
+                          ref={composerRef}
+                          rows={2}
+                          value={chatText}
+                          onChange={(e) => setChatText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleSendSingleChat();
+                            }
+                          }}
+                          placeholder={`给 ${activeNodeName} · #${activeTask.taskId} 主 Agent 发消息（Ctrl + Enter 发送）...`}
+                          className={`${TEXTAREA_CLS} text-xs resize-none min-h-[38px]`}
+                        />
+                        {chatRunning && (
+                          <button
+                            type="button"
+                            onClick={() => void handleStopChat()}
+                            className="h-9 px-3 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-500 text-xs flex items-center gap-1 whitespace-nowrap"
+                          >
+                            <Square className="w-3.5 h-3.5" /> 停止
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={sendingChat || (!chatText.trim() && chatAttachments.length === 0)}
+                          onClick={() => void handleSendSingleChat()}
+                          className={`h-9 px-4 text-xs flex items-center gap-1.5 whitespace-nowrap ${BTN_PRIMARY}`}
+                        >
+                          <Send className="w-3.5 h-3.5" /> 发送
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2 py-1 text-xs text-ink-muted">
+                      <span>
+                        当前正在查看只读历史 / 子通道视图（左侧勾选复选框可随时开启多任务群发）
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDataSource('auto');
+                          setActiveSession({ kind: 'main' });
+                        }}
+                        className={`px-3 py-1.5 ${BTN_PRIMARY}`}
+                      >
+                        切回主 Agent 实时对话
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 2: Important Highlights Aggregation */}
       {tab === 'highlights' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -676,14 +1374,14 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               仅显示包含结构化 Markdown 表格的汇总成果
             </label>
             <span className="text-ink-muted">
-              当前展示 {filteredHighlights.length} 条高价值主 Agent 成果结论（点击右上角「收集」即可实时同步）
+              当前展示 {filteredHighlights.length} 条主 Agent 汇总成果
             </span>
           </div>
 
           {filteredHighlights.length === 0 ? (
             <div className="bg-surface border border-dashed border-line rounded-xl py-16 px-6 text-center space-y-2 text-xs text-ink-muted">
               <div className="text-sm font-medium text-ink">暂无已聚合战果数据</div>
-              <div>可点击右上角「收集全集群战果与会话」同步各节点数据。</div>
+              <div>可点击右上角「收集全集群会话」同步各节点数据。</div>
             </div>
           ) : (
             <div className="space-y-4">
@@ -711,12 +1409,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                       <CopyButton text={hl.content} label="复制 MD" />
                       <button
                         type="button"
-                        onClick={() =>
-                          setDrawerTask({ nodeId: hl.node_id, taskId: hl.task_id, taskName: hl.task_name })
-                        }
+                        onClick={() => {
+                          setActiveTask({ nodeId: hl.node_id, taskId: hl.task_id, taskName: hl.task_name });
+                          setTab('chat');
+                        }}
                         className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
                       >
-                        <MessageSquare className="w-3.5 h-3.5" /> 对话抽屉
+                        <MessageSquare className="w-3.5 h-3.5" /> 打开会话
                       </button>
                       <button
                         type="button"
@@ -735,7 +1434,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
             </div>
           )}
 
-          {/* Exploration Board Milestones Strip */}
           {intel && intel.milestones.length > 0 && (
             <div className="bg-surface border border-line rounded-xl p-4 space-y-3">
               <div className="text-xs font-semibold text-ink">
@@ -766,7 +1464,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         </div>
       )}
 
-      {/* Tab 2: Deduplicated Credentials & Keys Pool */}
+      {/* Tab 3: Deduplicated Credentials & Keys Pool */}
       {tab === 'credentials' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -779,9 +1477,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                 {revealSecrets ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                 {revealSecrets ? '脱敏隐藏 Secret' : '显示明文 Secret'}
               </button>
-              <span className="text-ink-muted">
-                合并去重了 ARTEX 远端测试账号凭据与对话中提取的 API Keys / Tokens（共 {filteredCreds.length} 条）
-              </span>
+              <span className="text-ink-muted">共 {filteredCreds.length} 条去重凭据</span>
             </div>
 
             <div className="flex items-center gap-2">
@@ -811,11 +1507,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               <table className="w-full text-xs text-left">
                 <thead className="bg-subtle text-ink-muted border-b border-line">
                   <tr>
-                    <th className="p-3">类别 / 标签</th>
-                    <th className="p-3">域名 / 用户名</th>
-                    <th className="p-3">Secret / API Key</th>
-                    <th className="p-3">来源节点任务</th>
-                    <th className="p-3">备注</th>
+                    <th className="p-3 whitespace-nowrap">类别 / 标签</th>
+                    <th className="p-3 whitespace-nowrap">域名 / 用户名</th>
+                    <th className="p-3 whitespace-nowrap">Secret / API Key</th>
+                    <th className="p-3 whitespace-nowrap">来源节点任务</th>
+                    <th className="p-3 whitespace-nowrap">备注</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
@@ -845,7 +1541,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                               type="button"
                               onClick={() => jumpNativeTaskPanel(src.node_id, src.task_id)}
                               className="px-2 py-0.5 rounded bg-brand-soft text-brand-fg hover:underline"
-                              title="点击进入该节点原生 ARTEX 面板"
                             >
                               {src.node_name} #{src.task_id}
                             </button>
@@ -859,179 +1554,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     <tr>
                       <td colSpan={5} className="p-12 text-center text-ink-muted">
                         <KeyRound className="w-7 h-7 mx-auto mb-2 opacity-50" />
-                        暂无提取到的账号凭据或 API Key；点击「收集全集群战果与会话」或先让主 Agent 汇报战果后自动汇聚。
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Tab 3: Compact Node Sessions Table + Quick Chat Drawer + Broadcast */}
-      {tab === 'sessions' && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="w-36 shrink-0">
-                <select
-                  value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value)}
-                  className={`${SELECT_CLS} h-8 text-xs`}
-                >
-                  <option value="">全部任务状态</option>
-                  <option value="running">运行中</option>
-                  <option value="paused">已暂停</option>
-                  <option value="completed">已完成</option>
-                </select>
-              </div>
-              <label className="inline-flex items-center gap-1.5 text-ink-muted cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={includeWorkersOnArchive}
-                  onChange={(e) => setIncludeWorkersOnArchive(e.target.checked)}
-                />
-                批量归档含 Workers
-              </label>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={archiving || checkedList.length === 0}
-                onClick={() =>
-                  void handleArchiveTargets(
-                    checkedList.map((c) => ({ node_id: c.nodeId, task_id: c.taskId })),
-                  )
-                }
-                className={`px-3 py-1.5 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
-              >
-                <Archive className="w-3.5 h-3.5" />
-                {archiving ? '归档中...' : `批量归档已选 (${checkedList.length})`}
-              </button>
-              <button
-                type="button"
-                disabled={checkedList.length === 0}
-                onClick={openCustomBroadcast}
-                className={`px-3.5 py-1.5 inline-flex items-center gap-1.5 ${BTN_ACCENT}`}
-              >
-                <Megaphone className="w-3.5 h-3.5" /> 批量广播指令 ({checkedList.length})
-              </button>
-            </div>
-          </div>
-
-          <div className="bg-surface border border-line rounded-xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead className="bg-subtle text-ink-muted border-b border-line">
-                  <tr>
-                    <th className="p-3 w-10">
-                      <input
-                        type="checkbox"
-                        checked={filteredSessions.length > 0 && checkedList.length === filteredSessions.length}
-                        onChange={(e) => {
-                          if (e.target.checked) {
-                            const next: typeof checkedTargets = {};
-                            for (const s of filteredSessions) {
-                              next[`${s.node_id}:${s.task_id}`] = {
-                                nodeId: s.node_id,
-                                taskId: s.task_id,
-                                label: `${s.node_name} #${s.task_id}`,
-                              };
-                            }
-                            setCheckedTargets(next);
-                          } else {
-                            setCheckedTargets({});
-                          }
-                        }}
-                      />
-                    </th>
-                    <th className="p-3">节点 / 任务</th>
-                    <th className="p-3">状态</th>
-                    <th className="p-3">Workers (活/总)</th>
-                    <th className="p-3">Token (入 / 出)</th>
-                    <th className="p-3">最新动态摘要</th>
-                    <th className="p-3 text-right">操作</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {filteredSessions.map((s) => {
-                    const key = `${s.node_id}:${s.task_id}`;
-                    return (
-                      <tr key={key} className="hover:bg-subtle/50">
-                        <td className="p-3">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(checkedTargets[key])}
-                            onChange={(e) => {
-                              const checked = e.target.checked;
-                              setCheckedTargets((prev) => {
-                                const next = { ...prev };
-                                if (checked) {
-                                  next[key] = {
-                                    nodeId: s.node_id,
-                                    taskId: s.task_id,
-                                    label: `${s.node_name} #${s.task_id}`,
-                                  };
-                                } else {
-                                  delete next[key];
-                                }
-                                return next;
-                              });
-                            }}
-                          />
-                        </td>
-                        <td className="p-3">
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-semibold text-brand-fg">{s.node_name}</span>
-                            <span className="font-mono text-ink-muted">#{s.task_id}</span>
-                          </div>
-                          <div className="font-medium text-ink truncate max-w-[220px]">{s.task_name}</div>
-                        </td>
-                        <td className="p-3">
-                          <StatusBadge status={s.task_status || 'unknown'} />
-                        </td>
-                        <td className="p-3 tabular-nums text-ink-secondary">
-                          {s.active_worker_count} / {s.worker_count}
-                          {s.archived_count > 0 && (
-                            <span className="ml-1.5 text-[10px] text-emerald-600 dark:text-emerald-400">
-                              (已归档 {s.archived_count})
-                            </span>
-                          )}
-                        </td>
-                        <td className="p-3 font-mono tabular-nums text-ink-secondary">
-                          {fmtTokens(s.input_tokens)} / {fmtTokens(s.output_tokens)}
-                        </td>
-                        <td className="p-3 text-ink-muted max-w-sm truncate">
-                          {s.last_activity_summary || '-'}
-                        </td>
-                        <td className="p-3 text-right whitespace-nowrap space-x-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDrawerTask({ nodeId: s.node_id, taskId: s.task_id, taskName: s.task_name })
-                            }
-                            className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                          >
-                            <MessageSquare className="w-3.5 h-3.5" /> 对话抽屉
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => jumpNativeTaskPanel(s.node_id, s.task_id)}
-                            className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_PRIMARY}`}
-                          >
-                            <ExternalLink className="w-3.5 h-3.5" /> 进入子面板
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {filteredSessions.length === 0 && (
-                    <tr>
-                      <td colSpan={7} className="p-12 text-center text-ink-muted">
-                        暂无已收集的会话记录，点击顶部「收集全集群战果与会话」同步各节点。
+                        暂无提取到的账号凭据或 API Key。
                       </td>
                     </tr>
                   )}
@@ -1054,7 +1577,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void handleArchiveSearch();
                 }}
-                placeholder="跨全集群检索已归档对话、Key、漏洞结论或 Bash 工具输出..."
+                placeholder="跨全集群检索已归档对话、Key、漏洞结论或工具输出..."
                 className={`${INPUT_CLS} pl-9 text-xs`}
               />
             </div>
@@ -1095,11 +1618,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         type="button"
                         onClick={() => {
                           setDataSource('archive');
-                          setDrawerTask({ nodeId: item.node_id, taskId: item.task_id });
+                          setActiveTask({ nodeId: item.node_id, taskId: item.task_id });
+                          setTab('chat');
                         }}
                         className="text-brand-fg hover:underline"
                       >
-                        在抽屉查看
+                        在会话台查看
                       </button>
                       <button
                         type="button"
@@ -1122,418 +1646,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           )}
         </div>
       )}
-
-      {/* Spacious Quick Chat Drawer (replaces cramped 4-pane sidebars!) */}
-      <Drawer
-        open={Boolean(drawerTask)}
-        onClose={() => setDrawerTask(null)}
-        title={drawerTask ? `节点对话抽屉 · ${nodeMap.get(drawerTask.nodeId)?.name || drawerTask.nodeId} (#${drawerTask.taskId})` : ''}
-        subtitle={drawerTask?.taskName || '实时双向对话 & 历史工具流（如需完整探索图谱或旁路提问，可点右侧免密直达原生 ARTEX）'}
-        maxWidth="max-w-4xl"
-        headerExtra={
-          drawerTask ? (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => jumpNativeTaskPanel(drawerTask.nodeId, drawerTask.taskId)}
-                className={`px-2.5 py-1 text-xs inline-flex items-center gap-1 ${BTN_PRIMARY}`}
-              >
-                <ExternalLink className="w-3.5 h-3.5" /> 进入原生会话
-              </button>
-              <a
-                href={withTokenQuery(
-                  `/api/sessions/archive/export?node_id=${encodeURIComponent(drawerTask.nodeId)}&task_id=${encodeURIComponent(drawerTask.taskId)}&format=md`,
-                )}
-                className={`px-2.5 py-1 text-xs inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-              >
-                <Download className="w-3.5 h-3.5" /> 导出 MD
-              </a>
-            </div>
-          ) : undefined
-        }
-      >
-        {drawerTask && (
-          <div className="flex flex-col h-[calc(100vh-140px)] min-h-[420px]">
-            {/* Sub-session selector bar */}
-            <div className="pb-3 border-b border-line flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(mainSegments.length > 0 ? mainSegments : [{ seq: currentMainSeg || 1, created_at: '' }]).map(
-                  (seg) => {
-                    const active =
-                      activeSession.kind === 'main' &&
-                      (activeSession.seg === undefined || activeSession.seg === seg.seq);
-                    return (
-                      <button
-                        key={seg.seq}
-                        type="button"
-                        onClick={() => setActiveSession({ kind: 'main', seg: seg.seq })}
-                        className={`px-2.5 py-1 rounded-md border transition-colors ${
-                          active ? 'bg-primary text-primary-ink border-primary' : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                        }`}
-                      >
-                        主 Agent #{seg.seq}
-                      </button>
-                    );
-                  },
-                )}
-                <button
-                  type="button"
-                  onClick={() => void handleNewMainSegment()}
-                  disabled={Boolean(dirError)}
-                  className={`px-2 py-1 text-xs inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                >
-                  <Plus className="w-3 h-3" /> 新段
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveSession({ kind: 'plan' })}
-                  className={`px-2.5 py-1 rounded-md border ${
-                    activeSession.kind === 'plan'
-                      ? 'bg-primary text-primary-ink border-primary'
-                      : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                  }`}
-                >
-                  Planner
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveSession({ kind: 'audit' })}
-                  className={`px-2.5 py-1 rounded-md border ${
-                    activeSession.kind === 'audit'
-                      ? 'bg-primary text-primary-ink border-primary'
-                      : 'bg-subtle border-line text-ink-secondary hover:text-ink'
-                  }`}
-                >
-                  系统审计
-                </button>
-                {intents.length > 0 && (
-                  <div className="w-44 shrink-0">
-                    <select
-                      value={activeSession.kind === 'intent' ? activeSession.intentId : ''}
-                      onChange={(e) => {
-                        const iid = e.target.value;
-                        if (!iid) {
-                          setActiveSession({ kind: 'main' });
-                          return;
-                        }
-                        const hit = intents.find((it) => String(it.id) === iid);
-                        setActiveSession({
-                          kind: 'intent',
-                          intentId: iid,
-                          title: String(hit?.title || hit?.description || `Worker #${iid}`),
-                        });
-                      }}
-                      className={`${SELECT_CLS} h-7 text-xs px-2`}
-                    >
-                      <option value="">切换 Worker ({intents.length})...</option>
-                      {intents.map((it) => (
-                        <option key={String(it.id)} value={String(it.id)}>
-                          #{String(it.id)} {String(it.title || it.description || '')}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-                {dirLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin text-ink-muted" />}
-              </div>
-
-              <div className="flex items-center gap-2">
-                {hasMore && (
-                  <button
-                    type="button"
-                    disabled={histLoading}
-                    onClick={() => void loadHistory(earliestCursor, true)}
-                    className="text-brand-fg hover:underline"
-                  >
-                    ↑ 更早历史
-                  </button>
-                )}
-                <div className="w-48 shrink-0">
-                  <select
-                    value={dataSource}
-                    onChange={(e) => setDataSource(e.target.value as 'auto' | 'archive')}
-                    className={`${SELECT_CLS} h-7 text-xs px-2`}
-                  >
-                    <option value="auto">实时直连 (离线自动归档)</option>
-                    <option value="archive">只读本地归档</option>
-                  </select>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setLiveStreamEnabled((v) => !v)}
-                  className={`px-2 py-1 rounded border text-[11px] ${
-                    liveStreamEnabled
-                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
-                      : 'bg-subtle border-line text-ink-muted'
-                  }`}
-                >
-                  {liveStreamEnabled ? '● 实时' : '已暂停'}
-                </button>
-              </div>
-            </div>
-
-            {/* Stream Body */}
-            <div className="flex-1 overflow-y-auto py-4 space-y-3 pr-1">
-              {histLoading && drawerActivities.length === 0 ? (
-                <div className="py-12 text-center text-xs text-ink-muted">正在加载会话记录...</div>
-              ) : drawerActivities.length === 0 ? (
-                <div className="py-12 text-center text-xs text-ink-muted border border-dashed border-line rounded-xl">
-                  暂无会话记录。
-                </div>
-              ) : (
-                drawerActivities.map((act) => {
-                  if (act.kind === 'usage') return null;
-                  if (act.kind === 'user') {
-                    return (
-                      <div key={act.seq} className="flex justify-end">
-                        <div className="max-w-[80%] rounded-xl bg-primary text-primary-ink px-4 py-2.5 text-xs">
-                          <div className="whitespace-pre-wrap break-words">{act.summary || act.detail}</div>
-                        </div>
-                      </div>
-                    );
-                  }
-                  if (act.kind === 'tool_use' || act.kind === 'tool_result') {
-                    const exp = expandedTools[act.seq];
-                    return (
-                      <div key={act.seq} className="border border-line rounded-lg bg-subtle/40 overflow-hidden">
-                        <button
-                          type="button"
-                          onClick={() => void toggleToolDetail(act)}
-                          className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-xs hover:bg-subtle"
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            {exp?.open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                            <Terminal className="w-3.5 h-3.5 text-brand-fg shrink-0" />
-                            <span className="font-mono font-semibold text-ink shrink-0">{act.tool || act.kind}</span>
-                            <span className="font-mono text-ink-secondary truncate">{act.summary}</span>
-                          </div>
-                          <span className={`font-mono ${act.is_error ? 'text-rose-500' : 'text-emerald-500'}`}>
-                            {act.is_error ? '✗' : '✓'}
-                          </span>
-                        </button>
-                        {exp?.open && (
-                          <pre className="border-t border-line bg-terminal text-terminal-ink p-3 text-xs font-mono whitespace-pre-wrap break-all max-h-64 overflow-y-auto">
-                            {exp.loading ? '正在加载详情...' : exp.detail || act.detail || act.summary}
-                          </pre>
-                        )}
-                      </div>
-                    );
-                  }
-                  if (['llm_switch', 'llm_failover', 'intercept_request'].includes(act.kind)) {
-                    return (
-                      <div key={act.seq} className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs flex items-center gap-2">
-                        <Cpu className="w-3.5 h-3.5 shrink-0" />
-                        <span className="font-medium">[{act.kind}]</span>
-                        <span className="truncate">{act.summary}</span>
-                      </div>
-                    );
-                  }
-                  if (act.kind === 'thinking') {
-                    return (
-                      <div key={act.seq} className="border-l-2 border-line-strong pl-3 text-xs text-ink-muted italic whitespace-pre-wrap">
-                        {act.summary}
-                      </div>
-                    );
-                  }
-                  return (
-                    <div key={act.seq} className="bg-surface border border-line rounded-xl p-3.5 space-y-1.5">
-                      <div className="text-[11px] text-ink-muted flex justify-between">
-                        <span>{act.worker || 'mainagent'} · #{act.seq}</span>
-                        <span>{act.ts ? new Date(act.ts).toLocaleTimeString() : ''}</span>
-                      </div>
-                      <MarkdownContent content={act.detail || act.summary || ''} />
-                    </div>
-                  );
-                })
-              )}
-              <div ref={streamEndRef} />
-            </div>
-
-            {/* Composer */}
-            {activeSession.kind === 'main' && histSource === 'live' && (
-              <div className="pt-3 border-t border-line space-y-2 shrink-0">
-                {chatAttachments.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {chatAttachments.map((att, i) => (
-                      <span key={i} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-[11px]">
-                        <Paperclip className="w-3 h-3" /> {att.name}
-                        <button type="button" onClick={() => setChatAttachments((prev) => prev.filter((_, idx) => idx !== i))}>
-                          <X className="w-3 h-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-                <div className="flex items-end gap-2">
-                  <input
-                    ref={chatFileRef}
-                    type="file"
-                    multiple
-                    className="hidden"
-                    onChange={(e) => void handleUploadChatFiles(e.target.files)}
-                  />
-                  <button
-                    type="button"
-                    disabled={uploadingChat}
-                    onClick={() => chatFileRef.current?.click()}
-                    className={`h-9 px-3 flex items-center ${BTN_SECONDARY}`}
-                  >
-                    <Paperclip className={`w-4 h-4 ${uploadingChat ? 'animate-pulse' : ''}`} />
-                  </button>
-                  <textarea
-                    rows={2}
-                    value={chatText}
-                    onChange={(e) => setChatText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                        e.preventDefault();
-                        void handleSendChat();
-                      }
-                    }}
-                    placeholder="直接给该节点主 Agent 发指令（Ctrl + Enter 发送）..."
-                    className={`${TEXTAREA_CLS} text-xs resize-none min-h-[38px]`}
-                  />
-                  {chatRunning && (
-                    <button
-                      type="button"
-                      onClick={() => void handleStopChat()}
-                      className="h-9 px-3 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-500 text-xs flex items-center gap-1"
-                    >
-                      <Square className="w-3.5 h-3.5" /> 停止
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={sendingChat || (!chatText.trim() && chatAttachments.length === 0)}
-                    onClick={() => void handleSendChat()}
-                    className={`h-9 px-4 text-xs flex items-center gap-1.5 ${BTN_PRIMARY}`}
-                  >
-                    <Send className="w-3.5 h-3.5" /> 发送
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </Drawer>
-
-      {/* Broadcast / One-Click Outcome Summary Modal */}
-      <Modal
-        open={Boolean(broadcastModal)}
-        onClose={() => setBroadcastModal(null)}
-        title="向多个节点主 Agent 并发广播指令"
-        subtitle={broadcastModal ? `共选定 ${broadcastModal.targets.length} 个任务主 Agent；回复汇总后将自动入库到「重要战果聚合」` : ''}
-        maxWidth="max-w-2xl"
-      >
-        {broadcastModal && (
-          <div className="space-y-4 text-xs">
-            <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto p-2 rounded-lg bg-subtle border border-line">
-              {broadcastModal.targets.map((t) => (
-                <span key={`${t.nodeId}:${t.taskId}`} className="px-2 py-0.5 rounded bg-surface border border-line text-ink">
-                  {t.label}
-                </span>
-              ))}
-            </div>
-
-            <textarea
-              rows={4}
-              value={broadcastModal.message}
-              onChange={(e) =>
-                setBroadcastModal((prev) => (prev ? { ...prev, message: e.target.value } : null))
-              }
-              placeholder="输入广播指令..."
-              className={TEXTAREA_CLS}
-            />
-
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                ref={broadcastFileRef}
-                type="file"
-                multiple
-                className="hidden"
-                onChange={async (e) => {
-                  const files = e.target.files;
-                  if (!files || files.length === 0) return;
-                  try {
-                    const added: TemplateAttachmentRecord[] = [];
-                    for (const f of Array.from(files)) {
-                      const res = await apiUploadRawFile<{ attachment: TemplateAttachmentRecord }>(
-                        '/api/attachments/upload',
-                        f,
-                      );
-                      added.push(res.attachment);
-                    }
-                    setBroadcastModal((prev) =>
-                      prev ? { ...prev, attachments: [...prev.attachments, ...added] } : null,
-                    );
-                  } catch (err) {
-                    notify('error', err instanceof Error ? err.message : String(err));
-                  } finally {
-                    e.target.value = '';
-                  }
-                }}
-              />
-              <button
-                type="button"
-                onClick={() => broadcastFileRef.current?.click()}
-                className={`px-3 py-1.5 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
-              >
-                <Paperclip className="w-3.5 h-3.5" /> 附带公共文件
-              </button>
-              {broadcastModal.attachments.map((a) => (
-                <span key={a.id} className="inline-flex items-center gap-1 px-2 py-1 rounded bg-subtle border border-line">
-                  {a.original_name} ({formatBytes(a.size_bytes)})
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setBroadcastModal((prev) =>
-                        prev ? { ...prev, attachments: prev.attachments.filter((x) => x.id !== a.id) } : null,
-                      )
-                    }
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </span>
-              ))}
-            </div>
-
-            {broadcastModal.results && (
-              <div className="max-h-60 overflow-y-auto border border-line rounded-lg divide-y divide-line">
-                {broadcastModal.results.map((r, i) => (
-                  <div key={i} className="p-2.5 space-y-1">
-                    <div className="flex items-center justify-between">
-                      <span className="font-medium text-ink">
-                        {r.node_name} · #{r.task_id}
-                      </span>
-                      <StatusBadge status={r.ok ? 'success' : 'failed'} label={r.ok ? '已汇总' : '失败'} />
-                    </div>
-                    {r.error ? (
-                      <div className="text-rose-500">{r.error}</div>
-                    ) : (
-                      <div className="text-ink-secondary line-clamp-4 whitespace-pre-wrap">{r.reply || '(已送达)'}</div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2 pt-2 border-t border-line">
-              <button type="button" onClick={() => setBroadcastModal(null)} className={`px-4 py-2 ${BTN_SECONDARY}`}>
-                关闭
-              </button>
-              <button
-                type="button"
-                disabled={broadcastModal.sending}
-                onClick={() => void handleBroadcastExecute()}
-                className={`px-4 py-2 flex items-center gap-1.5 ${BTN_ACCENT}`}
-              >
-                <Megaphone className="w-3.5 h-3.5" />
-                {broadcastModal.sending ? '并发执行中...' : '立即并发广播'}
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
     </div>
   );
 };

@@ -30,6 +30,9 @@ import type {
   OsInfo,
   ScopeKindMode,
   SessionIndexRecord,
+  Sub2ApiConfigPatch,
+  Sub2ApiConfigPublic,
+  Sub2ApiSecrets,
   TaskCredentialInput,
   TaskReportRecord,
   TaskTemplateInput,
@@ -666,6 +669,28 @@ export class FleetDB {
     return Number(info.changes) > 0;
   }
 
+  upsertLLMTemplateByName(input: LLMTemplateInput): { template: LLMTemplatePublic; action: 'created' | 'updated' } {
+    const name = input.name.trim();
+    const existing = this.db.prepare('SELECT id FROM llm_templates WHERE name = ? LIMIT 1').get(name) as Row | undefined;
+    if (existing) {
+      const updated = this.updateLLMTemplate(String(existing.id), {
+        name,
+        format: input.format,
+        base_url: input.base_url,
+        proxy: input.proxy,
+        model: input.model,
+        api_key: input.api_key ? input.api_key : undefined,
+        is_default: input.is_default,
+        priority: input.priority,
+        streaming: input.streaming,
+        context_window_k: input.context_window_k,
+        max_tokens: input.max_tokens,
+      });
+      if (updated) return { template: updated, action: 'updated' };
+    }
+    return { template: this.createLLMTemplate(input), action: 'created' };
+  }
+
   createJob(
     kind: JobKind,
     params: Record<string, unknown>,
@@ -1011,6 +1036,76 @@ export class FleetDB {
     }
 
     return this.getFleetSettings();
+  }
+
+  getSub2ApiSecrets(): Sub2ApiSecrets {
+    const rows = this.db
+      .prepare(
+        `SELECT key, value FROM settings WHERE key IN (
+          'sub2api_base_url',
+          'sub2api_email',
+          'sub2api_enabled',
+          'sub2api_admin_key_enc',
+          'sub2api_password_enc',
+          'sub2api_client_key_enc'
+        )`,
+      )
+      .all() as Array<{ key: string; value: string }>;
+    const map = new Map(rows.map((r) => [r.key, r.value]));
+    return {
+      base_url: map.get('sub2api_base_url') || '',
+      email: map.get('sub2api_email') || '',
+      enabled: map.get('sub2api_enabled') !== 'false',
+      admin_api_key: this.dec(map.get('sub2api_admin_key_enc') || ''),
+      password: this.dec(map.get('sub2api_password_enc') || ''),
+      client_api_key: this.dec(map.get('sub2api_client_key_enc') || ''),
+    };
+  }
+
+  getSub2ApiConfig(): Sub2ApiConfigPublic {
+    const secrets = this.getSub2ApiSecrets();
+    return {
+      base_url: secrets.base_url,
+      email: secrets.email,
+      enabled: secrets.enabled,
+      has_admin_api_key: secrets.admin_api_key !== '',
+      admin_api_key_hint: maskSecret(secrets.admin_api_key),
+      has_password: secrets.password !== '',
+      has_client_api_key: secrets.client_api_key !== '',
+      client_api_key_hint: maskSecret(secrets.client_api_key),
+    };
+  }
+
+  saveSub2ApiConfig(patch: Sub2ApiConfigPatch): Sub2ApiConfigPublic {
+    const current = this.getSub2ApiSecrets();
+    const ts = nowIso();
+    const stmt = this.db.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    );
+
+    const nextBaseUrl = patch.base_url !== undefined ? patch.base_url.trim().replace(/\/+$/, '') : current.base_url;
+    const nextEmail = patch.email !== undefined ? patch.email.trim() : current.email;
+    const nextEnabled = patch.enabled !== undefined ? Boolean(patch.enabled) : current.enabled;
+
+    stmt.run('sub2api_base_url', nextBaseUrl, ts);
+    stmt.run('sub2api_email', nextEmail, ts);
+    stmt.run('sub2api_enabled', nextEnabled ? 'true' : 'false', ts);
+
+    if (patch.admin_api_key !== undefined) {
+      const v = patch.admin_api_key.trim();
+      stmt.run('sub2api_admin_key_enc', v ? this.enc(v) : '', ts);
+    }
+    if (patch.password !== undefined) {
+      const v = patch.password;
+      stmt.run('sub2api_password_enc', v ? this.enc(v) : '', ts);
+    }
+    if (patch.client_api_key !== undefined) {
+      const v = patch.client_api_key.trim();
+      stmt.run('sub2api_client_key_enc', v ? this.enc(v) : '', ts);
+    }
+
+    return this.getSub2ApiConfig();
   }
 
   addDispatchRecord(record: Omit<DispatchRecord, 'id' | 'created_at'>): DispatchRecord {

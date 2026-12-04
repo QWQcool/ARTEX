@@ -49,6 +49,7 @@ const FLEET_EXCLUSIVE_API_PREFIXES = [
   '/api/attachments',
   '/api/sessions',
   '/api/reports',
+  '/api/sub2api',
 ] as const;
 
 const ARTEX_SUBPANEL_PREFIXES = [

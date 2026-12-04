@@ -412,7 +412,7 @@ export const App: React.FC = () => {
     {
       section: '战果与监控',
       items: [
-        { id: 'sessions', label: '战果与会话', icon: MessageSquare },
+        { id: 'sessions', label: 'Agent 会话', icon: MessageSquare },
         { id: 'reports', label: '报告中心', icon: FileSpreadsheet },
         { id: 'command', label: '审批与监控', icon: ShieldCheck, badge: pendingCount },
         { id: 'cluster', label: '数据汇总', icon: Database },

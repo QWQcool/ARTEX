@@ -537,6 +537,148 @@ export interface DeployParams {
   skills_dir?: string;
 }
 
+export interface Sub2ApiConfigPublic {
+  base_url: string;
+  email: string;
+  enabled: boolean;
+  has_admin_api_key: boolean;
+  admin_api_key_hint: string;
+  has_password: boolean;
+  has_client_api_key: boolean;
+  client_api_key_hint: string;
+}
+
+export interface Sub2ApiConfigPatch {
+  base_url?: string;
+  email?: string;
+  enabled?: boolean;
+  admin_api_key?: string;
+  password?: string;
+  client_api_key?: string;
+}
+
+export interface Sub2ApiSecrets {
+  base_url: string;
+  email: string;
+  enabled: boolean;
+  admin_api_key: string;
+  password: string;
+  client_api_key: string;
+}
+
+export interface Sub2ApiProfile {
+  id: number | string;
+  email: string;
+  username: string;
+  role: string;
+  balance: number;
+  frozen_balance: number;
+  concurrency: number;
+  status: string;
+  total_recharged: number;
+}
+
+export interface Sub2ApiGroup {
+  id: number;
+  name: string;
+  description: string;
+  platform: string;
+  rate_multiplier: number;
+  is_exclusive: boolean;
+  status: string;
+  subscription_type: string;
+  daily_limit_usd: number | null;
+  weekly_limit_usd: number | null;
+  monthly_limit_usd: number | null;
+}
+
+export interface Sub2ApiApiKeyPublic {
+  id: string;
+  name: string;
+  key_hint: string;
+  has_key: boolean;
+  group_id: number | null;
+  group_name: string;
+  platform: string;
+  status: string;
+  quota: number;
+  quota_used: number;
+  current_concurrency: number;
+  rate_limit_5h: number;
+  rate_limit_1d: number;
+  rate_limit_7d: number;
+  usage_5h: number;
+  usage_1d: number;
+  usage_7d: number;
+  expires_at: string;
+  source: 'user' | 'admin_group' | 'client_config';
+}
+
+export interface Sub2ApiAccount {
+  id: number;
+  name: string;
+  platform: string;
+  type: string;
+  concurrency: number;
+  priority: number;
+  rate_multiplier: number;
+  status: string;
+  error_message: string;
+  last_used_at: string;
+  expires_at: string;
+}
+
+export interface Sub2ApiModelStat {
+  model: string;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost: number;
+  actual_cost: number;
+}
+
+export interface Sub2ApiDashboardStats {
+  total_requests: number;
+  today_requests: number;
+  total_tokens: number;
+  today_tokens: number;
+  total_cost: number;
+  today_cost: number;
+  active_accounts: number;
+  total_accounts: number;
+  error_accounts: number;
+  total_users: number;
+  total_api_keys: number;
+  active_api_keys: number;
+}
+
+export interface Sub2ApiDiscoveredModel {
+  id: string;
+  owned_by: string;
+  suggested_format: 'anthropic' | 'openai' | 'openai-responses';
+  suggested_base_url: string;
+  suggested_name: string;
+}
+
+export interface Sub2ApiOverview {
+  connected: boolean;
+  base_url: string;
+  mode: 'admin_key' | 'jwt_admin' | 'jwt_user' | 'client_key' | 'none';
+  version: string;
+  profile: Sub2ApiProfile | null;
+  dashboard_stats: Sub2ApiDashboardStats | null;
+  model_stats: Sub2ApiModelStat[];
+  groups: Sub2ApiGroup[];
+  accounts: Sub2ApiAccount[];
+  api_keys: Sub2ApiApiKeyPublic[];
+  subscriptions: Array<Record<string, unknown>>;
+  models: Sub2ApiDiscoveredModel[];
+  warnings: string[];
+  error: string;
+  fetched_at: string;
+}
+
 export interface TunnelInfo {
   nodeId: string;
   nodeName: string;

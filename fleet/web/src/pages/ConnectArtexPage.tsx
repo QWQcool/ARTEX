@@ -628,12 +628,12 @@ export const ConnectArtexPage: React.FC<ConnectArtexPageProps> = ({
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-line text-ink-muted">
-                    <th className="py-2.5 px-4">实例名称</th>
-                    <th className="py-2.5 px-4">方式</th>
-                    <th className="py-2.5 px-4">地址 / URL</th>
-                    <th className="py-2.5 px-4">版本</th>
-                    <th className="py-2.5 px-4">状态</th>
-                    <th className="py-2.5 px-4 text-right">操作</th>
+                    <th className="py-2.5 px-4 whitespace-nowrap">实例名称</th>
+                    <th className="py-2.5 px-4 whitespace-nowrap">方式</th>
+                    <th className="py-2.5 px-4 whitespace-nowrap">地址 / URL</th>
+                    <th className="py-2.5 px-4 whitespace-nowrap">版本</th>
+                    <th className="py-2.5 px-4 whitespace-nowrap">状态</th>
+                    <th className="py-2.5 px-4 text-right whitespace-nowrap">操作</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
@@ -646,42 +646,44 @@ export const ConnectArtexPage: React.FC<ConnectArtexPageProps> = ({
                   ) : (
                     nodes.map((n) => (
                       <tr key={n.id} className="hover:bg-subtle/60 transition-colors">
-                        <td className="py-2.5 px-4 font-medium text-ink">{n.name}</td>
-                        <td className="py-2.5 px-4 text-ink-secondary">
+                        <td className="py-2.5 px-4 font-medium text-ink whitespace-nowrap">{n.name}</td>
+                        <td className="py-2.5 px-4 text-ink-secondary whitespace-nowrap">
                           {n.access_mode === 'direct' ? 'URL 直连' : 'SSH 隧道'}
                         </td>
-                        <td className="py-2.5 px-4 font-mono text-ink-muted">
+                        <td className="py-2.5 px-4 font-mono text-ink-muted whitespace-nowrap">
                           {n.artex_url || `${n.host}:${n.artex_port}`}
                         </td>
-                        <td className="py-2.5 px-4 font-mono text-ink-secondary">{n.artex_version || '-'}</td>
-                        <td className="py-2.5 px-4">
+                        <td className="py-2.5 px-4 font-mono text-ink-secondary whitespace-nowrap">
+                          {n.artex_version || '-'}
+                        </td>
+                        <td className="py-2.5 px-4 whitespace-nowrap">
                           <StatusBadge status={n.status} />
                         </td>
-                        <td className="py-2.5 px-4 text-right">
-                          <div className="inline-flex items-center gap-1.5">
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
                             <button
                               type="button"
                               onClick={() => onEnterNodePanel(n)}
-                              className={`px-2 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                              className={`px-2 py-1 inline-flex items-center gap-1 whitespace-nowrap ${BTN_SECONDARY}`}
                             >
-                              <ExternalLink className="w-3 h-3 text-brand-fg" /> 子面板
+                              <ExternalLink className="w-3 h-3 text-brand-fg shrink-0" /> 子面板
                             </button>
                             <button
                               type="button"
                               onClick={() => onNavigate('reports')}
-                              className={`px-2 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                              className={`px-2 py-1 inline-flex items-center gap-1 whitespace-nowrap ${BTN_SECONDARY}`}
                             >
-                              <FileText className="w-3 h-3" /> 报告
+                              <FileText className="w-3 h-3 shrink-0" /> 报告
                             </button>
                             <button
                               type="button"
                               disabled={probingNodeId === n.id}
                               onClick={() => void handleProbeExistingNode(n)}
-                              className={`px-2 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                              className={`px-2 py-1 inline-flex items-center gap-1 whitespace-nowrap ${BTN_SECONDARY}`}
                               title="重新探测连通性"
                             >
                               <RefreshCw
-                                className={`w-3 h-3 ${probingNodeId === n.id ? 'animate-spin' : ''}`}
+                                className={`w-3 h-3 shrink-0 ${probingNodeId === n.id ? 'animate-spin' : ''}`}
                               />
                             </button>
                           </div>

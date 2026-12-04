@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Activity, Cpu, Pencil, Plus, RefreshCw, RotateCcw, Send, Trash2 } from 'lucide-react';
+import { Activity, Cpu, Link2, Pencil, Plus, RefreshCw, RotateCcw, Send, Trash2 } from 'lucide-react';
 import { apiFetch, openJobStream } from '../api';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { Modal } from '../components/Modal';
 import { StatusBadge } from '../components/StatusBadge';
+import { Sub2ApiPanel } from '../components/Sub2ApiPanel';
 import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from '../components/ui';
-import type { ClusterTelemetry, JobRecord, LLMTemplatePublic, NodePublic } from '../types';
+import type { ClusterTelemetry, JobRecord, LLMTemplatePublic, NodePublic, Sub2ApiConfigPublic } from '../types';
 
 interface LLMHubPageProps {
   nodes: NodePublic[];
@@ -34,6 +35,8 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
   onRefresh,
   notify,
 }) => {
+  const [hubTab, setHubTab] = useState<'templates' | 'sub2api'>('templates');
+  const [sub2apiConfigured, setSub2apiConfigured] = useState(false);
   const [selectedTplIds, setSelectedTplIds] = useState<string[]>([]);
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [syncJob, setSyncJob] = useState<JobRecord | null>(null);
@@ -65,6 +68,9 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
 
   useEffect(() => {
     void loadTelemetry();
+    void apiFetch<{ config: Sub2ApiConfigPublic }>('/api/sub2api/config')
+      .then((res) => setSub2apiConfigured(Boolean(res.config?.base_url)))
+      .catch(() => {});
   }, [loadTelemetry]);
 
   useEffect(() => {
@@ -184,30 +190,97 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+        <div className="flex flex-wrap items-center gap-3">
           <h2 className="text-base font-semibold text-ink">LLM 模型与 Failover 中心</h2>
+          <div className="inline-flex rounded-lg bg-surface border border-line p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setHubTab('templates')}
+              className={`px-3 py-1 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
+                hubTab === 'templates' ? 'bg-primary text-primary-ink' : 'text-ink-muted hover:text-ink'
+              }`}
+            >
+              <Cpu className="w-3.5 h-3.5" /> 模型模板与下发
+            </button>
+            <button
+              type="button"
+              onClick={() => setHubTab('sub2api')}
+              className={`px-3 py-1 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
+                hubTab === 'sub2api' ? 'bg-primary text-primary-ink' : 'text-ink-muted hover:text-ink'
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              Sub2API 网关同步
+              {sub2apiConfigured && (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" title="已配置 Sub2API" />
+              )}
+            </button>
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void loadTelemetry()}
-            className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loadingTelemetry ? 'animate-spin' : ''}`} /> 刷新集群池状态
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setEditingId(null);
-              setTplForm(EMPTY_TPL);
-              setTplOpen(true);
-            }}
-            className={`px-3.5 py-2 text-xs flex items-center gap-1.5 ${BTN_PRIMARY}`}
-          >
-            <Plus className="w-3.5 h-3.5" /> 新建 LLM 模板
-          </button>
-        </div>
+        {hubTab === 'templates' && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void loadTelemetry()}
+              className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingTelemetry ? 'animate-spin' : ''}`} /> 刷新集群池状态
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingId(null);
+                setTplForm(EMPTY_TPL);
+                setTplOpen(true);
+              }}
+              className={`px-3.5 py-2 text-xs flex items-center gap-1.5 ${BTN_PRIMARY}`}
+            >
+              <Plus className="w-3.5 h-3.5" /> 新建 LLM 模板
+            </button>
+          </div>
+        )}
       </div>
+
+      {hubTab === 'sub2api' ? (
+        <div className="space-y-6">
+          <Sub2ApiPanel
+            nodes={nodes}
+            onImported={async () => {
+              setSub2apiConfigured(true);
+              await onRefresh();
+            }}
+            onSyncJobStarted={(job) => {
+              setSyncJob(job);
+            }}
+            notify={notify}
+          />
+          {syncJob && (
+            <div className="bg-surface border border-line rounded-xl p-4 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-ink">
+                  同步任务进度 ({syncJob.succeeded_nodes}/{syncJob.total_nodes})
+                </span>
+                <StatusBadge status={syncJob.status} />
+              </div>
+              <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                {(syncJob.nodes || []).map((n) => (
+                  <div key={n.node_id} className="bg-subtle border border-line rounded-lg p-2.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-ink">{n.node_name}</span>
+                      <StatusBadge status={n.status} />
+                    </div>
+                    {n.error && <div className="text-rose-500 mt-1">{n.error}</div>}
+                    {n.log_text && (
+                      <pre className="text-[11px] font-mono text-ink-secondary whitespace-pre-wrap mt-1">{n.log_text}</pre>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -468,6 +541,8 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
           </div>
         )}
       </div>
+        </>
+      )}
 
       {/* LLM Template Modal */}
       <Modal
