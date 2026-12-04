@@ -8,16 +8,19 @@ import { FleetOrchestrator } from './deployer.js';
 import { createApiApp } from './routes.js';
 import { AutoSyncScheduler } from './scheduler.js';
 import { TunnelManager } from './tunnel.js';
+import { NodeProxyManager } from './node-proxy.js';
 
 function main(): void {
   const config = loadConfig();
   fs.mkdirSync(config.dataDir, { recursive: true });
   fs.mkdirSync(config.backupsDir, { recursive: true });
+  fs.mkdirSync(config.attachmentsDir, { recursive: true });
 
   const masterKey = loadOrCreateMasterKey(config.dataDir, config.masterKey);
   const dbPath = path.join(config.dataDir, 'fleet.db');
   const db = new FleetDB(dbPath, masterKey);
   const tunnels = new TunnelManager(db);
+  const nodeProxies = new NodeProxyManager(config.host);
   const artexClient = new ArtexClient(db, tunnels);
   const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
   const scheduler = new AutoSyncScheduler(db, orchestrator);
@@ -27,6 +30,7 @@ function main(): void {
     db,
     masterKey,
     tunnels,
+    nodeProxies,
     artexClient,
     orchestrator,
     scheduler,
@@ -45,6 +49,7 @@ function main(): void {
   const shutdown = () => {
     console.log('\n[ArtexFleet] Shutting down...');
     scheduler.stop();
+    nodeProxies.closeAll();
     tunnels.closeAll();
     server.close(() => {
       db.close();

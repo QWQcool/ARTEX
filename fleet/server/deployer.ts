@@ -6,7 +6,13 @@ import type { ArtexClient } from './artex-client.js';
 import type { FleetConfig } from './config.js';
 import { generateArtexPassword, generateRandomSecret, sha256File } from './crypto.js';
 import type { FleetDB } from './db.js';
-import { assignTargetsToNodes, inferTaskScope, parseTargetsText } from './phase3.js';
+import {
+  buildMultiGroupDispatchPlan,
+  deriveSessionKeyFromActivity,
+  formatAttachmentsDescriptionBlock,
+  inferTaskScope,
+  normalizeDispatchGroups,
+} from './phase3.js';
 import { runPreflight } from './preflight.js';
 import { SSHConnection, shellQuote } from './ssh.js';
 import {
@@ -20,7 +26,10 @@ import {
 } from './templates.js';
 import type { TunnelManager } from './tunnel.js';
 import type {
+  ArchivedActivityRecord,
   BatchDispatchParams,
+  BroadcastResultItem,
+  BroadcastTarget,
   DeployParams,
   JobKind,
   JobNodeRecord,
@@ -28,7 +37,7 @@ import type {
   JobStepState,
   NodePublic,
   NodeSecrets,
-  ParsedTarget,
+  SessionIndexRecord,
 } from './types.js';
 
 export type JobStreamEvent =
@@ -459,7 +468,14 @@ export class FleetOrchestrator {
         secrets.runner_token ||
         generateRandomSecret(32, 'hex');
 
-      const tpl = params.llm_template_id ? this.db.getLLMTemplate(params.llm_template_id) : null;
+      const deployLlmIds = Array.from(
+        new Set(
+          [...(params.llm_template_ids ?? []), ...(params.llm_template_id ? [params.llm_template_id] : [])].filter(
+            (x): x is string => typeof x === 'string' && x.trim() !== '',
+          ),
+        ),
+      );
+      const tpl = deployLlmIds[0] ? this.db.getLLMTemplate(deployLlmIds[0]) : null;
       const envContent = renderArtexEnv({
         postgresPassword,
         runnerToken,
@@ -583,19 +599,23 @@ export class FleetOrchestrator {
       // 7. Post config (LLM + Skills)
       this.updateStep(jobId, node.id, steps, 'post_config', 'running');
       const postDetails: string[] = [];
-      if (tpl) {
+      if (deployLlmIds.length > 0) {
         try {
           const latest = this.db.getNode(node.id)!;
           const existingProfiles = await this.artexClient.listLLMProfiles(latest);
-          const matched = existingProfiles.find((p) => p.name === tpl.name);
-          await this.artexClient.saveLLMProfile(latest, tpl, matched?.id);
-          postDetails.push(`LLM:${tpl.name}`);
-          this.log(jobId, node.id, `[post] 已通过 API 下发 LLM 模板 "${tpl.name}"`);
+          for (const tid of deployLlmIds) {
+            const curTpl = this.db.getLLMTemplate(tid);
+            if (!curTpl) continue;
+            const matched = existingProfiles.find((p) => p.name === curTpl.name);
+            await this.artexClient.saveLLMProfile(latest, curTpl, matched?.id);
+            postDetails.push(`LLM:${curTpl.name}`);
+            this.log(jobId, node.id, `[post] 已通过 API 下发 LLM 模板 "${curTpl.name}"`);
+          }
         } catch (err) {
           this.log(
             jobId,
             node.id,
-            `[warn] LLM API 下发跳过或失败（可在 运维与同步 页重试）: ${err instanceof Error ? err.message : String(err)}`,
+            `[warn] LLM API 下发跳过或失败（可在 LLM 模型中心重试）: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
       }
@@ -814,29 +834,39 @@ export class FleetOrchestrator {
     );
   }
 
-  startLLMSyncJob(nodeIds: string[], templateId: string): JobRecord {
+  startLLMSyncJob(nodeIds: string[], templateIds: string | string[]): JobRecord {
     const nodes = this.resolveNodes(nodeIds);
-    const tpl = this.db.getLLMTemplate(templateId);
-    if (!tpl) throw new Error('LLM 模板不存在');
+    const ids = Array.from(
+      new Set((Array.isArray(templateIds) ? templateIds : [templateIds]).map((s) => s.trim()).filter(Boolean)),
+    );
+    const tpls = ids
+      .map((id) => this.db.getLLMTemplate(id))
+      .filter((t): t is NonNullable<typeof t> => Boolean(t));
+    if (tpls.length === 0) throw new Error('请至少选择一个有效的 LLM 模板');
     if (nodes.length === 0) throw new Error('请至少选择一个节点');
 
+    const namesSummary = tpls.map((t) => t.name).join(', ');
     return this.createAndLaunch(
       'sync_llm',
-      { node_ids: nodeIds, template_id: templateId, template_name: tpl.name },
+      { node_ids: nodeIds, template_ids: tpls.map((t) => t.id), template_names: namesSummary },
       nodes,
-      () => singleStepTemplate('sync_llm', `下发 LLM: ${tpl.name}`),
+      () => singleStepTemplate('sync_llm', `下发 LLM (${tpls.length} 套)`),
       5,
       async (jobId, node, steps) => {
         this.updateStep(jobId, node.id, steps, 'sync_llm', 'running');
         const profiles = await this.artexClient.listLLMProfiles(node);
-        const existing = profiles.find((p) => p.name === tpl.name);
-        await this.artexClient.saveLLMProfile(node, tpl, existing?.id);
-        this.log(
-          jobId,
-          node.id,
-          `[sync_llm] 已${existing ? '更新' : '创建'} LLM Profile "${tpl.name}" (model=${tpl.model})`,
-        );
-        this.updateStep(jobId, node.id, steps, 'sync_llm', 'success', existing ? 'updated' : 'created');
+        let ok = 0;
+        for (const tpl of tpls) {
+          const existing = profiles.find((p) => p.name === tpl.name);
+          await this.artexClient.saveLLMProfile(node, tpl, existing?.id);
+          ok++;
+          this.log(
+            jobId,
+            node.id,
+            `[sync_llm] 已${existing ? '更新' : '创建'} LLM Profile "${tpl.name}" (model=${tpl.model})`,
+          );
+        }
+        this.updateStep(jobId, node.id, steps, 'sync_llm', 'success', `${ok} synced`);
       },
     );
   }
@@ -1058,14 +1088,59 @@ export class FleetOrchestrator {
     });
   }
 
-  startBatchDispatchJob(params: BatchDispatchParams): JobRecord {
-    const targets = parseTargetsText(params.targets_text || '');
-    if (targets.length === 0) throw new Error('请至少输入一个有效目标');
+  private readStoredAttachmentFiles(attachmentIds: string[]): Array<{ name: string; buffer: Buffer; mimeType: string }> {
+    const records = this.db.listAttachmentsByIds(attachmentIds);
+    const baseDir = path.resolve(this.config.attachmentsDir);
+    const out: Array<{ name: string; buffer: Buffer; mimeType: string }> = [];
+    for (const rec of records) {
+      const resolved = path.resolve(rec.stored_path);
+      if (!resolved.startsWith(baseDir + path.sep) || !fs.existsSync(resolved)) continue;
+      out.push({
+        name: rec.original_name,
+        buffer: fs.readFileSync(resolved),
+        mimeType: rec.mime_type || 'application/octet-stream',
+      });
+    }
+    return out;
+  }
 
-    const allNodes =
-      params.node_ids && params.node_ids.length > 0
-        ? this.resolveNodes(params.node_ids)
-        : this.db.listNodes().filter((n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt);
+  startBatchDispatchJob(params: BatchDispatchParams): JobRecord {
+    const rawGroups = normalizeDispatchGroups(params);
+    const hydratedGroups = rawGroups.map((g) => {
+      const tpl = g.template_id ? this.db.getTaskTemplate(g.template_id) : null;
+      const tplAttIds = tpl?.attachments.map((a) => a.id) ?? [];
+      const mergedAttIds = Array.from(new Set([...tplAttIds, ...(g.attachment_ids ?? [])]));
+      const hintIds = (tpl?.linked_task_hint || '')
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const sourceTaskIds =
+        g.source_task_ids && g.source_task_ids.length > 0 ? g.source_task_ids : hintIds;
+
+      return {
+        ...g,
+        template_name: g.template_name || tpl?.name,
+        label: g.label || tpl?.name || g.label,
+        name_template: g.name_template || tpl?.name_template || '{target}',
+        category: g.category !== undefined ? g.category : tpl?.category || '',
+        description_template: g.description_template || tpl?.description || 'Assess target {target}',
+        goal_template: g.goal_template || tpl?.goal || '',
+        intercept_rules: g.intercept_rules ?? tpl?.intercept_rules ?? [],
+        credentials: g.credentials ?? tpl?.credentials ?? [],
+        source_task_ids: sourceTaskIds,
+        attachment_ids: mergedAttIds,
+        llm_template_ids:
+          g.llm_template_ids && g.llm_template_ids.length > 0
+            ? g.llm_template_ids
+            : tpl?.llm_template_ids ?? [],
+        scope_mode: g.scope_mode || tpl?.scope_mode || 'auto',
+        timeout_seconds: g.timeout_seconds ?? tpl?.timeout_seconds ?? 3600,
+        target_gate: g.target_gate ?? tpl?.target_gate ?? true,
+        seed_first_intent: g.seed_first_intent ?? tpl?.seed_first_intent ?? false,
+        llm_rotate: g.llm_rotate ?? tpl?.llm_rotate ?? false,
+        coverage_enabled: g.coverage_enabled ?? tpl?.coverage_enabled ?? true,
+      };
+    });
 
     const activeCounts: Record<string, number> = {};
     for (const snap of this.db.listSnapshots()) {
@@ -1074,75 +1149,180 @@ export class FleetOrchestrator {
       ).length;
     }
 
-    const assignments = assignTargetsToNodes(
-      targets,
-      allNodes,
-      params.strategy || 'least_busy',
-      activeCounts,
-      params.tag_filter,
-    );
-    if (assignments.length === 0) {
+    const plan = buildMultiGroupDispatchPlan(hydratedGroups, this.db.listNodes(), activeCounts);
+    if (plan.totalTargets === 0) throw new Error('请至少在一个分发组中输入有效渗透目标');
+    if (plan.assignments.length === 0) {
       throw new Error('没有符合条件的目标节点可执行分发');
     }
 
-    const grouped = new Map<string, { node: NodePublic; targets: ParsedTarget[] }>();
-    for (const a of assignments) {
-      let bucket = grouped.get(a.node.id);
-      if (!bucket) {
-        bucket = { node: a.node, targets: [] };
-        grouped.set(a.node.id, bucket);
-      }
-      bucket.targets.push(a.target);
+    const byNode = new Map<string, typeof plan.assignments>();
+    for (const a of plan.assignments) {
+      const arr = byNode.get(a.node.id) || [];
+      arr.push(a);
+      byNode.set(a.node.id, arr);
     }
-    const targetNodes = Array.from(grouped.values()).map((b) => b.node);
+    const targetNodes = this.resolveNodes(plan.involvedNodeIds);
 
     return this.createAndLaunch(
       'dispatch',
       {
-        strategy: params.strategy,
-        total_targets: assignments.length,
-        scope_mode: params.scope_mode,
+        groups_count: hydratedGroups.length,
+        total_targets: plan.assignments.length,
+        overlap_nodes: plan.overlapNodes.length,
       },
       targetNodes,
       () => singleStepTemplate('dispatch', '下发渗透任务与 Scope'),
       5,
       async (jobId, node, steps) => {
         this.updateStep(jobId, node.id, steps, 'dispatch', 'running');
-        const list = grouped.get(node.id)?.targets || [];
+        const list = byNode.get(node.id) || [];
         let okCount = 0;
         let failCount = 0;
 
-        for (const t of list) {
+        const categoryCache = new Map<string, number | null>();
+        const groupAttachmentCache = new Map<number, string>();
+        let remoteProfilesCache: Array<{ id: number | string; name: string }> | null = null;
+        const resolvedGroupLlmIdsCache = new Map<number, number[]>();
+
+        for (const item of list) {
+          const grp = item.group;
+          const t = item.target;
+
+          if (!resolvedGroupLlmIdsCache.has(item.groupIndex)) {
+            const desiredIds = grp.llm_template_ids ?? [];
+            const resolvedIds: number[] = [];
+            if (desiredIds.length > 0) {
+              try {
+                if (!remoteProfilesCache) {
+                  remoteProfilesCache = await this.artexClient.listLLMProfiles(node);
+                }
+                let syncedNew = false;
+                for (const lid of desiredIds) {
+                  const llmTpl = this.db.getLLMTemplate(lid);
+                  if (!llmTpl) continue;
+                  let hit = remoteProfilesCache.find((p) => p.name.trim() === llmTpl.name.trim());
+                  if (!hit && grp.auto_sync_missing_llm !== false) {
+                    await this.artexClient.saveLLMProfile(node, llmTpl);
+                    syncedNew = true;
+                    this.log(jobId, node.id, `[llm] 自动向节点补全缺少的 LLM 模型 "${llmTpl.name}"`);
+                  } else if (hit) {
+                    const numId = Number(hit.id);
+                    if (Number.isSafeInteger(numId) && numId > 0) resolvedIds.push(numId);
+                  }
+                }
+                if (syncedNew) {
+                  remoteProfilesCache = await this.artexClient.listLLMProfiles(node);
+                  resolvedIds.length = 0;
+                  for (const lid of desiredIds) {
+                    const llmTpl = this.db.getLLMTemplate(lid);
+                    if (!llmTpl) continue;
+                    const hit = remoteProfilesCache.find((p) => p.name.trim() === llmTpl.name.trim());
+                    const numId = hit ? Number(hit.id) : NaN;
+                    if (Number.isSafeInteger(numId) && numId > 0) resolvedIds.push(numId);
+                  }
+                }
+              } catch (llmErr) {
+                this.log(
+                  jobId,
+                  node.id,
+                  `[warn] 分组「${item.groupLabel}」绑定 LLM 模型解析失败（将回退节点默认 LLM）: ${llmErr instanceof Error ? llmErr.message : String(llmErr)}`,
+                );
+              }
+            }
+            resolvedGroupLlmIdsCache.set(item.groupIndex, resolvedIds);
+          }
+
+          if (!groupAttachmentCache.has(item.groupIndex)) {
+            let block = '';
+            const attIds = grp.attachment_ids ?? [];
+            if (attIds.length > 0) {
+              const files = this.readStoredAttachmentFiles(attIds);
+              if (files.length > 0) {
+                try {
+                  const uploaded = await this.artexClient.uploadChatFiles(
+                    node,
+                    'staging',
+                    `fleet-${jobId.slice(0, 8)}-g${item.groupIndex}`,
+                    files,
+                  );
+                  block = formatAttachmentsDescriptionBlock(uploaded);
+                  this.log(
+                    jobId,
+                    node.id,
+                    `[attach] 分组「${item.groupLabel}」已同步 ${uploaded.length} 个附件至节点 staging`,
+                  );
+                } catch (attErr) {
+                  this.log(
+                    jobId,
+                    node.id,
+                    `[warn] 分组「${item.groupLabel}」附件上传失败: ${attErr instanceof Error ? attErr.message : String(attErr)}`,
+                  );
+                }
+              }
+            }
+            groupAttachmentCache.set(item.groupIndex, block);
+          }
+
+          let categoryId: number | null = null;
+          const catName = (grp.category || '').trim();
+          if (catName) {
+            if (categoryCache.has(catName)) {
+              categoryId = categoryCache.get(catName) ?? null;
+            } else {
+              try {
+                categoryId = await this.artexClient.ensureTaskCategoryId(node, catName);
+              } catch (catErr) {
+                this.log(
+                  jobId,
+                  node.id,
+                  `[warn] 同步分类 "${catName}" 失败: ${catErr instanceof Error ? catErr.message : String(catErr)}`,
+                );
+                categoryId = null;
+              }
+              categoryCache.set(catName, categoryId);
+            }
+          }
+
           const fill = (tpl: string) => tpl.replace(/\{target\}/g, t.target);
-          const taskName = t.name || (params.name_template ? fill(params.name_template) : t.target);
-          const description = fill(params.description_template || 'Assess target {target}');
-          const goal = t.goal || fill(params.goal_template || 'Perform thorough authorized security assessment on {target} and collect verified evidence.');
+          const taskName = t.name || (grp.name_template ? fill(grp.name_template) : t.target);
+          const attachmentBlock = groupAttachmentCache.get(item.groupIndex) || '';
+          const description = fill(grp.description_template || 'Assess target {target}') + attachmentBlock;
+          const goal =
+            t.goal ||
+            fill(
+              grp.goal_template ||
+                'Perform thorough authorized security assessment on {target} and collect verified evidence.',
+            );
 
           const body: Record<string, unknown> = {
             name: taskName,
             description,
             goal,
           };
-          if (params.timeout_seconds && params.timeout_seconds > 0) {
-            body.timeout_seconds = params.timeout_seconds;
+          if (categoryId !== null) body.category_id = categoryId;
+          if (grp.timeout_seconds && grp.timeout_seconds > 0) body.timeout_seconds = grp.timeout_seconds;
+          if (grp.target_gate !== undefined) body.target_gate = grp.target_gate;
+          if (grp.seed_first_intent !== undefined) body.seed_first_intent = grp.seed_first_intent;
+          if (grp.llm_rotate !== undefined) body.llm_rotate = grp.llm_rotate;
+          if (grp.coverage_enabled !== undefined) body.coverage_enabled = grp.coverage_enabled;
+          if (grp.intercept_rules && grp.intercept_rules.length > 0) {
+            body.intercept_rules = grp.intercept_rules.filter((r) => r.pattern && r.pattern.trim() !== '');
           }
-          if (params.target_gate !== undefined) {
-            body.target_gate = params.target_gate;
+          if (grp.credentials && grp.credentials.length > 0) {
+            body.credentials = grp.credentials.filter((c) => c.domain.trim() && c.username.trim());
           }
-          if (params.seed_first_intent !== undefined) {
-            body.seed_first_intent = params.seed_first_intent;
+          if (grp.source_task_ids && grp.source_task_ids.length > 0) {
+            body.source_task_ids = grp.source_task_ids;
           }
-          if (params.llm_rotate !== undefined) {
-            body.llm_rotate = params.llm_rotate;
-          }
-          if (params.coverage_enabled !== undefined) {
-            body.coverage_enabled = params.coverage_enabled;
+          const boundLlmProfileIds = resolvedGroupLlmIdsCache.get(item.groupIndex) || [];
+          if (boundLlmProfileIds.length > 0) {
+            body.llm_profile_ids = boundLlmProfileIds;
           }
 
           try {
             const created = await this.artexClient.createTask(node, body);
             const remoteId = String(created.id ?? '');
-            const scope = inferTaskScope(t.target, params.scope_mode || 'auto');
+            const scope = inferTaskScope(t.target, grp.scope_mode || 'auto');
             if (remoteId && scope) {
               await this.artexClient
                 .addTaskScope(node, remoteId, scope.kind, scope.value, 'ArtexFleet batch dispatch')
@@ -1162,12 +1342,14 @@ export class FleetOrchestrator {
               remote_task_id: remoteId,
               status: 'success',
               error: '',
+              group_label: item.groupLabel,
+              template_name: grp.template_name || '',
             });
             okCount++;
             this.log(
               jobId,
               node.id,
-              `[dispatch] 已创建任务 #${remoteId || '?'} -> ${t.target}${scope ? ` (scope=${scope.kind}:${scope.value})` : ''}`,
+              `[dispatch] [${item.groupLabel}] 已创建任务 #${remoteId || '?'} -> ${t.target}${scope ? ` (scope=${scope.kind}:${scope.value})` : ''}`,
             );
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -1179,9 +1361,11 @@ export class FleetOrchestrator {
               remote_task_id: '',
               status: 'failed',
               error: msg,
+              group_label: item.groupLabel,
+              template_name: grp.template_name || '',
             });
             failCount++;
-            this.log(jobId, node.id, `[dispatch] 目标 ${t.target} 下发失败: ${msg}`);
+            this.log(jobId, node.id, `[dispatch] [${item.groupLabel}] 目标 ${t.target} 下发失败: ${msg}`);
           }
         }
 
@@ -1192,6 +1376,351 @@ export class FleetOrchestrator {
         void this.syncClusterQuiet([node.id]);
       },
     );
+  }
+
+  startTaskTemplateSyncJob(nodeIds: string[], templateIds: string[]): JobRecord {
+    const allNodes = nodeIds.length > 0 ? this.resolveNodes(nodeIds) : this.db.listNodes();
+    const nodes = allNodes.filter((n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt);
+    if (nodes.length === 0) throw new Error('没有已就绪的目标节点可同步模板');
+
+    const templates =
+      templateIds.length > 0
+        ? templateIds.map((id) => this.db.getTaskTemplate(id)).filter((t): t is NonNullable<typeof t> => Boolean(t))
+        : this.db.listTaskTemplates();
+    if (templates.length === 0) throw new Error('没有可同步的任务模板');
+
+    return this.createAndLaunch(
+      'sync_task_templates',
+      { node_ids: nodes.map((n) => n.id), template_ids: templates.map((t) => t.id) },
+      nodes,
+      () => singleStepTemplate('sync_task_templates', '同步任务模板到远端 ARTEX'),
+      4,
+      async (jobId, node, steps) => {
+        this.updateStep(jobId, node.id, steps, 'sync_task_templates', 'running');
+        const remoteList = await this.artexClient.listRemoteTaskTemplates(node);
+        const byName = new Map(remoteList.map((r) => [r.name.trim().toLowerCase(), r]));
+        let synced = 0;
+
+        for (const tpl of templates) {
+          let categoryId: number | null = null;
+          if (tpl.category.trim()) {
+            try {
+              categoryId = await this.artexClient.ensureTaskCategoryId(node, tpl.category);
+            } catch {
+              categoryId = null;
+            }
+          }
+          const existing = byName.get(tpl.name.trim().toLowerCase());
+          await this.artexClient.saveRemoteTaskTemplate(
+            node,
+            {
+              name: tpl.name,
+              description: tpl.description || `Assess target {target}`,
+              goal: tpl.goal,
+              category_id: categoryId,
+              intercept_rules: tpl.intercept_rules.filter((r) => r.pattern && r.pattern.trim() !== ''),
+            },
+            existing?.id,
+          );
+          synced++;
+          this.log(
+            jobId,
+            node.id,
+            `[sync_task_templates] ${existing ? '更新' : '创建'}远端模板「${tpl.name}」成功`,
+          );
+        }
+
+        this.updateStep(jobId, node.id, steps, 'sync_task_templates', 'success', `${synced} templates`);
+      },
+    );
+  }
+
+  async collectSessionIndex(nodeIds?: string[]): Promise<{
+    collected: number;
+    errors: Array<{ node_id: string; node_name: string; error: string }>;
+    sessions: SessionIndexRecord[];
+  }> {
+    const allNodes = nodeIds && nodeIds.length > 0 ? this.resolveNodes(nodeIds) : this.db.listNodes();
+    const nodes = allNodes.filter((n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt);
+    const errors: Array<{ node_id: string; node_name: string; error: string }> = [];
+    let collected = 0;
+
+    await runWithConcurrency(nodes, 4, async (node) => {
+      try {
+        const [tasks, pendingList] = await Promise.all([
+          this.artexClient.listTasks(node),
+          this.artexClient.listPendingIntercepts(node).catch(() => []),
+        ]);
+        const pendingByTask = new Set<string>();
+        for (const p of pendingList) {
+          if (p.task_id !== undefined && p.task_id !== null) {
+            pendingByTask.add(String(p.task_id));
+          }
+        }
+
+        const sortedTasks = [...tasks].sort((a, b) => {
+          const ar = String(a.status || '').toLowerCase() === 'running' ? 1 : 0;
+          const br = String(b.status || '').toLowerCase() === 'running' ? 1 : 0;
+          if (ar !== br) return br - ar;
+          return String(b.created_at || b.id || '').localeCompare(String(a.created_at || a.id || ''));
+        });
+
+        const subset = sortedTasks.slice(0, 25);
+        await runWithConcurrency(subset, 3, async (task) => {
+          const taskId = String(task.id ?? '');
+          if (!taskId) return;
+          const [mainRes, intentsRes, tokRes, latestHistRes, credsRes, nodesRes] = await Promise.allSettled([
+            this.artexClient.listMainSessions(node, taskId),
+            this.artexClient.listTaskIntents(node, taskId, 0, 100),
+            this.artexClient.getTaskTokenStats(node, taskId),
+            this.artexClient.getActivityHistory(node, taskId, 'main', 0, 30),
+            this.artexClient.listTaskCredentials(node, taskId),
+            this.artexClient.listExplorationNodes(node, taskId, 1, 15),
+          ]);
+
+          const mainSessions = mainRes.status === 'fulfilled' ? mainRes.value : { sessions: [], current: 0 };
+          const intents = intentsRes.status === 'fulfilled' ? intentsRes.value.items : [];
+          const activeWorkers = intents.filter((it) =>
+            ['running', 'active', 'claimed', 'open'].includes(String(it.state || it.status || '').toLowerCase()),
+          ).length;
+          const failedWorkers = intents.filter((it) =>
+            ['failed', 'error', 'blocked', 'exhausted'].includes(String(it.state || it.status || '').toLowerCase()),
+          ).length;
+
+          const tokTotal =
+            tokRes.status === 'fulfilled'
+              ? ((tokRes.value.total as Record<string, unknown> | undefined) ?? tokRes.value)
+              : {};
+
+          const histItems = latestHistRes.status === 'fulfilled' ? latestHistRes.value.items : [];
+          const latestItem = histItems.length > 0 ? histItems[histItems.length - 1] : null;
+
+          // Incrementally archive recent main-agent items so Highlights & Key pool populate immediately
+          const existingMainMax = this.db.getArchivedMaxSeq(node.id, taskId, 'main');
+          const freshMain = histItems.filter((a) => Number(a.seq || 0) > existingMainMax);
+          if (freshMain.length > 0) {
+            const collectedTs = nowIso();
+            this.db.upsertArchivedActivities(
+              freshMain.map((a) => ({
+                node_id: node.id,
+                task_id: taskId,
+                seq: Number(a.seq || 0),
+                node_name: node.name,
+                session_key: 'main',
+                intent_id: a.intent_id !== undefined && a.intent_id !== null ? String(a.intent_id) : '',
+                worker: String(a.worker || 'mainagent'),
+                main_seg: Number(a.main_seg || 0),
+                ts: String(a.ts || ''),
+                kind: String(a.kind || ''),
+                tool: String(a.tool || ''),
+                is_error: Boolean(a.is_error),
+                summary: String(a.summary || ''),
+                detail: String(a.detail || ''),
+                input_tokens: Number(a.input_tokens || 0),
+                output_tokens: Number(a.output_tokens || 0),
+                cache_read_tokens: Number(a.cache_read_tokens || 0),
+                cache_write_tokens: Number(a.cache_write_tokens || 0),
+                raw_json: JSON.stringify(a),
+                archived_at: collectedTs,
+              })),
+            );
+          }
+
+          const credentials = credsRes.status === 'fulfilled' ? credsRes.value : [];
+          const milestones = nodesRes.status === 'fulfilled' ? nodesRes.value : [];
+          const archivedCount = this.db.countArchivedActivities(node.id, taskId);
+          this.db.upsertSessionIndex({
+            node_id: node.id,
+            task_id: taskId,
+            node_name: node.name,
+            task_name: String(task.name || task.description || `Task #${taskId}`),
+            task_status: String(task.status || ''),
+            goal_preview: String(task.goal || '').slice(0, 200),
+            main_session_count: mainSessions.sessions.length || 1,
+            current_main_seg: Number(mainSessions.current || 0),
+            worker_count: intents.length,
+            active_worker_count: activeWorkers,
+            failed_worker_count: failedWorkers,
+            input_tokens: Number(tokTotal.input_tokens || 0),
+            output_tokens: Number(tokTotal.output_tokens || 0),
+            cache_read_tokens: Number(tokTotal.cache_read_tokens || 0),
+            cache_write_tokens: Number(tokTotal.cache_write_tokens || 0),
+            last_activity_seq: Number(latestItem?.seq || 0),
+            last_activity_ts: String(latestItem?.ts || task.updated_at || task.created_at || ''),
+            last_activity_summary: String(latestItem?.summary || '').slice(0, 220),
+            last_worker: String(latestItem?.worker || ''),
+            has_pending_intercept: pendingByTask.has(taskId),
+            archived_count: archivedCount,
+            credentials,
+            milestones,
+            collected_at: nowIso(),
+            error: '',
+          });
+          collected++;
+        });
+      } catch (err) {
+        errors.push({
+          node_id: node.id,
+          node_name: node.name,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+
+    return { collected, errors, sessions: this.db.listSessionIndex() };
+  }
+
+  async archiveTaskSessions(
+    targets: Array<{ node_id: string; task_id: string; include_workers?: boolean }>,
+  ): Promise<Array<{ node_id: string; task_id: string; archived_new: number; total_archived: number; error?: string }>> {
+    const results: Array<{
+      node_id: string;
+      task_id: string;
+      archived_new: number;
+      total_archived: number;
+      error?: string;
+    }> = [];
+
+    const pullSession = async (node: NodePublic, taskId: string, sessionKey: string): Promise<number> => {
+      const existingMax = this.db.getArchivedMaxSeq(node.id, taskId, sessionKey);
+      let before = 0;
+      let pages = 0;
+      let inserted = 0;
+      const now = nowIso();
+
+      while (pages < 10) {
+        const page = await this.artexClient.getActivityHistory(node, taskId, sessionKey, before, 200);
+        if (page.items.length === 0) break;
+
+        const fresh = page.items.filter((a) => Number(a.seq || 0) > existingMax);
+        if (fresh.length > 0) {
+          const rows: ArchivedActivityRecord[] = fresh.map((a) => ({
+            node_id: node.id,
+            task_id: taskId,
+            seq: Number(a.seq || 0),
+            node_name: node.name,
+            session_key: sessionKey || deriveSessionKeyFromActivity(a),
+            intent_id: a.intent_id !== undefined && a.intent_id !== null ? String(a.intent_id) : '',
+            worker: String(a.worker || ''),
+            main_seg: Number(a.main_seg || 0),
+            ts: String(a.ts || ''),
+            kind: String(a.kind || ''),
+            tool: String(a.tool || ''),
+            is_error: Boolean(a.is_error),
+            summary: String(a.summary || ''),
+            detail: String(a.detail || ''),
+            input_tokens: Number(a.input_tokens || 0),
+            output_tokens: Number(a.output_tokens || 0),
+            cache_read_tokens: Number(a.cache_read_tokens || 0),
+            cache_write_tokens: Number(a.cache_write_tokens || 0),
+            raw_json: JSON.stringify(a),
+            archived_at: now,
+          }));
+          inserted += this.db.upsertArchivedActivities(rows);
+        }
+
+        const hitExisting = page.items.some((a) => Number(a.seq || 0) <= existingMax);
+        if (hitExisting || !page.has_more || page.earliest_cursor <= 0 || page.earliest_cursor === before) {
+          break;
+        }
+        before = page.earliest_cursor;
+        pages++;
+      }
+      return inserted;
+    };
+
+    await runWithConcurrency(targets, 3, async (t) => {
+      const node = this.db.getNode(t.node_id);
+      if (!node) {
+        results.push({ node_id: t.node_id, task_id: t.task_id, archived_new: 0, total_archived: 0, error: '节点不存在' });
+        return;
+      }
+      try {
+        let added = 0;
+        added += await pullSession(node, t.task_id, 'main');
+        added += await pullSession(node, t.task_id, 'plan');
+        if (t.include_workers) {
+          const intentsRes = await this.artexClient.listTaskIntents(node, t.task_id, 0, 40).catch(() => ({ items: [] }));
+          for (const intent of intentsRes.items.slice(0, 40)) {
+            const iid = String(intent.id ?? '');
+            if (!iid) continue;
+            added += await pullSession(node, t.task_id, `intent:${iid}`).catch(() => 0);
+          }
+        }
+        const total = this.db.countArchivedActivities(node.id, t.task_id);
+        this.db.updateSessionArchivedCount(node.id, t.task_id, total);
+        results.push({
+          node_id: node.id,
+          task_id: t.task_id,
+          archived_new: added,
+          total_archived: total,
+        });
+      } catch (err) {
+        results.push({
+          node_id: t.node_id,
+          task_id: t.task_id,
+          archived_new: 0,
+          total_archived: this.db.countArchivedActivities(t.node_id, t.task_id),
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+
+    return results;
+  }
+
+  async broadcastChatMessage(
+    targets: BroadcastTarget[],
+    message: string,
+    attachmentIds: string[] = [],
+  ): Promise<BroadcastResultItem[]> {
+    const files = attachmentIds.length > 0 ? this.readStoredAttachmentFiles(attachmentIds) : [];
+    const results: BroadcastResultItem[] = [];
+
+    await runWithConcurrency(targets, 4, async (target) => {
+      const node = this.db.getNode(target.node_id);
+      if (!node) {
+        results.push({
+          node_id: target.node_id,
+          node_name: target.node_id,
+          task_id: target.task_id,
+          ok: false,
+          error: '节点不存在',
+        });
+        return;
+      }
+      try {
+        const uploaded =
+          files.length > 0
+            ? await this.artexClient.uploadChatFiles(node, 'task', target.task_id, files)
+            : [];
+        const res = await this.artexClient.sendChatMessage(
+          node,
+          target.task_id,
+          message,
+          uploaded.map((u) => ({ name: u.name, path: u.path, size: u.size })),
+          target.seg,
+        );
+        results.push({
+          node_id: node.id,
+          node_name: node.name,
+          task_id: target.task_id,
+          ok: true,
+          mode: res.mode,
+          reply: res.reply,
+        });
+      } catch (err) {
+        results.push({
+          node_id: node.id,
+          node_name: node.name,
+          task_id: target.task_id,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+
+    return results;
   }
 
   startBatchTaskControlJob(

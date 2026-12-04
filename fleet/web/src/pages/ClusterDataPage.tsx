@@ -1,22 +1,43 @@
 import React, { useMemo, useState } from 'react';
-import { Download, FileCode2, FileText, Pause, Play, RefreshCw } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download, ExternalLink, FileCode2, FileText, MessageSquare, Pause, Play, RefreshCw } from 'lucide-react';
 import { apiFetch, withTokenQuery } from '../api';
-import { Modal } from '../components/Modal';
+import { CopyButton } from '../components/CopyButton';
+import { Drawer } from '../components/Drawer';
 import { StatusBadge } from '../components/StatusBadge';
+import { BTN_PRIMARY, BTN_SECONDARY } from '../components/ui';
 import type { ClusterSummary } from '../types';
 
 interface ClusterDataPageProps {
   cluster: ClusterSummary | null;
   syncing: boolean;
   onSyncCluster: () => void;
+  onOpenSession?: (nodeId: string, taskId?: string) => void;
+  onEnterNodeById?: (nodeId: string, nextPath?: string) => void;
   onRefresh: () => Promise<void>;
   notify: (type: 'success' | 'error', msg: string) => void;
+}
+
+function formatAssetsText(f: Record<string, unknown>): string {
+  if (Array.isArray(f.assets)) {
+    const joined = f.assets
+      .map((a) =>
+        typeof a === 'object' && a
+          ? String((a as Record<string, unknown>).value || (a as Record<string, unknown>).label || '')
+          : String(a),
+      )
+      .filter(Boolean)
+      .join(', ');
+    if (joined) return joined;
+  }
+  return String(f.url || f.endpoint || '-');
 }
 
 export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
   cluster,
   syncing,
   onSyncCluster,
+  onOpenSession,
+  onEnterNodeById,
   onRefresh,
   notify,
 }) => {
@@ -25,16 +46,16 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
   const [severityFilter, setSeverityFilter] = useState('');
   const [dedup, setDedup] = useState(true);
 
-  // Task selection for batch pause/resume
   const [selectedTasks, setSelectedTasks] = useState<Record<string, { nodeId: string; taskId: string }>>({});
 
-  // Finding detail modal
-  const [detailModal, setDetailModal] = useState<{
+  // Finding detail drawer
+  const [detailDrawer, setDetailDrawer] = useState<{
     title: string;
     nodeName: string;
     loading: boolean;
     data: Record<string, unknown>;
   } | null>(null);
+  const [showRawJson, setShowRawJson] = useState(false);
 
   const snapshots = cluster?.snapshots || [];
   const rawFindings = dedup && cluster?.deduped_findings ? cluster.deduped_findings : cluster?.findings || [];
@@ -63,6 +84,8 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
   }, [cluster, nodeFilter]);
 
   const sev = cluster?.totals.severity || { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  const totalFindingsRaw = cluster?.totals.findings ?? 0;
+  const hasExportableData = (cluster?.tasks?.length ?? 0) > 0 || (cluster?.findings?.length ?? 0) > 0;
   const dedupQs = dedup ? '&dedup=1' : '';
 
   const openFindingDetail = async (f: Record<string, unknown>) => {
@@ -71,16 +94,17 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
     const findingId = String(f.finding_id ?? f.id ?? '');
     const title = String(f.title || f.name || '漏洞详情');
 
-    setDetailModal({ title, nodeName, loading: Boolean(nodeId && findingId), data: f });
+    setShowRawJson(false);
+    setDetailDrawer({ title, nodeName, loading: Boolean(nodeId && findingId), data: f });
     if (!nodeId || !findingId) return;
 
     try {
       const res = await apiFetch<{ finding: Record<string, unknown> }>(
         `/api/nodes/${encodeURIComponent(nodeId)}/findings/${encodeURIComponent(findingId)}`,
       );
-      setDetailModal({ title, nodeName, loading: false, data: { ...f, ...res.finding } });
+      setDetailDrawer({ title, nodeName, loading: false, data: { ...f, ...res.finding } });
     } catch {
-      setDetailModal((prev) => (prev ? { ...prev, loading: false } : prev));
+      setDetailDrawer((prev) => (prev ? { ...prev, loading: false } : prev));
     }
   };
 
@@ -114,16 +138,34 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
     }
   };
 
+  const toggleAllTasks = () => {
+    if (tasks.length === 0) return;
+    if (Object.keys(selectedTasks).length === tasks.length) {
+      setSelectedTasks({});
+      return;
+    }
+    const next: Record<string, { nodeId: string; taskId: string }> = {};
+    for (const t of tasks) {
+      next[taskKey(t)] = { nodeId: String(t._node_id || ''), taskId: String(t.id || '') };
+    }
+    setSelectedTasks(next);
+  };
+
   const selectedCount = Object.keys(selectedTasks).length;
+
+  const exportLinkCls = (extra = '') =>
+    hasExportableData
+      ? `px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY} ${extra}`
+      : 'px-3 py-2 text-xs flex items-center gap-1.5 rounded-lg border border-line bg-muted-bg text-ink-muted pointer-events-none opacity-60';
 
   return (
     <div className="space-y-6">
       {/* Header Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-slate-100">分布式集群数据汇总中心</h2>
-          <p className="text-xs text-slate-400">
-            聚合所有 ARTEX 节点的任务与漏洞，支持跨节点去重、点击查看 HTTP 证据详情与多格式报告导出。
+          <h2 className="text-base font-semibold text-ink">分布式集群数据汇总中心</h2>
+          <p className="text-xs text-ink-muted mt-0.5">
+            聚合所有 ARTEX 节点的任务与漏洞，支持跨节点去重、侧滑查看结构化证据与多格式报告导出。
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -131,65 +173,73 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
             type="button"
             onClick={onSyncCluster}
             disabled={syncing}
-            className="px-4 py-2 bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white text-sm font-medium rounded-lg flex items-center gap-2"
+            className={`px-4 py-2 text-sm flex items-center gap-2 ${BTN_PRIMARY}`}
           >
             <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
             {syncing ? '同步中...' : '立即同步全集群数据'}
           </button>
-          <a
-            href={withTokenQuery(`/api/cluster/export?format=md${dedupQs}`)}
-            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded-lg border border-slate-700 flex items-center gap-1.5"
-          >
-            <FileText className="w-4 h-4 text-violet-400" /> 导出 Markdown
+          <a href={withTokenQuery(`/api/cluster/export?format=md${dedupQs}`)} className={exportLinkCls()}>
+            <FileText className="w-4 h-4 text-brand-fg" /> 导出 MD
           </a>
-          <a
-            href={withTokenQuery(`/api/cluster/export?format=html${dedupQs}`)}
-            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded-lg border border-slate-700 flex items-center gap-1.5"
-          >
-            <FileCode2 className="w-4 h-4 text-amber-400" /> 导出 HTML
+          <a href={withTokenQuery(`/api/cluster/export?format=html${dedupQs}`)} className={exportLinkCls()}>
+            <FileCode2 className="w-4 h-4 text-amber-500" /> 导出 HTML
           </a>
-          <a
-            href={withTokenQuery(`/api/cluster/export?format=json${dedupQs}`)}
-            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded-lg border border-slate-700 flex items-center gap-1.5"
-          >
-            <Download className="w-4 h-4 text-sky-400" /> JSON
+          <a href={withTokenQuery(`/api/cluster/export?format=json${dedupQs}`)} className={exportLinkCls()}>
+            <Download className="w-4 h-4 text-sky-500" /> 导出 JSON
           </a>
-          <a
-            href={withTokenQuery(`/api/cluster/export?format=csv${dedupQs}`)}
-            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded-lg border border-slate-700 flex items-center gap-1.5"
-          >
-            <Download className="w-4 h-4 text-emerald-400" /> CSV
+          <a href={withTokenQuery(`/api/cluster/export?format=csv${dedupQs}`)} className={exportLinkCls()}>
+            <Download className="w-4 h-4 text-emerald-500" /> 导出 CSV
           </a>
         </div>
       </div>
 
       {/* Severity Cards */}
       <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
-        <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-3.5">
-          <div className="text-xs text-slate-400">已同步节点</div>
-          <div className="text-xl font-bold text-slate-100 mt-1">{cluster?.totals.nodes_synced ?? 0}</div>
+        <div className="bg-surface border border-line rounded-xl p-3.5">
+          <div className="text-xs text-ink-muted">已同步节点</div>
+          <div className="text-xl font-bold text-ink mt-1">{cluster?.totals.nodes_synced ?? 0}</div>
         </div>
-        <div className="bg-slate-900/80 border border-rose-500/30 rounded-xl p-3.5">
-          <div className="text-xs text-rose-300">Critical</div>
-          <div className="text-xl font-bold text-rose-400 mt-1">{sev.critical}</div>
+        <div className="bg-surface border border-rose-500/30 rounded-xl p-3.5">
+          <div className="text-xs text-rose-600 dark:text-rose-300">Critical</div>
+          <div className="text-xl font-bold text-rose-500 mt-1">{sev.critical}</div>
         </div>
-        <div className="bg-slate-900/80 border border-orange-500/30 rounded-xl p-3.5">
-          <div className="text-xs text-orange-300">High</div>
-          <div className="text-xl font-bold text-orange-400 mt-1">{sev.high}</div>
+        <div className="bg-surface border border-orange-500/30 rounded-xl p-3.5">
+          <div className="text-xs text-orange-600 dark:text-orange-300">High</div>
+          <div className="text-xl font-bold text-orange-500 mt-1">{sev.high}</div>
         </div>
-        <div className="bg-slate-900/80 border border-amber-500/30 rounded-xl p-3.5">
-          <div className="text-xs text-amber-300">Medium</div>
-          <div className="text-xl font-bold text-amber-400 mt-1">{sev.medium}</div>
+        <div className="bg-surface border border-amber-500/30 rounded-xl p-3.5">
+          <div className="text-xs text-amber-600 dark:text-amber-300">Medium</div>
+          <div className="text-xl font-bold text-amber-500 mt-1">{sev.medium}</div>
         </div>
-        <div className="bg-slate-900/80 border border-sky-500/30 rounded-xl p-3.5">
-          <div className="text-xs text-sky-300">Low</div>
-          <div className="text-xl font-bold text-sky-400 mt-1">{sev.low}</div>
+        <div className="bg-surface border border-sky-500/30 rounded-xl p-3.5">
+          <div className="text-xs text-sky-600 dark:text-sky-300">Low</div>
+          <div className="text-xl font-bold text-sky-500 mt-1">{sev.low}</div>
         </div>
-        <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-3.5">
-          <div className="text-xs text-slate-400">Info</div>
-          <div className="text-xl font-bold text-slate-200 mt-1">{sev.info}</div>
+        <div className="bg-surface border border-line rounded-xl p-3.5">
+          <div className="text-xs text-ink-muted">Info</div>
+          <div className="text-xl font-bold text-ink-secondary mt-1">{sev.info}</div>
         </div>
       </div>
+
+      {totalFindingsRaw > 0 && (
+        <div className="h-2 w-full rounded-full bg-subtle overflow-hidden flex">
+          {sev.critical > 0 && (
+            <div style={{ width: `${(sev.critical / totalFindingsRaw) * 100}%` }} className="bg-rose-600" />
+          )}
+          {sev.high > 0 && (
+            <div style={{ width: `${(sev.high / totalFindingsRaw) * 100}%` }} className="bg-orange-500" />
+          )}
+          {sev.medium > 0 && (
+            <div style={{ width: `${(sev.medium / totalFindingsRaw) * 100}%` }} className="bg-amber-500" />
+          )}
+          {sev.low > 0 && (
+            <div style={{ width: `${(sev.low / totalFindingsRaw) * 100}%` }} className="bg-sky-500" />
+          )}
+          {sev.info > 0 && (
+            <div style={{ width: `${(sev.info / totalFindingsRaw) * 100}%` }} className="bg-zinc-400" />
+          )}
+        </div>
+      )}
 
       {/* Node Sync Snapshots */}
       {snapshots.length > 0 && (
@@ -197,13 +247,13 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
           {snapshots.map((s) => (
             <div
               key={s.node_id}
-              className="px-3 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-xs flex items-center gap-2"
+              className="px-3 py-1.5 bg-surface border border-line rounded-lg text-xs flex items-center gap-2"
             >
-              <span className="text-slate-200 font-medium">{s.node_name}</span>
+              <span className="text-ink font-medium">{s.node_name}</span>
               {s.sync_error ? (
                 <StatusBadge status="error" label="同步失败" />
               ) : (
-                <span className="text-slate-400">
+                <span className="text-ink-muted">
                   {s.task_count} 任务 / {s.finding_count} 漏洞
                 </span>
               )}
@@ -218,8 +268,8 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
           <button
             type="button"
             onClick={() => setSubTab('findings')}
-            className={`px-4 py-2 rounded-lg text-sm font-medium ${
-              subTab === 'findings' ? 'bg-violet-600 text-white' : 'bg-slate-900 text-slate-400'
+            className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+              subTab === 'findings' ? 'bg-brand text-white' : 'bg-surface border border-line text-ink-muted hover:text-ink'
             }`}
           >
             跨节点漏洞汇总 ({findings.length})
@@ -227,8 +277,8 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
           <button
             type="button"
             onClick={() => setSubTab('tasks')}
-            className={`px-4 py-2 rounded-lg text-sm font-medium ${
-              subTab === 'tasks' ? 'bg-violet-600 text-white' : 'bg-slate-900 text-slate-400'
+            className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+              subTab === 'tasks' ? 'bg-brand text-white' : 'bg-surface border border-line text-ink-muted hover:text-ink'
             }`}
           >
             跨节点任务汇总 ({tasks.length})
@@ -237,20 +287,15 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
 
         <div className="flex flex-wrap items-center gap-3">
           {subTab === 'findings' && (
-            <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={dedup}
-                onChange={(e) => setDedup(e.target.checked)}
-                className="rounded border-slate-700 bg-slate-900"
-              />
+            <label className="flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer">
+              <input type="checkbox" checked={dedup} onChange={(e) => setDedup(e.target.checked)} />
               跨节点去重 ({cluster?.totals.deduped_findings ?? findings.length})
             </label>
           )}
           <select
             value={nodeFilter}
             onChange={(e) => setNodeFilter(e.target.value)}
-            className="px-3 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-xs text-slate-200"
+            className="h-8 px-3 bg-surface border border-line rounded-lg text-xs text-ink"
           >
             <option value="">全部节点</option>
             {snapshots.map((s) => (
@@ -263,7 +308,7 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
             <select
               value={severityFilter}
               onChange={(e) => setSeverityFilter(e.target.value)}
-              className="px-3 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-xs text-slate-200"
+              className="h-8 px-3 bg-surface border border-line rounded-lg text-xs text-ink"
             >
               <option value="">全部等级</option>
               <option value="critical">Critical</option>
@@ -278,20 +323,20 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
 
       {/* Batch Task Control Bar */}
       {subTab === 'tasks' && selectedCount > 0 && (
-        <div className="bg-violet-950/40 border border-violet-500/40 rounded-xl px-4 py-2.5 flex items-center justify-between">
-          <span className="text-xs text-violet-200 font-medium">已选 {selectedCount} 个跨节点任务</span>
+        <div className="bg-brand-soft border border-brand/40 rounded-xl px-4 py-2.5 flex items-center justify-between">
+          <span className="text-xs text-brand-fg font-medium">已选 {selectedCount} 个跨节点任务</span>
           <div className="flex gap-2">
             <button
               type="button"
               onClick={() => handleBatchTaskControl('pause')}
-              className="px-3 py-1.5 bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-500/30 rounded-lg text-xs flex items-center gap-1"
+              className="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 border border-amber-500/30 rounded-lg text-xs flex items-center gap-1"
             >
               <Pause className="w-3.5 h-3.5" /> 批量暂停
             </button>
             <button
               type="button"
               onClick={() => handleBatchTaskControl('resume')}
-              className="px-3 py-1.5 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 rounded-lg text-xs flex items-center gap-1"
+              className="px-3 py-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 rounded-lg text-xs flex items-center gap-1"
             >
               <Play className="w-3.5 h-3.5" /> 批量恢复
             </button>
@@ -300,32 +345,23 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
       )}
 
       {/* Table */}
-      <div className="bg-slate-900/80 border border-slate-800 rounded-xl overflow-hidden">
+      <div className="bg-surface border border-line rounded-xl overflow-hidden">
         <div className="overflow-x-auto">
           {subTab === 'findings' ? (
             <table className="w-full text-sm text-left">
-              <thead className="bg-slate-950 text-xs text-slate-400 border-b border-slate-800">
+              <thead className="bg-subtle text-xs text-ink-muted border-b border-line">
                 <tr>
-                  <th className="p-3">来源节点</th>
-                  <th className="p-3">严重等级</th>
-                  <th className="p-3">漏洞标题 (点击看详情)</th>
-                  <th className="p-3">分类 / 状态</th>
+                  <th className="p-3 whitespace-nowrap">来源节点</th>
+                  <th className="p-3 whitespace-nowrap">严重等级</th>
+                  <th className="p-3">漏洞标题 (点击查看详情)</th>
+                  <th className="p-3 whitespace-nowrap">分类 / 状态</th>
                   <th className="p-3">关联目标</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800">
+              <tbody className="divide-y divide-line">
                 {findings.map((f, idx) => {
                   const s = String(f.severity || f.Severity || 'info').toLowerCase();
-                  const assets = Array.isArray(f.assets)
-                    ? f.assets
-                        .map((a) =>
-                          typeof a === 'object' && a
-                            ? String((a as Record<string, unknown>).value || (a as Record<string, unknown>).label || '')
-                            : String(a),
-                        )
-                        .filter(Boolean)
-                        .join(', ')
-                    : String(f.url || f.endpoint || '-');
+                  const assets = formatAssetsText(f);
                   const sources = Array.isArray(f._sources)
                     ? (f._sources as Array<{ node_name: string }>).map((src) => src.node_name)
                     : [String(f._node_name || '-')];
@@ -333,14 +369,14 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
                     <tr
                       key={idx}
                       onClick={() => openFindingDetail(f)}
-                      className="hover:bg-slate-800/40 cursor-pointer transition-colors"
+                      className="hover:bg-subtle/60 cursor-pointer transition-colors"
                     >
                       <td className="p-3">
                         <div className="flex flex-wrap gap-1">
                           {sources.map((name, i) => (
                             <span
                               key={i}
-                              className="px-2 py-0.5 text-xs rounded bg-violet-500/15 text-violet-300 border border-violet-500/30"
+                              className="px-2 py-0.5 text-xs rounded bg-brand-soft text-brand-fg border border-brand/30"
                             >
                               {name}
                             </span>
@@ -350,18 +386,18 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
                       <td className="p-3">
                         <StatusBadge status={s} label={s.toUpperCase()} />
                       </td>
-                      <td className="p-3 text-slate-100 font-medium">{String(f.title || f.name || '-')}</td>
-                      <td className="p-3 text-xs text-slate-400">
+                      <td className="p-3 text-ink font-medium">{String(f.title || f.name || '-')}</td>
+                      <td className="p-3 text-xs text-ink-muted">
                         {String(f.vuln_class || f.category || '-')} · {String(f.status || '-')}
                       </td>
-                      <td className="p-3 text-xs font-mono text-slate-300 max-w-xs truncate">{assets || '-'}</td>
+                      <td className="p-3 text-xs font-mono text-ink-secondary max-w-xs truncate">{assets}</td>
                     </tr>
                   );
                 })}
                 {findings.length === 0 && (
                   <tr>
-                    <td colSpan={5} className="p-10 text-center text-xs text-slate-500">
-                      暂无漏洞快照，请点击右上角「立即同步全集群数据」。
+                    <td colSpan={5} className="p-10 text-center text-xs text-ink-muted">
+                      暂无漏洞快照，点击「立即同步全集群数据」刷新。
                     </td>
                   </tr>
                 )}
@@ -369,21 +405,32 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
             </table>
           ) : (
             <table className="w-full text-sm text-left">
-              <thead className="bg-slate-950 text-xs text-slate-400 border-b border-slate-800">
+              <thead className="bg-subtle text-xs text-ink-muted border-b border-line">
                 <tr>
-                  <th className="p-3 w-10">选择</th>
-                  <th className="p-3">来源节点</th>
-                  <th className="p-3">任务 ID</th>
-                  <th className="p-3">状态</th>
+                  <th className="p-3 w-14 whitespace-nowrap">
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={tasks.length > 0 && selectedCount === tasks.length}
+                        onChange={toggleAllTasks}
+                        disabled={tasks.length === 0}
+                      />
+                      <span>选择</span>
+                    </div>
+                  </th>
+                  <th className="p-3 whitespace-nowrap">来源节点</th>
+                  <th className="p-3 whitespace-nowrap">任务 ID</th>
+                  <th className="p-3 whitespace-nowrap">状态</th>
                   <th className="p-3">描述 / 目标</th>
-                  <th className="p-3">Goals 进度</th>
+                  <th className="p-3 whitespace-nowrap">Goals 进度</th>
+                  <th className="p-3 whitespace-nowrap">操作</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800">
+              <tbody className="divide-y divide-line">
                 {tasks.map((t, idx) => {
                   const k = taskKey(t);
                   return (
-                    <tr key={idx}>
+                    <tr key={idx} className="hover:bg-subtle/50 transition-colors">
                       <td className="p-3">
                         <input
                           type="checkbox"
@@ -400,27 +447,51 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
                               return next;
                             });
                           }}
-                          className="rounded border-slate-700 bg-slate-900"
                         />
                       </td>
-                      <td className="p-3 text-xs text-violet-300 font-medium">{String(t._node_name || '-')}</td>
-                      <td className="p-3 text-xs font-mono text-slate-400">{String(t.id || '-')}</td>
+                      <td className="p-3 text-xs text-brand-fg font-medium">{String(t._node_name || '-')}</td>
+                      <td className="p-3 text-xs font-mono text-ink-muted">{String(t.id || '-')}</td>
                       <td className="p-3">
                         <StatusBadge status={String(t.status || 'unknown')} label={String(t.status || 'unknown')} />
                       </td>
-                      <td className="p-3 text-slate-100 max-w-md truncate">
-                        {String(t.description || t.goal || '-')}
-                      </td>
-                      <td className="p-3 text-xs text-slate-400">
+                      <td className="p-3 text-ink max-w-md truncate">{String(t.description || t.goal || '-')}</td>
+                      <td className="p-3 text-xs text-ink-muted tabular-nums">
                         {String(t.goals_met ?? 0)} / {String(t.goals_total ?? 0)}
+                      </td>
+                      <td className="p-3 whitespace-nowrap">
+                        <div className="inline-flex items-center gap-2.5">
+                          {onOpenSession && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenSession(String(t._node_id || ''), String(t.id || ''))}
+                              className="text-xs text-brand-fg hover:underline inline-flex items-center gap-1"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" /> 会话
+                            </button>
+                          )}
+                          {onEnterNodeById && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onEnterNodeById(
+                                  String(t._node_id || ''),
+                                  t.id ? `/function/tasks/detail/?id=${encodeURIComponent(String(t.id))}` : '/function/tasks/',
+                                )
+                              }
+                              className="text-xs text-ink-secondary hover:text-ink hover:underline inline-flex items-center gap-1"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" /> 子面板
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
                 })}
                 {tasks.length === 0 && (
                   <tr>
-                    <td colSpan={6} className="p-10 text-center text-xs text-slate-500">
-                      暂无任务快照，请点击右上角「立即同步全集群数据」。
+                    <td colSpan={7} className="p-10 text-center text-xs text-ink-muted">
+                      暂无任务快照，点击「立即同步全集群数据」刷新。
                     </td>
                   </tr>
                 )}
@@ -430,23 +501,88 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
         </div>
       </div>
 
-      {/* Finding Evidence Detail Modal */}
-      <Modal
-        open={Boolean(detailModal)}
-        onClose={() => setDetailModal(null)}
-        title={detailModal?.title || '漏洞详情'}
-        subtitle={detailModal ? `来源节点: ${detailModal.nodeName}` : ''}
-        maxWidth="max-w-4xl"
+      {/* Finding Evidence Detail Drawer */}
+      <Drawer
+        open={Boolean(detailDrawer)}
+        onClose={() => setDetailDrawer(null)}
+        title={detailDrawer?.title || '漏洞详情'}
+        subtitle={detailDrawer ? `来源节点: ${detailDrawer.nodeName}` : ''}
+        maxWidth="max-w-3xl"
+        headerExtra={
+          detailDrawer ? (
+            <CopyButton text={JSON.stringify(detailDrawer.data, null, 2)} label="复制 JSON" />
+          ) : undefined
+        }
       >
-        {detailModal && (
-          <div className="space-y-3 text-xs">
-            {detailModal.loading && <div className="text-violet-300">正在向节点拉取完整漏洞证据...</div>}
-            <pre className="bg-slate-950 border border-slate-800 rounded-lg p-3.5 font-mono text-slate-200 overflow-auto max-h-[65vh] whitespace-pre-wrap">
-              {JSON.stringify(detailModal.data, null, 2)}
-            </pre>
+        {detailDrawer && (
+          <div className="space-y-4 text-sm">
+            {detailDrawer.loading && <div className="text-xs text-brand-fg">正在向节点拉取完整漏洞证据...</div>}
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+              <div className="bg-subtle border border-line rounded-lg p-3">
+                <div className="text-ink-muted">严重等级</div>
+                <div className="mt-1">
+                  <StatusBadge
+                    status={String(detailDrawer.data.severity || detailDrawer.data.Severity || 'info')}
+                    label={String(detailDrawer.data.severity || detailDrawer.data.Severity || 'info').toUpperCase()}
+                  />
+                </div>
+              </div>
+              <div className="bg-subtle border border-line rounded-lg p-3">
+                <div className="text-ink-muted">漏洞分类</div>
+                <div className="mt-1 font-medium text-ink">
+                  {String(detailDrawer.data.vuln_class || detailDrawer.data.category || '-')}
+                </div>
+              </div>
+              <div className="bg-subtle border border-line rounded-lg p-3">
+                <div className="text-ink-muted">当前状态</div>
+                <div className="mt-1 font-medium text-ink">{String(detailDrawer.data.status || '-')}</div>
+              </div>
+              <div className="bg-subtle border border-line rounded-lg p-3">
+                <div className="text-ink-muted">Finding ID</div>
+                <div className="mt-1 font-mono text-ink">
+                  {String(detailDrawer.data.finding_id ?? detailDrawer.data.id ?? '-')}
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-subtle border border-line rounded-lg p-3.5 space-y-1 text-xs">
+              <div className="text-ink-muted">关联目标与资产</div>
+              <div className="font-mono text-ink break-all">{formatAssetsText(detailDrawer.data)}</div>
+            </div>
+
+            {['description', 'summary', 'evidence', 'impact', 'remediation'].map((key) => {
+              const val = detailDrawer.data[key];
+              if (!val) return null;
+              const text = typeof val === 'string' ? val : JSON.stringify(val, null, 2);
+              return (
+                <div key={key} className="bg-subtle border border-line rounded-lg p-3.5 space-y-1.5">
+                  <div className="text-xs font-semibold uppercase tracking-wide text-ink-muted">{key}</div>
+                  <pre className="text-xs text-ink-secondary whitespace-pre-wrap font-sans leading-relaxed">
+                    {text}
+                  </pre>
+                </div>
+              );
+            })}
+
+            <div className="border border-line rounded-lg overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowRawJson((prev) => !prev)}
+                className="w-full px-3.5 py-2.5 bg-subtle text-xs font-medium text-ink flex items-center justify-between"
+              >
+                <span>完整原始 JSON 数据</span>
+                {showRawJson ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+              </button>
+              {showRawJson && (
+                <pre className="bg-terminal text-terminal-ink p-3.5 text-xs font-mono overflow-auto max-h-[45vh] whitespace-pre-wrap">
+                  {JSON.stringify(detailDrawer.data, null, 2)}
+                </pre>
+              )}
+            </div>
           </div>
         )}
-      </Modal>
+      </Drawer>
     </div>
   );
 };

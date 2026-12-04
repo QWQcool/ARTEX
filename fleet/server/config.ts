@@ -9,6 +9,7 @@ export interface FleetConfig {
   webDistDir: string;
   dataDir: string;
   backupsDir: string;
+  attachmentsDir: string;
   masterKey: string;
   adminPassword: string;
   defaultSkillsDir: string;
@@ -51,6 +52,7 @@ export function loadConfig(): FleetConfig {
     webDistDir: path.join(fleetRoot, 'web', 'dist'),
     dataDir,
     backupsDir: path.join(dataDir, 'backups'),
+    attachmentsDir: path.join(dataDir, 'attachments'),
     masterKey: process.env.FLEET_MASTER_KEY || '',
     adminPassword: process.env.FLEET_ADMIN_PASSWORD || '',
     defaultSkillsDir,

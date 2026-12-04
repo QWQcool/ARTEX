@@ -1,10 +1,126 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-subtle: var(--bg-subtle);
+  --color-muted-bg: var(--bg-muted);
+  --color-terminal: var(--bg-terminal);
+
+  --color-ink: var(--fg-ink);
+  --color-ink-secondary: var(--fg-secondary);
+  --color-ink-muted: var(--fg-muted);
+  --color-terminal-ink: var(--fg-terminal);
+
+  --color-line: var(--border-line);
+  --color-line-strong: var(--border-strong);
+
+  --color-primary: var(--primary-bg);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-ink: var(--primary-fg);
+
+  --color-brand: var(--brand);
+  --color-brand-hover: var(--brand-hover);
+  --color-brand-soft: var(--brand-soft);
+  --color-brand-fg: var(--brand-fg);
+}
+
+:root {
+  color-scheme: light;
+  --bg-canvas: #fafafa;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f4f4f5;
+  --bg-muted: #e4e4e7;
+  --bg-terminal: #09090b;
+
+  --fg-ink: #09090b;
+  --fg-secondary: #3f3f46;
+  --fg-muted: #71717a;
+  --fg-terminal: #e4e4e7;
+
+  --border-line: #e4e4e7;
+  --border-strong: #d4d4d8;
+
+  --primary-bg: #18181b;
+  --primary-hover: #27272a;
+  --primary-fg: #ffffff;
+
+  --brand: #2563eb;
+  --brand-hover: #1d4ed8;
+  --brand-soft: rgba(37, 99, 235, 0.09);
+  --brand-fg: #1d4ed8;
+}
+
+.dark {
+  color-scheme: dark;
+  --bg-canvas: #09090b;
+  --bg-surface: #111114;
+  --bg-subtle: #18181c;
+  --bg-muted: #27272a;
+  --bg-terminal: #060608;
+
+  --fg-ink: #fafafa;
+  --fg-secondary: #d4d4d8;
+  --fg-muted: #8e8ea0;
+  --fg-terminal: #e4e4e7;
+
+  --border-line: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.18);
+
+  --primary-bg: #fafafa;
+  --primary-hover: #e4e4e7;
+  --primary-fg: #09090b;
+
+  --brand: #3b82f6;
+  --brand-hover: #2563eb;
+  --brand-soft: rgba(59, 130, 246, 0.14);
+  --brand-fg: #93c5fd;
+}
+
 @layer base {
   body {
     font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-    background-color: #020617;
-    color: #f1f5f9;
+    background-color: var(--bg-canvas);
+    color: var(--fg-ink);
+  }
+
+  input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 1rem;
+    height: 1rem;
+    border-radius: 0.25rem;
+    border: 1px solid var(--border-strong);
+    background-color: var(--bg-subtle);
+    display: inline-grid;
+    place-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+  }
+
+  input[type="checkbox"]:hover:not(:disabled) {
+    border-color: var(--brand);
+  }
+
+  input[type="checkbox"]:checked {
+    background-color: var(--brand);
+    border-color: var(--brand);
+  }
+
+  input[type="checkbox"]:checked::before {
+    content: "";
+    width: 0.625rem;
+    height: 0.625rem;
+    background-color: #ffffff;
+    clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+  }
+
+  input[type="checkbox"]:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   ::-webkit-scrollbar {
@@ -12,13 +128,13 @@
     height: 8px;
   }
   ::-webkit-scrollbar-track {
-    background: #0f172a;
+    background: var(--bg-canvas);
   }
   ::-webkit-scrollbar-thumb {
-    background: #334155;
+    background: var(--border-strong);
     border-radius: 9999px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #475569;
+    background: var(--fg-muted);
   }
 }

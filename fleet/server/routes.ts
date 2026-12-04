@@ -7,13 +7,18 @@ import type { FleetConfig } from './config.js';
 import type { FleetDB } from './db.js';
 import type { FleetOrchestrator } from './deployer.js';
 import {
-  assignTargetsToNodes,
+  buildMultiGroupDispatchPlan,
   deduplicateFindings,
+  extractCredentialsAndKeys,
+  extractImportantHighlights,
   inferTaskScope,
-  parseTargetsText,
+  normalizeDispatchGroups,
   renderClusterHtmlReport,
   renderClusterMarkdownReport,
+  renderCredentialsExport,
+  renderSessionArchiveMarkdown,
 } from './phase3.js';
+import type { NodeProxyManager } from './node-proxy.js';
 import { runPreflight } from './preflight.js';
 import { SSHConnection, shellQuote } from './ssh.js';
 import type { AutoSyncScheduler } from './scheduler.js';
@@ -27,10 +32,12 @@ import {
 import type { TunnelManager } from './tunnel.js';
 import type {
   BatchDispatchParams,
+  BroadcastTarget,
   DeployParams,
   FleetSettings,
   LLMTemplateInput,
   NodeInput,
+  TaskTemplateInput,
 } from './types.js';
 
 function signPanelToken(secret: string): string {
@@ -69,13 +76,14 @@ export interface RouterDeps {
   db: FleetDB;
   masterKey: Buffer;
   tunnels: TunnelManager;
+  nodeProxies?: NodeProxyManager;
   artexClient: ArtexClient;
   orchestrator: FleetOrchestrator;
   scheduler?: AutoSyncScheduler;
 }
 
 export function createApiApp(deps: RouterDeps): express.Express {
-  const { config, db, masterKey, tunnels, artexClient, orchestrator, scheduler } = deps;
+  const { config, db, masterKey, tunnels, nodeProxies, artexClient, orchestrator, scheduler } = deps;
   const app = express();
   app.use(express.json({ limit: '10mb' }));
 
@@ -215,6 +223,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
   });
 
   app.delete('/api/nodes/:id', (req, res) => {
+    nodeProxies?.closeProxy(req.params.id);
     tunnels.closeTunnel(req.params.id);
     const ok = db.deleteNode(req.params.id);
     if (!ok) {
@@ -351,8 +360,44 @@ export function createApiApp(deps: RouterDeps): express.Express {
   });
 
   app.delete('/api/nodes/:id/tunnel', (req, res) => {
+    nodeProxies?.closeProxy(req.params.id);
     const closed = tunnels.closeTunnel(req.params.id);
     res.json({ ok: closed });
+  });
+
+  app.post('/api/nodes/:id/sso-session', async (req, res) => {
+    if (!nodeProxies) {
+      res.status(503).json({ error: '子面板代理未启用' });
+      return;
+    }
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const nextPath = typeof req.body?.next_path === 'string' ? req.body.next_path : '/';
+    try {
+      const targetBaseUrl = await artexClient.resolveBaseUrl(node);
+      const jwt = await artexClient.ensureJWT(node).catch(() => '');
+      const proxy = await nodeProxies.ensureProxy(node.id, targetBaseUrl);
+      const ticket = nodeProxies.issueSsoTicket(node.id, jwt, nextPath);
+
+      const rawHost = req.hostname || '127.0.0.1';
+      const formattedHost = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+      const proxyOrigin = `http://${formattedHost}:${proxy.port}`;
+      const cleanPath = nextPath.startsWith('/') && !nextPath.startsWith('//') ? nextPath : '/';
+
+      res.json({
+        node_id: node.id,
+        node_name: node.name,
+        proxy_port: proxy.port,
+        auto_logged_in: jwt !== '',
+        sso_url: `${proxyOrigin}/__fleet_sso?ticket=${encodeURIComponent(ticket)}`,
+        direct_url: `${proxyOrigin}${cleanPath}`,
+      });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // ── Deploy Preview & Batch Jobs ───────────────────────────────────────────
@@ -361,7 +406,9 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const deployMode = body.deploy_mode || 'image';
     const imagePrefix = (body.image_prefix || config.defaultImagePrefix).trim();
     const imageTag = (body.image_tag || 'latest').trim();
-    const tpl = body.llm_template_id ? db.getLLMTemplate(body.llm_template_id) : null;
+    const firstLlmId =
+      (Array.isArray(body.llm_template_ids) && body.llm_template_ids[0]) || body.llm_template_id || '';
+    const tpl = firstLlmId ? db.getLLMTemplate(firstLlmId) : null;
 
     const envPreview = renderArtexEnv({
       postgresPassword: 'auto-generated-secret',
@@ -441,8 +488,12 @@ export function createApiApp(deps: RouterDeps): express.Express {
   app.post('/api/jobs/sync-llm', (req, res) => {
     try {
       const nodeIds = Array.isArray(req.body?.node_ids) ? (req.body.node_ids as string[]) : [];
-      const templateId = String(req.body?.template_id || '');
-      const job = orchestrator.startLLMSyncJob(nodeIds, templateId);
+      const templateIds = Array.isArray(req.body?.template_ids)
+        ? (req.body.template_ids as string[])
+        : req.body?.template_id
+          ? [String(req.body.template_id)]
+          : [];
+      const job = orchestrator.startLLMSyncJob(nodeIds, templateIds);
       res.status(202).json({ job });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -644,13 +695,21 @@ export function createApiApp(deps: RouterDeps): express.Express {
   app.post('/api/dispatch/preview', (req, res) => {
     try {
       const body = req.body as Partial<BatchDispatchParams>;
-      const targets = parseTargetsText(body.targets_text || '');
-      const candidateNodes =
-        Array.isArray(body.node_ids) && body.node_ids.length > 0
-          ? body.node_ids.map((id) => db.getNode(id)).filter((n): n is NonNullable<typeof n> => Boolean(n))
-          : db
-              .listNodes()
-              .filter((n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt);
+      const rawGroups = normalizeDispatchGroups(body as BatchDispatchParams);
+      const hydratedGroups = rawGroups.map((g) => {
+        const tpl = g.template_id ? db.getTaskTemplate(g.template_id) : null;
+        return {
+          ...g,
+          template_name: g.template_name || tpl?.name,
+          label: g.label || tpl?.name || g.label,
+          name_template: g.name_template || tpl?.name_template || '{target}',
+          llm_template_ids:
+            g.llm_template_ids && g.llm_template_ids.length > 0
+              ? g.llm_template_ids
+              : tpl?.llm_template_ids ?? [],
+          scope_mode: g.scope_mode || tpl?.scope_mode || 'auto',
+        };
+      });
 
       const activeCounts: Record<string, number> = {};
       for (const snap of db.listSnapshots()) {
@@ -659,24 +718,28 @@ export function createApiApp(deps: RouterDeps): express.Express {
         ).length;
       }
 
-      const assignments = assignTargetsToNodes(
-        targets,
-        candidateNodes,
-        body.strategy || 'least_busy',
-        activeCounts,
-        body.tag_filter,
-      );
+      const plan = buildMultiGroupDispatchPlan(hydratedGroups, db.listNodes(), activeCounts);
 
       res.json({
-        targets_count: targets.length,
-        nodes_count: candidateNodes.length,
-        assignments: assignments.map((a) => {
-          const scope = inferTaskScope(a.target.target, body.scope_mode || 'auto');
+        targets_count: plan.totalTargets,
+        nodes_count: plan.involvedNodeIds.length,
+        groups_count: hydratedGroups.length,
+        overlap_nodes: plan.overlapNodes,
+        assignments: plan.assignments.map((a) => {
+          const scope = inferTaskScope(a.target.target, a.group.scope_mode || 'auto');
+          const fill = (tpl: string) => tpl.replace(/\{target\}/g, a.target.target);
+          const llmNames = (a.group.llm_template_ids ?? [])
+            .map((id) => db.getLLMTemplate(id)?.name)
+            .filter((name): name is string => Boolean(name));
           return {
+            group_index: a.groupIndex,
+            group_label: a.groupLabel,
+            template_name: a.group.template_name || '',
+            llm_names: llmNames,
             node_id: a.node.id,
             node_name: a.node.name,
             target: a.target.target,
-            name: a.target.name || (body.name_template ? body.name_template.replace(/\{target\}/g, a.target.target) : a.target.target),
+            name: a.target.name || (a.group.name_template ? fill(a.group.name_template) : a.target.target),
             scope_preview: scope ? `${scope.kind}:${scope.value}` : '无',
           };
         }),
@@ -921,6 +984,690 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
   });
 
+  // ── Task Templates & Attachments ──────────────────────────────────────────
+  const sanitizeFilename = (raw: string): string => {
+    const base = path.basename(raw || 'attachment.bin').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim();
+    return base && base !== '.' && base !== '..' ? base.slice(0, 120) : 'attachment.bin';
+  };
+
+  const resolveAttachmentPath = (storedPath: string): string | null => {
+    const baseDir = path.resolve(config.attachmentsDir);
+    const resolved = path.resolve(storedPath);
+    if (!resolved.startsWith(baseDir + path.sep)) return null;
+    return resolved;
+  };
+
+  const safeUnlinkAttachment = (storedPath: string): void => {
+    const resolved = resolveAttachmentPath(storedPath);
+    if (resolved && fs.existsSync(resolved)) {
+      try {
+        fs.unlinkSync(resolved);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  app.get('/api/task-templates', (_req, res) => {
+    res.json({ templates: db.listTaskTemplates() });
+  });
+
+  app.post('/api/task-templates', (req, res) => {
+    try {
+      const body = req.body as Partial<TaskTemplateInput>;
+      if (!body.name?.trim() || !body.goal?.trim()) {
+        res.status(400).json({ error: '模板名称与测试目标 Goal 不能为空' });
+        return;
+      }
+      const created = db.createTaskTemplate({
+        name: body.name.trim(),
+        category: body.category || '',
+        name_template: body.name_template || '{target}',
+        description: body.description || '',
+        goal: body.goal.trim(),
+        intercept_rules: Array.isArray(body.intercept_rules) ? body.intercept_rules : [],
+        credentials: Array.isArray(body.credentials) ? body.credentials : [],
+        linked_task_hint: body.linked_task_hint || '',
+        scope_mode: body.scope_mode || 'auto',
+        timeout_seconds: body.timeout_seconds ?? 3600,
+        target_gate: body.target_gate,
+        seed_first_intent: body.seed_first_intent,
+        llm_rotate: body.llm_rotate,
+        coverage_enabled: body.coverage_enabled,
+        llm_template_ids: Array.isArray(body.llm_template_ids) ? body.llm_template_ids : [],
+        attachment_ids: Array.isArray(body.attachment_ids) ? body.attachment_ids : [],
+      });
+      res.status(201).json({ template: created });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.put('/api/task-templates/:id', (req, res) => {
+    try {
+      const updated = db.updateTaskTemplate(req.params.id, req.body as Partial<TaskTemplateInput>);
+      if (!updated) {
+        res.status(404).json({ error: '任务模板不存在' });
+        return;
+      }
+      res.json({ template: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/task-templates/:id', (req, res) => {
+    const out = db.deleteTaskTemplate(req.params.id);
+    if (!out.deleted) {
+      res.status(404).json({ error: '任务模板不存在' });
+      return;
+    }
+    for (const p of out.attachmentPaths) {
+      safeUnlinkAttachment(p);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/task-templates/import', (req, res) => {
+    try {
+      const rawList = Array.isArray(req.body?.templates)
+        ? (req.body.templates as Array<Partial<TaskTemplateInput>>)
+        : [];
+      if (rawList.length === 0) {
+        res.status(400).json({ error: '请提供要导入的模板数组' });
+        return;
+      }
+      const existingByName = new Map(db.listTaskTemplates().map((t) => [t.name.trim().toLowerCase(), t]));
+      const imported = [];
+      let skipped = 0;
+
+      for (const item of rawList) {
+        if (!item.name?.trim() || !item.goal?.trim()) continue;
+        const key = item.name.trim().toLowerCase();
+        const hit = existingByName.get(key);
+        if (hit) {
+          if (req.body?.overwrite) {
+            const updated = db.updateTaskTemplate(hit.id, {
+              category: item.category,
+              name_template: item.name_template,
+              description: item.description,
+              goal: item.goal,
+              intercept_rules: item.intercept_rules,
+              credentials: item.credentials,
+              linked_task_hint: item.linked_task_hint,
+              scope_mode: item.scope_mode,
+              timeout_seconds: item.timeout_seconds,
+              target_gate: item.target_gate,
+              seed_first_intent: item.seed_first_intent,
+              llm_rotate: item.llm_rotate,
+              coverage_enabled: item.coverage_enabled,
+              llm_template_ids: Array.isArray(item.llm_template_ids) ? item.llm_template_ids : [],
+            });
+            if (updated) imported.push(updated);
+          } else {
+            skipped++;
+          }
+          continue;
+        }
+        const created = db.createTaskTemplate({
+          name: item.name.trim(),
+          category: item.category || '',
+          name_template: item.name_template || '{target}',
+          description: item.description || '',
+          goal: item.goal.trim(),
+          intercept_rules: Array.isArray(item.intercept_rules) ? item.intercept_rules : [],
+          credentials: Array.isArray(item.credentials) ? item.credentials : [],
+          linked_task_hint: item.linked_task_hint || '',
+          scope_mode: item.scope_mode || 'auto',
+          timeout_seconds: item.timeout_seconds ?? 3600,
+          target_gate: item.target_gate,
+          seed_first_intent: item.seed_first_intent,
+          llm_rotate: item.llm_rotate,
+          coverage_enabled: item.coverage_enabled,
+          llm_template_ids: Array.isArray(item.llm_template_ids) ? item.llm_template_ids : [],
+        });
+        existingByName.set(key, created);
+        imported.push(created);
+      }
+
+      res.json({ imported_count: imported.length, skipped, templates: db.listTaskTemplates() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/jobs/sync-task-templates', (req, res) => {
+    try {
+      const nodeIds = Array.isArray(req.body?.node_ids) ? (req.body.node_ids as string[]) : [];
+      const templateIds = Array.isArray(req.body?.template_ids) ? (req.body.template_ids as string[]) : [];
+      const job = orchestrator.startTaskTemplateSyncJob(nodeIds, templateIds);
+      res.status(202).json({ job });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post(
+    '/api/attachments/upload',
+    express.raw({ limit: '50mb', type: '*/*' }),
+    (req, res) => {
+      try {
+        const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (buf.length === 0) {
+          res.status(400).json({ error: '上传文件内容为空' });
+          return;
+        }
+        const rawHeaderName = req.headers['x-file-name'];
+        const rawQueryName = typeof req.query.filename === 'string' ? req.query.filename : '';
+        let decodedName = rawQueryName || (typeof rawHeaderName === 'string' ? rawHeaderName : '');
+        try {
+          decodedName = decodeURIComponent(decodedName);
+        } catch {
+          // keep as-is
+        }
+        const safeName = sanitizeFilename(decodedName);
+        const mimeType =
+          typeof req.headers['x-file-mime'] === 'string' && req.headers['x-file-mime'].trim()
+            ? req.headers['x-file-mime'].trim()
+            : 'application/octet-stream';
+        const templateId = typeof req.query.template_id === 'string' ? req.query.template_id.trim() : '';
+
+        const id = crypto.randomUUID();
+        const dir = path.join(config.attachmentsDir, id);
+        fs.mkdirSync(dir, { recursive: true });
+        const targetPath = path.join(dir, safeName);
+        fs.writeFileSync(targetPath, buf);
+        const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+
+        const attachment = db.addAttachment({
+          id,
+          template_id: templateId,
+          original_name: safeName,
+          stored_path: targetPath,
+          mime_type: mimeType,
+          size_bytes: buf.length,
+          sha256,
+        });
+        res.status(201).json({ attachment });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  app.get('/api/attachments/:id/download', (req, res) => {
+    const att = db.getAttachment(req.params.id);
+    if (!att) {
+      res.status(404).json({ error: '附件不存在' });
+      return;
+    }
+    const resolved = resolveAttachmentPath(att.stored_path);
+    if (!resolved || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: '附件文件丢失或路径无效' });
+      return;
+    }
+    res.download(resolved, att.original_name);
+  });
+
+  app.delete('/api/attachments/:id', (req, res) => {
+    const out = db.deleteAttachment(req.params.id);
+    if (!out.deleted) {
+      res.status(404).json({ error: '附件不存在' });
+      return;
+    }
+    safeUnlinkAttachment(out.storedPath);
+    res.json({ ok: true });
+  });
+
+  // ── Centralized Agent Sessions & Broadcast ────────────────────────────────
+  app.get('/api/sessions/index', (req, res) => {
+    const nodeId = typeof req.query.node_id === 'string' ? req.query.node_id : undefined;
+    res.json({ sessions: db.listSessionIndex({ nodeId }) });
+  });
+
+  app.get('/api/sessions/highlights', (req, res) => {
+    const nodeId = typeof req.query.node_id === 'string' && req.query.node_id ? req.query.node_id : undefined;
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const sessions = db.listSessionIndex({ nodeId });
+    const sessionMetaMap = new Map(sessions.map((s) => [`${s.node_id}:${s.task_id}`, s]));
+    const activities = db.listRecentActivitiesForIntel({ nodeId, limit: 500 });
+
+    let highlights = extractImportantHighlights(activities, sessionMetaMap);
+    let credentials = extractCredentialsAndKeys(sessions, activities);
+
+    const milestones: Array<Record<string, unknown>> = [];
+    for (const s of sessions) {
+      for (const m of s.milestones || []) {
+        milestones.push({
+          ...m,
+          node_id: s.node_id,
+          node_name: s.node_name,
+          task_id: s.task_id,
+          task_name: s.task_name,
+        });
+      }
+    }
+
+    if (q) {
+      highlights = highlights.filter(
+        (h) =>
+          h.title.toLowerCase().includes(q) ||
+          h.content.toLowerCase().includes(q) ||
+          h.node_name.toLowerCase().includes(q) ||
+          h.task_name.toLowerCase().includes(q),
+      );
+      credentials = credentials.filter(
+        (c) =>
+          c.label.toLowerCase().includes(q) ||
+          c.domain.toLowerCase().includes(q) ||
+          c.username.toLowerCase().includes(q) ||
+          c.secret.toLowerCase().includes(q) ||
+          c.note.toLowerCase().includes(q),
+      );
+    }
+
+    res.json({
+      highlights,
+      credentials,
+      milestones: milestones.slice(0, 60),
+      totals: {
+        sessions: sessions.length,
+        highlights: highlights.length,
+        credentials: credentials.length,
+        milestones: milestones.length,
+      },
+    });
+  });
+
+  app.get('/api/sessions/credentials/export', (req, res) => {
+    const nodeId = typeof req.query.node_id === 'string' && req.query.node_id ? req.query.node_id : undefined;
+    const rawFormat = String(req.query.format || 'csv').toLowerCase();
+    const format: 'csv' | 'md' | 'json' =
+      rawFormat === 'json' ? 'json' : rawFormat === 'md' || rawFormat === 'markdown' ? 'md' : 'csv';
+
+    const sessions = db.listSessionIndex({ nodeId });
+    const activities = db.listRecentActivitiesForIntel({ nodeId, limit: 500 });
+    const credentials = extractCredentialsAndKeys(sessions, activities);
+    const output = renderCredentialsExport(credentials, format);
+
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="artex-cluster-credentials.json"');
+    } else if (format === 'md') {
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="artex-cluster-credentials.md"');
+    } else {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="artex-cluster-credentials.csv"');
+    }
+    res.send(output);
+  });
+
+  app.post('/api/sessions/collect', async (req, res) => {
+    try {
+      const nodeIds = Array.isArray(req.body?.node_ids) ? (req.body.node_ids as string[]) : undefined;
+      const out = await orchestrator.collectSessionIndex(nodeIds);
+      res.json(out);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/sessions/archive', async (req, res) => {
+    try {
+      const targets = Array.isArray(req.body?.targets)
+        ? (req.body.targets as Array<{ node_id: string; task_id: string; include_workers?: boolean }>)
+        : [];
+      if (targets.length === 0) {
+        res.status(400).json({ error: '请至少选择一个需要归档的节点任务会话' });
+        return;
+      }
+      const results = await orchestrator.archiveTaskSessions(targets);
+      res.json({ results });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/sessions/archive/search', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const nodeId = typeof req.query.node_id === 'string' && req.query.node_id ? req.query.node_id : undefined;
+    const taskId = typeof req.query.task_id === 'string' && req.query.task_id ? req.query.task_id : undefined;
+    const limit = Math.max(1, Math.min(300, Number(req.query.limit) || 100));
+    res.json({ items: db.searchArchivedActivities({ q, nodeId, taskId, limit }) });
+  });
+
+  app.get('/api/sessions/archive/export', (req, res) => {
+    const nodeId = typeof req.query.node_id === 'string' ? req.query.node_id : '';
+    const taskId = typeof req.query.task_id === 'string' ? req.query.task_id : '';
+    const format = String(req.query.format || 'md').toLowerCase();
+    if (!nodeId || !taskId) {
+      res.status(400).json({ error: '请指定 node_id 和 task_id' });
+      return;
+    }
+    const items = db.listArchivedActivities(nodeId, taskId, { limit: 1000 });
+    const node = db.getNode(nodeId);
+    const idx = db.listSessionIndex({ nodeId }).find((s) => s.task_id === taskId);
+    const nodeName = node?.name || idx?.node_name || nodeId;
+
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="session-${nodeName}-task-${taskId}.json"`);
+      res.send(JSON.stringify({ node_id: nodeId, node_name: nodeName, task_id: taskId, activities: items }, null, 2));
+      return;
+    }
+
+    const md = renderSessionArchiveMarkdown({ nodeName, taskId, taskName: idx?.task_name }, items);
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="session-${nodeName}-task-${taskId}.md"`);
+    res.send(md);
+  });
+
+  app.post('/api/sessions/broadcast', async (req, res) => {
+    try {
+      const targets = Array.isArray(req.body?.targets) ? (req.body.targets as BroadcastTarget[]) : [];
+      const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+      const attachmentIds = Array.isArray(req.body?.attachment_ids)
+        ? (req.body.attachment_ids as string[])
+        : [];
+      if (targets.length === 0 || (!message && attachmentIds.length === 0)) {
+        res.status(400).json({ error: '请选择目标会话并输入广播指令或附件' });
+        return;
+      }
+      const results = await orchestrator.broadcastChatMessage(targets, message, attachmentIds);
+      res.json({ results });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/nodes/:id/tasks/:taskId/sessions', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const taskId = req.params.taskId;
+    const archivedCount = db.countArchivedActivities(node.id, taskId);
+    try {
+      const [mainRes, intentsRes, tokRes, statusRes] = await Promise.allSettled([
+        artexClient.listMainSessions(node, taskId),
+        artexClient.listTaskIntents(node, taskId, 0, 300),
+        artexClient.getTaskTokenStats(node, taskId),
+        artexClient.getChatStatus(node, taskId),
+      ]);
+      if (mainRes.status === 'rejected' && intentsRes.status === 'rejected') {
+        throw mainRes.reason;
+      }
+      const mainData = mainRes.status === 'fulfilled' ? mainRes.value : { sessions: [], current: 0 };
+      const intentsData = intentsRes.status === 'fulfilled' ? intentsRes.value : { items: [], has_more: false };
+      res.json({
+        online: true,
+        main_sessions: mainData.sessions,
+        current_main_seg: mainData.current,
+        intents: intentsData.items,
+        has_more_intents: intentsData.has_more,
+        tokens: tokRes.status === 'fulfilled' ? tokRes.value : {},
+        chat_running: statusRes.status === 'fulfilled' ? statusRes.value.running : false,
+        archived_count: archivedCount,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : String(err),
+        archived_count: archivedCount,
+      });
+    }
+  });
+
+  app.post('/api/nodes/:id/tasks/:taskId/sessions/new-main', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    try {
+      const out = await artexClient.createMainSession(node, req.params.taskId);
+      res.json(out);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/nodes/:id/tasks/:taskId/sessions/history', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const taskId = req.params.taskId;
+    const session = typeof req.query.session === 'string' && req.query.session ? req.query.session : 'main';
+    const before = Math.max(0, Number(req.query.before) || 0);
+    const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 200));
+    const source = String(req.query.source || 'auto');
+
+    if (source === 'archive') {
+      const items = db.listArchivedActivities(node.id, taskId, {
+        sessionKey: session,
+        beforeSeq: before > 0 ? before : undefined,
+        limit,
+      });
+      res.json({
+        source: 'archive',
+        items: items.map((a) => ({
+          seq: a.seq,
+          intent_id: a.intent_id || undefined,
+          worker: a.worker,
+          ts: a.ts,
+          kind: a.kind,
+          tool: a.tool || undefined,
+          is_error: a.is_error,
+          summary: a.summary,
+          detail: a.detail || undefined,
+          main_seg: a.main_seg || undefined,
+          input_tokens: a.input_tokens || undefined,
+          output_tokens: a.output_tokens || undefined,
+          cache_read_tokens: a.cache_read_tokens || undefined,
+          cache_write_tokens: a.cache_write_tokens || undefined,
+        })),
+        snapshot_cursor: items[items.length - 1]?.seq ?? 0,
+        earliest_cursor: items[0]?.seq ?? 0,
+        has_more: items.length === limit,
+      });
+      return;
+    }
+
+    try {
+      const hist = await artexClient.getActivityHistory(node, taskId, session, before, limit);
+      res.json({ source: 'live', ...hist });
+    } catch (err) {
+      if (source === 'auto') {
+        const items = db.listArchivedActivities(node.id, taskId, {
+          sessionKey: session,
+          beforeSeq: before > 0 ? before : undefined,
+          limit,
+        });
+        if (items.length > 0) {
+          res.json({
+            source: 'archive',
+            fallback_reason: err instanceof Error ? err.message : String(err),
+            items: items.map((a) => ({
+              seq: a.seq,
+              intent_id: a.intent_id || undefined,
+              worker: a.worker,
+              ts: a.ts,
+              kind: a.kind,
+              tool: a.tool || undefined,
+              is_error: a.is_error,
+              summary: a.summary,
+              detail: a.detail || undefined,
+              main_seg: a.main_seg || undefined,
+              input_tokens: a.input_tokens || undefined,
+              output_tokens: a.output_tokens || undefined,
+              cache_read_tokens: a.cache_read_tokens || undefined,
+              cache_write_tokens: a.cache_write_tokens || undefined,
+            })),
+            snapshot_cursor: items[items.length - 1]?.seq ?? 0,
+            earliest_cursor: items[0]?.seq ?? 0,
+            has_more: items.length === limit,
+          });
+          return;
+        }
+      }
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/nodes/:id/tasks/:taskId/activity/:activityId', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const actId = Number(req.params.activityId);
+    if (!Number.isInteger(actId) || actId <= 0) {
+      res.status(400).json({ error: '无效的活动 ID' });
+      return;
+    }
+    try {
+      const detail = await artexClient.getActivityDetail(node, req.params.taskId, actId);
+      res.json({ detail });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/nodes/:id/tasks/:taskId/sessions/stream', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const since = Math.max(0, Number(req.query.since) || 0);
+    const ac = new AbortController();
+    let keepalive: ReturnType<typeof setInterval> | null = null;
+    let closed = false;
+
+    req.on('close', () => {
+      closed = true;
+      if (keepalive) clearInterval(keepalive);
+      ac.abort();
+    });
+
+    try {
+      const upstream = await artexClient.openActivityStream(node, req.params.taskId, since, ac.signal);
+      if (!upstream.ok || !upstream.body) {
+        const text = await upstream.text().catch(() => '');
+        if (!closed) {
+          res.status(502).json({ error: `上游 SSE 连接失败 (${upstream.status}): ${text}` });
+        }
+        return;
+      }
+
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      keepalive = setInterval(() => {
+        if (!closed) res.write(': ping\n\n');
+      }, 15000);
+
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder();
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.length > 0 && !closed) {
+          res.write(decoder.decode(value, { stream: true }));
+        }
+      }
+      if (keepalive) clearInterval(keepalive);
+      if (!closed) res.end();
+    } catch (err) {
+      if (keepalive) clearInterval(keepalive);
+      if (!closed && !res.headersSent) {
+        res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+      } else if (!closed) {
+        res.end();
+      }
+    }
+  });
+
+  app.post('/api/nodes/:id/tasks/:taskId/chat', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const message = typeof req.body?.message === 'string' ? req.body.message : '';
+    const attachments = Array.isArray(req.body?.attachments)
+      ? (req.body.attachments as Array<{ name: string; path: string; size: number }>)
+      : undefined;
+    const seg = typeof req.body?.seg === 'number' ? req.body.seg : undefined;
+    if (!message.trim() && (!attachments || attachments.length === 0)) {
+      res.status(400).json({ error: '请输入消息或选择附件' });
+      return;
+    }
+    try {
+      const out = await artexClient.sendChatMessage(node, req.params.taskId, message, attachments, seg);
+      res.json(out);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/nodes/:id/tasks/:taskId/chat/stop', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    try {
+      const out = await artexClient.stopChat(node, req.params.taskId);
+      res.json(out);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post(
+    '/api/nodes/:id/tasks/:taskId/chat/upload',
+    express.raw({ limit: '50mb', type: '*/*' }),
+    async (req, res) => {
+      const node = db.getNode(req.params.id);
+      if (!node) {
+        res.status(404).json({ error: '节点不存在' });
+        return;
+      }
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (buf.length === 0) {
+        res.status(400).json({ error: '上传文件内容为空' });
+        return;
+      }
+      const rawHeaderName = req.headers['x-file-name'];
+      const rawQueryName = typeof req.query.filename === 'string' ? req.query.filename : '';
+      let decodedName = rawQueryName || (typeof rawHeaderName === 'string' ? rawHeaderName : '');
+      try {
+        decodedName = decodeURIComponent(decodedName);
+      } catch {
+        // keep as-is
+      }
+      const safeName = sanitizeFilename(decodedName);
+      const mimeType =
+        typeof req.headers['x-file-mime'] === 'string' && req.headers['x-file-mime'].trim()
+          ? req.headers['x-file-mime'].trim()
+          : 'application/octet-stream';
+      try {
+        const attachments = await artexClient.uploadChatFiles(node, 'task', req.params.taskId, [
+          { name: safeName, buffer: buf, mimeType },
+        ]);
+        res.json({ attachments });
+      } catch (err) {
+        res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
   // ── Cluster Aggregation & Export ──────────────────────────────────────────
   const buildClusterState = () => {
     const nodes = db.listNodes();
@@ -1091,11 +1838,20 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   // ── Serve Built Frontend SPA ──────────────────────────────────────────────
   if (fs.existsSync(config.webDistDir)) {
-    app.use(express.static(config.webDistDir));
+    app.use(
+      express.static(config.webDistDir, {
+        setHeaders: (res, filePath) => {
+          if (path.basename(filePath) === 'index.html') {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      }),
+    );
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
       const indexHtml = path.join(config.webDistDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.sendFile(indexHtml);
       } else {
         next();

@@ -5,6 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { decryptSecret, encryptSecret, maskSecret } from './crypto.js';
 import type {
   AccessMode,
+  ArchivedActivityRecord,
+  AssetInterceptRuleInput,
   AuthType,
   BackupRecord,
   DeployMode,
@@ -25,6 +27,12 @@ import type {
   NodeSnapshotRecord,
   NodeStatus,
   OsInfo,
+  ScopeKindMode,
+  SessionIndexRecord,
+  TaskCredentialInput,
+  TaskTemplateInput,
+  TaskTemplateRecord,
+  TemplateAttachmentRecord,
 } from './types.js';
 
 type Row = Record<string, unknown>;
@@ -178,10 +186,102 @@ export class FleetDB {
         remote_task_id TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL,
         error TEXT NOT NULL DEFAULT '',
+        group_label TEXT NOT NULL DEFAULT '',
+        template_name TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL
       );
 
       CREATE INDEX IF NOT EXISTS idx_dispatch_records_created_at ON dispatch_records(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS task_templates (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        category TEXT NOT NULL DEFAULT '',
+        name_template TEXT NOT NULL DEFAULT '{target}',
+        description TEXT NOT NULL DEFAULT '',
+        goal TEXT NOT NULL DEFAULT '',
+        intercept_rules_json TEXT NOT NULL DEFAULT '[]',
+        credentials_json TEXT NOT NULL DEFAULT '[]',
+        linked_task_hint TEXT NOT NULL DEFAULT '',
+        scope_mode TEXT NOT NULL DEFAULT 'auto',
+        timeout_seconds INTEGER NOT NULL DEFAULT 3600,
+        target_gate INTEGER NOT NULL DEFAULT 1,
+        seed_first_intent INTEGER NOT NULL DEFAULT 0,
+        llm_rotate INTEGER NOT NULL DEFAULT 0,
+        coverage_enabled INTEGER NOT NULL DEFAULT 1,
+        llm_template_ids_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS template_attachments (
+        id TEXT PRIMARY KEY,
+        template_id TEXT NOT NULL DEFAULT '',
+        original_name TEXT NOT NULL,
+        stored_path TEXT NOT NULL,
+        mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        sha256 TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_template_attachments_tpl ON template_attachments(template_id);
+
+      CREATE TABLE IF NOT EXISTS session_index (
+        node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL,
+        node_name TEXT NOT NULL DEFAULT '',
+        task_name TEXT NOT NULL DEFAULT '',
+        task_status TEXT NOT NULL DEFAULT '',
+        goal_preview TEXT NOT NULL DEFAULT '',
+        main_session_count INTEGER NOT NULL DEFAULT 0,
+        current_main_seg INTEGER NOT NULL DEFAULT 0,
+        worker_count INTEGER NOT NULL DEFAULT 0,
+        active_worker_count INTEGER NOT NULL DEFAULT 0,
+        failed_worker_count INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        last_activity_seq INTEGER NOT NULL DEFAULT 0,
+        last_activity_ts TEXT NOT NULL DEFAULT '',
+        last_activity_summary TEXT NOT NULL DEFAULT '',
+        last_worker TEXT NOT NULL DEFAULT '',
+        has_pending_intercept INTEGER NOT NULL DEFAULT 0,
+        archived_count INTEGER NOT NULL DEFAULT 0,
+        credentials_json TEXT NOT NULL DEFAULT '[]',
+        milestones_json TEXT NOT NULL DEFAULT '[]',
+        collected_at TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (node_id, task_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS archived_activities (
+        node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        node_name TEXT NOT NULL DEFAULT '',
+        session_key TEXT NOT NULL DEFAULT 'main',
+        intent_id TEXT NOT NULL DEFAULT '',
+        worker TEXT NOT NULL DEFAULT '',
+        main_seg INTEGER NOT NULL DEFAULT 0,
+        ts TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT '',
+        tool TEXT NOT NULL DEFAULT '',
+        is_error INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL DEFAULT '',
+        detail TEXT NOT NULL DEFAULT '',
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        raw_json TEXT NOT NULL DEFAULT '{}',
+        archived_at TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (node_id, task_id, seq)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_archived_act_lookup ON archived_activities(node_id, task_id, session_key, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_archived_act_ts ON archived_activities(ts DESC);
     `);
 
     const cols = this.db.prepare('PRAGMA table_info(node_snapshots)').all() as Array<{ name: string }>;
@@ -194,6 +294,30 @@ export class FleetDB {
     }
     if (!existingCols.has('llm_pool_json')) {
       this.db.exec("ALTER TABLE node_snapshots ADD COLUMN llm_pool_json TEXT NOT NULL DEFAULT '{}'");
+    }
+
+    const dispCols = this.db.prepare('PRAGMA table_info(dispatch_records)').all() as Array<{ name: string }>;
+    const existingDispCols = new Set(dispCols.map((c) => c.name));
+    if (!existingDispCols.has('group_label')) {
+      this.db.exec("ALTER TABLE dispatch_records ADD COLUMN group_label TEXT NOT NULL DEFAULT ''");
+    }
+    if (!existingDispCols.has('template_name')) {
+      this.db.exec("ALTER TABLE dispatch_records ADD COLUMN template_name TEXT NOT NULL DEFAULT ''");
+    }
+
+    const tplCols = this.db.prepare('PRAGMA table_info(task_templates)').all() as Array<{ name: string }>;
+    const existingTplCols = new Set(tplCols.map((c) => c.name));
+    if (!existingTplCols.has('llm_template_ids_json')) {
+      this.db.exec("ALTER TABLE task_templates ADD COLUMN llm_template_ids_json TEXT NOT NULL DEFAULT '[]'");
+    }
+
+    const sessCols = this.db.prepare('PRAGMA table_info(session_index)').all() as Array<{ name: string }>;
+    const existingSessCols = new Set(sessCols.map((c) => c.name));
+    if (!existingSessCols.has('credentials_json')) {
+      this.db.exec("ALTER TABLE session_index ADD COLUMN credentials_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!existingSessCols.has('milestones_json')) {
+      this.db.exec("ALTER TABLE session_index ADD COLUMN milestones_json TEXT NOT NULL DEFAULT '[]'");
     }
   }
 
@@ -808,8 +932,8 @@ export class FleetDB {
     const ts = nowIso();
     this.db
       .prepare(
-        `INSERT INTO dispatch_records (id, job_id, node_id, node_name, target, remote_task_id, status, error, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO dispatch_records (id, job_id, node_id, node_name, target, remote_task_id, status, error, group_label, template_name, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -820,6 +944,8 @@ export class FleetDB {
         record.remote_task_id,
         record.status,
         record.error,
+        record.group_label || '',
+        record.template_name || '',
         ts,
       );
     return { id, ...record, created_at: ts };
@@ -838,7 +964,491 @@ export class FleetDB {
       remote_task_id: String(r.remote_task_id || ''),
       status: r.status as 'success' | 'failed',
       error: String(r.error || ''),
+      group_label: String(r.group_label || ''),
+      template_name: String(r.template_name || ''),
       created_at: String(r.created_at),
     }));
+  }
+
+  // ── Task Templates & Attachments ──────────────────────────────────────────
+  private toAttachment(row: Row): TemplateAttachmentRecord {
+    return {
+      id: String(row.id),
+      template_id: String(row.template_id || ''),
+      original_name: String(row.original_name),
+      stored_path: String(row.stored_path),
+      mime_type: String(row.mime_type || 'application/octet-stream'),
+      size_bytes: Number(row.size_bytes || 0),
+      sha256: String(row.sha256 || ''),
+      created_at: String(row.created_at),
+    };
+  }
+
+  addAttachment(rec: Omit<TemplateAttachmentRecord, 'created_at'>): TemplateAttachmentRecord {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO template_attachments (id, template_id, original_name, stored_path, mime_type, size_bytes, sha256, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        rec.id,
+        rec.template_id || '',
+        rec.original_name,
+        rec.stored_path,
+        rec.mime_type || 'application/octet-stream',
+        rec.size_bytes,
+        rec.sha256,
+        ts,
+      );
+    return this.getAttachment(rec.id)!;
+  }
+
+  getAttachment(id: string): TemplateAttachmentRecord | null {
+    const row = this.db.prepare('SELECT * FROM template_attachments WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.toAttachment(row) : null;
+  }
+
+  listAttachmentsByTemplate(templateId: string): TemplateAttachmentRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM template_attachments WHERE template_id = ? ORDER BY created_at ASC')
+      .all(templateId) as Row[];
+    return rows.map((r) => this.toAttachment(r));
+  }
+
+  listAttachmentsByIds(ids: string[]): TemplateAttachmentRecord[] {
+    const unique = Array.from(new Set(ids.filter((x) => typeof x === 'string' && x.trim() !== '')));
+    if (unique.length === 0) return [];
+    const placeholders = unique.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT * FROM template_attachments WHERE id IN (${placeholders}) ORDER BY created_at ASC`)
+      .all(...unique) as Row[];
+    return rows.map((r) => this.toAttachment(r));
+  }
+
+  linkAttachmentsToTemplate(attachmentIds: string[], templateId: string): void {
+    const unique = Array.from(new Set(attachmentIds.filter((x) => typeof x === 'string' && x.trim() !== '')));
+    if (unique.length === 0) return;
+    const stmt = this.db.prepare('UPDATE template_attachments SET template_id = ? WHERE id = ?');
+    for (const aid of unique) {
+      stmt.run(templateId, aid);
+    }
+  }
+
+  deleteAttachment(id: string): { deleted: boolean; storedPath: string } {
+    const cur = this.getAttachment(id);
+    if (!cur) return { deleted: false, storedPath: '' };
+    this.db.prepare('DELETE FROM template_attachments WHERE id = ?').run(id);
+    return { deleted: true, storedPath: cur.stored_path };
+  }
+
+  private toTaskTemplate(row: Row): TaskTemplateRecord {
+    const id = String(row.id);
+    return {
+      id,
+      name: String(row.name),
+      category: String(row.category || ''),
+      name_template: String(row.name_template || '{target}'),
+      description: String(row.description || ''),
+      goal: String(row.goal || ''),
+      intercept_rules: parseJsonObject<AssetInterceptRuleInput[]>(row.intercept_rules_json, []),
+      credentials: parseJsonObject<TaskCredentialInput[]>(row.credentials_json, []),
+      linked_task_hint: String(row.linked_task_hint || ''),
+      scope_mode: (String(row.scope_mode || 'auto') as ScopeKindMode) || 'auto',
+      timeout_seconds: Number(row.timeout_seconds ?? 3600),
+      target_gate: Boolean(row.target_gate),
+      seed_first_intent: Boolean(row.seed_first_intent),
+      llm_rotate: Boolean(row.llm_rotate),
+      coverage_enabled: row.coverage_enabled === undefined ? true : Boolean(row.coverage_enabled),
+      llm_template_ids: parseJsonObject<string[]>(row.llm_template_ids_json, []),
+      attachments: this.listAttachmentsByTemplate(id),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  listTaskTemplates(): TaskTemplateRecord[] {
+    const rows = this.db.prepare('SELECT * FROM task_templates ORDER BY updated_at DESC, created_at DESC').all() as Row[];
+    return rows.map((r) => this.toTaskTemplate(r));
+  }
+
+  getTaskTemplate(id: string): TaskTemplateRecord | null {
+    const row = this.db.prepare('SELECT * FROM task_templates WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.toTaskTemplate(row) : null;
+  }
+
+  createTaskTemplate(input: TaskTemplateInput): TaskTemplateRecord {
+    const id = crypto.randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO task_templates (
+          id, name, category, name_template, description, goal,
+          intercept_rules_json, credentials_json, linked_task_hint,
+          scope_mode, timeout_seconds, target_gate, seed_first_intent, llm_rotate, coverage_enabled,
+          llm_template_ids_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name.trim(),
+        (input.category || '').trim(),
+        (input.name_template || '{target}').trim() || '{target}',
+        input.description,
+        input.goal,
+        JSON.stringify(input.intercept_rules ?? []),
+        JSON.stringify(input.credentials ?? []),
+        (input.linked_task_hint || '').trim(),
+        input.scope_mode || 'auto',
+        input.timeout_seconds ?? 3600,
+        input.target_gate === false ? 0 : 1,
+        input.seed_first_intent ? 1 : 0,
+        input.llm_rotate ? 1 : 0,
+        input.coverage_enabled === false ? 0 : 1,
+        JSON.stringify(input.llm_template_ids ?? []),
+        ts,
+        ts,
+      );
+    if (Array.isArray(input.attachment_ids) && input.attachment_ids.length > 0) {
+      this.linkAttachmentsToTemplate(input.attachment_ids, id);
+    }
+    return this.getTaskTemplate(id)!;
+  }
+
+  updateTaskTemplate(id: string, patch: Partial<TaskTemplateInput>): TaskTemplateRecord | null {
+    const existing = this.db.prepare('SELECT * FROM task_templates WHERE id = ?').get(id) as Row | undefined;
+    if (!existing) return null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE task_templates SET
+          name = ?, category = ?, name_template = ?, description = ?, goal = ?,
+          intercept_rules_json = ?, credentials_json = ?, linked_task_hint = ?,
+          scope_mode = ?, timeout_seconds = ?, target_gate = ?, seed_first_intent = ?, llm_rotate = ?, coverage_enabled = ?,
+          llm_template_ids_json = ?, updated_at = ?
+        WHERE id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? patch.name.trim() : String(existing.name),
+        patch.category !== undefined ? patch.category.trim() : String(existing.category),
+        patch.name_template !== undefined ? patch.name_template.trim() || '{target}' : String(existing.name_template),
+        patch.description !== undefined ? patch.description : String(existing.description),
+        patch.goal !== undefined ? patch.goal : String(existing.goal),
+        patch.intercept_rules !== undefined ? JSON.stringify(patch.intercept_rules) : String(existing.intercept_rules_json),
+        patch.credentials !== undefined ? JSON.stringify(patch.credentials) : String(existing.credentials_json),
+        patch.linked_task_hint !== undefined ? patch.linked_task_hint.trim() : String(existing.linked_task_hint),
+        patch.scope_mode !== undefined ? patch.scope_mode : String(existing.scope_mode),
+        patch.timeout_seconds !== undefined ? patch.timeout_seconds : Number(existing.timeout_seconds),
+        patch.target_gate !== undefined ? (patch.target_gate ? 1 : 0) : Number(existing.target_gate),
+        patch.seed_first_intent !== undefined ? (patch.seed_first_intent ? 1 : 0) : Number(existing.seed_first_intent),
+        patch.llm_rotate !== undefined ? (patch.llm_rotate ? 1 : 0) : Number(existing.llm_rotate),
+        patch.coverage_enabled !== undefined ? (patch.coverage_enabled ? 1 : 0) : Number(existing.coverage_enabled),
+        patch.llm_template_ids !== undefined
+          ? JSON.stringify(patch.llm_template_ids)
+          : String(existing.llm_template_ids_json || '[]'),
+        ts,
+        id,
+      );
+    if (Array.isArray(patch.attachment_ids) && patch.attachment_ids.length > 0) {
+      this.linkAttachmentsToTemplate(patch.attachment_ids, id);
+    }
+    return this.getTaskTemplate(id);
+  }
+
+  deleteTaskTemplate(id: string): { deleted: boolean; attachmentPaths: string[] } {
+    const attachments = this.listAttachmentsByTemplate(id);
+    const info = this.db.prepare('DELETE FROM task_templates WHERE id = ?').run(id);
+    if (Number(info.changes) === 0) {
+      return { deleted: false, attachmentPaths: [] };
+    }
+    this.db.prepare('DELETE FROM template_attachments WHERE template_id = ?').run(id);
+    return {
+      deleted: true,
+      attachmentPaths: attachments.map((a) => a.stored_path).filter(Boolean),
+    };
+  }
+
+  // ── Agent Session Index & Archives ────────────────────────────────────────
+  private toSessionIndex(row: Row): SessionIndexRecord {
+    return {
+      node_id: String(row.node_id),
+      task_id: String(row.task_id),
+      node_name: String(row.node_name || ''),
+      task_name: String(row.task_name || ''),
+      task_status: String(row.task_status || ''),
+      goal_preview: String(row.goal_preview || ''),
+      main_session_count: Number(row.main_session_count || 0),
+      current_main_seg: Number(row.current_main_seg || 0),
+      worker_count: Number(row.worker_count || 0),
+      active_worker_count: Number(row.active_worker_count || 0),
+      failed_worker_count: Number(row.failed_worker_count || 0),
+      input_tokens: Number(row.input_tokens || 0),
+      output_tokens: Number(row.output_tokens || 0),
+      cache_read_tokens: Number(row.cache_read_tokens || 0),
+      cache_write_tokens: Number(row.cache_write_tokens || 0),
+      last_activity_seq: Number(row.last_activity_seq || 0),
+      last_activity_ts: String(row.last_activity_ts || ''),
+      last_activity_summary: String(row.last_activity_summary || ''),
+      last_worker: String(row.last_worker || ''),
+      has_pending_intercept: Boolean(row.has_pending_intercept),
+      archived_count: Number(row.archived_count || 0),
+      credentials: parseJsonObject<Array<Record<string, unknown>>>(row.credentials_json, []),
+      milestones: parseJsonObject<Array<Record<string, unknown>>>(row.milestones_json, []),
+      collected_at: String(row.collected_at || ''),
+      error: String(row.error || ''),
+    };
+  }
+
+  upsertSessionIndex(rec: SessionIndexRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO session_index (
+          node_id, task_id, node_name, task_name, task_status, goal_preview,
+          main_session_count, current_main_seg, worker_count, active_worker_count, failed_worker_count,
+          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+          last_activity_seq, last_activity_ts, last_activity_summary, last_worker,
+          has_pending_intercept, archived_count, credentials_json, milestones_json, collected_at, error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(node_id, task_id) DO UPDATE SET
+          node_name = excluded.node_name,
+          task_name = excluded.task_name,
+          task_status = excluded.task_status,
+          goal_preview = excluded.goal_preview,
+          main_session_count = excluded.main_session_count,
+          current_main_seg = excluded.current_main_seg,
+          worker_count = excluded.worker_count,
+          active_worker_count = excluded.active_worker_count,
+          failed_worker_count = excluded.failed_worker_count,
+          input_tokens = excluded.input_tokens,
+          output_tokens = excluded.output_tokens,
+          cache_read_tokens = excluded.cache_read_tokens,
+          cache_write_tokens = excluded.cache_write_tokens,
+          last_activity_seq = excluded.last_activity_seq,
+          last_activity_ts = excluded.last_activity_ts,
+          last_activity_summary = excluded.last_activity_summary,
+          last_worker = excluded.last_worker,
+          has_pending_intercept = excluded.has_pending_intercept,
+          archived_count = excluded.archived_count,
+          credentials_json = excluded.credentials_json,
+          milestones_json = excluded.milestones_json,
+          collected_at = excluded.collected_at,
+          error = excluded.error`,
+      )
+      .run(
+        rec.node_id,
+        rec.task_id,
+        rec.node_name,
+        rec.task_name,
+        rec.task_status,
+        rec.goal_preview,
+        rec.main_session_count,
+        rec.current_main_seg,
+        rec.worker_count,
+        rec.active_worker_count,
+        rec.failed_worker_count,
+        rec.input_tokens,
+        rec.output_tokens,
+        rec.cache_read_tokens,
+        rec.cache_write_tokens,
+        rec.last_activity_seq,
+        rec.last_activity_ts,
+        rec.last_activity_summary,
+        rec.last_worker,
+        rec.has_pending_intercept ? 1 : 0,
+        rec.archived_count,
+        JSON.stringify(rec.credentials ?? []),
+        JSON.stringify(rec.milestones ?? []),
+        rec.collected_at,
+        rec.error,
+      );
+  }
+
+  listSessionIndex(opts: { nodeId?: string } = {}): SessionIndexRecord[] {
+    if (opts.nodeId) {
+      const rows = this.db
+        .prepare('SELECT * FROM session_index WHERE node_id = ? ORDER BY last_activity_ts DESC, collected_at DESC')
+        .all(opts.nodeId) as Row[];
+      return rows.map((r) => this.toSessionIndex(r));
+    }
+    const rows = this.db
+      .prepare('SELECT * FROM session_index ORDER BY has_pending_intercept DESC, active_worker_count DESC, last_activity_ts DESC, collected_at DESC')
+      .all() as Row[];
+    return rows.map((r) => this.toSessionIndex(r));
+  }
+
+  updateSessionArchivedCount(nodeId: string, taskId: string, count: number): void {
+    this.db
+      .prepare('UPDATE session_index SET archived_count = ? WHERE node_id = ? AND task_id = ?')
+      .run(count, nodeId, taskId);
+  }
+
+  private toArchivedActivity(row: Row): ArchivedActivityRecord {
+    return {
+      node_id: String(row.node_id),
+      task_id: String(row.task_id),
+      seq: Number(row.seq),
+      node_name: String(row.node_name || ''),
+      session_key: String(row.session_key || 'main'),
+      intent_id: String(row.intent_id || ''),
+      worker: String(row.worker || ''),
+      main_seg: Number(row.main_seg || 0),
+      ts: String(row.ts || ''),
+      kind: String(row.kind || ''),
+      tool: String(row.tool || ''),
+      is_error: Boolean(row.is_error),
+      summary: String(row.summary || ''),
+      detail: String(row.detail || ''),
+      input_tokens: Number(row.input_tokens || 0),
+      output_tokens: Number(row.output_tokens || 0),
+      cache_read_tokens: Number(row.cache_read_tokens || 0),
+      cache_write_tokens: Number(row.cache_write_tokens || 0),
+      raw_json: String(row.raw_json || '{}'),
+      archived_at: String(row.archived_at || ''),
+    };
+  }
+
+  upsertArchivedActivities(records: ArchivedActivityRecord[]): number {
+    if (records.length === 0) return 0;
+    const stmt = this.db.prepare(
+      `INSERT INTO archived_activities (
+        node_id, task_id, seq, node_name, session_key, intent_id, worker, main_seg,
+        ts, kind, tool, is_error, summary, detail,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, raw_json, archived_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(node_id, task_id, seq) DO UPDATE SET
+        node_name = excluded.node_name,
+        session_key = excluded.session_key,
+        summary = excluded.summary,
+        detail = CASE WHEN length(excluded.detail) > 0 THEN excluded.detail ELSE archived_activities.detail END,
+        raw_json = excluded.raw_json,
+        archived_at = excluded.archived_at`,
+    );
+    let changes = 0;
+    this.db.exec('BEGIN');
+    try {
+      for (const r of records) {
+        const res = stmt.run(
+          r.node_id,
+          r.task_id,
+          r.seq,
+          r.node_name,
+          r.session_key,
+          r.intent_id,
+          r.worker,
+          r.main_seg,
+          r.ts,
+          r.kind,
+          r.tool,
+          r.is_error ? 1 : 0,
+          r.summary,
+          r.detail,
+          r.input_tokens,
+          r.output_tokens,
+          r.cache_read_tokens,
+          r.cache_write_tokens,
+          r.raw_json,
+          r.archived_at,
+        );
+        changes += Number(res.changes || 0);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return changes;
+  }
+
+  getArchivedMaxSeq(nodeId: string, taskId: string, sessionKey?: string): number {
+    const row = sessionKey
+      ? (this.db
+          .prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM archived_activities WHERE node_id = ? AND task_id = ? AND session_key = ?')
+          .get(nodeId, taskId, sessionKey) as { m: number })
+      : (this.db
+          .prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM archived_activities WHERE node_id = ? AND task_id = ?')
+          .get(nodeId, taskId) as { m: number });
+    return Number(row?.m || 0);
+  }
+
+  countArchivedActivities(nodeId: string, taskId: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS c FROM archived_activities WHERE node_id = ? AND task_id = ?')
+      .get(nodeId, taskId) as { c: number };
+    return Number(row?.c || 0);
+  }
+
+  listArchivedActivities(
+    nodeId: string,
+    taskId: string,
+    opts: { sessionKey?: string; beforeSeq?: number; limit?: number } = {},
+  ): ArchivedActivityRecord[] {
+    const limit = Math.max(1, Math.min(1000, opts.limit ?? 200));
+    const where: string[] = ['node_id = ?', 'task_id = ?'];
+    const args: Array<string | number> = [nodeId, taskId];
+    if (opts.sessionKey) {
+      where.push('session_key = ?');
+      args.push(opts.sessionKey);
+    }
+    if (opts.beforeSeq && opts.beforeSeq > 0) {
+      where.push('seq < ?');
+      args.push(opts.beforeSeq);
+    }
+    args.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM archived_activities WHERE ${where.join(' AND ')} ORDER BY seq DESC LIMIT ?`)
+      .all(...args) as Row[];
+    return rows.reverse().map((r) => this.toArchivedActivity(r));
+  }
+
+  searchArchivedActivities(opts: {
+    q: string;
+    nodeId?: string;
+    taskId?: string;
+    limit?: number;
+  }): ArchivedActivityRecord[] {
+    const limit = Math.max(1, Math.min(300, opts.limit ?? 100));
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    const q = opts.q.trim();
+    if (q) {
+      where.push('(INSTR(LOWER(summary), LOWER(?)) > 0 OR INSTR(LOWER(detail), LOWER(?)) > 0 OR INSTR(LOWER(tool), LOWER(?)) > 0)');
+      args.push(q, q, q);
+    }
+    if (opts.nodeId) {
+      where.push('node_id = ?');
+      args.push(opts.nodeId);
+    }
+    if (opts.taskId) {
+      where.push('task_id = ?');
+      args.push(opts.taskId);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    args.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM archived_activities ${whereSql} ORDER BY ts DESC, seq DESC LIMIT ?`)
+      .all(...args) as Row[];
+    return rows.map((r) => this.toArchivedActivity(r));
+  }
+
+  listRecentActivitiesForIntel(opts: { nodeId?: string; limit?: number } = {}): ArchivedActivityRecord[] {
+    const limit = Math.max(1, Math.min(800, opts.limit ?? 300));
+    if (opts.nodeId) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM archived_activities
+           WHERE node_id = ? AND kind IN ('text', 'result', 'tool_result')
+           ORDER BY ts DESC, seq DESC LIMIT ?`,
+        )
+        .all(opts.nodeId, limit) as Row[];
+      return rows.map((r) => this.toArchivedActivity(r));
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM archived_activities
+         WHERE kind IN ('text', 'result', 'tool_result')
+         ORDER BY ts DESC, seq DESC LIMIT ?`,
+      )
+      .all(limit) as Row[];
+    return rows.map((r) => this.toArchivedActivity(r));
   }
 }

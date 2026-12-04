@@ -1,6 +1,6 @@
 import type { FleetDB } from './db.js';
 import type { TunnelManager } from './tunnel.js';
-import type { LLMTemplatePublic, NodePublic } from './types.js';
+import type { AssetInterceptRuleInput, LLMTemplatePublic, NodePublic } from './types.js';
 
 export interface ArtexProfileDTO {
   id: number | string;
@@ -412,6 +412,351 @@ export class ArtexClient {
       throw new Error(`GET /api/exploration/findings/${findingId} 失败 (${status})`);
     }
     return data;
+  }
+
+  // ── Task Categories, Templates, Attachments & Sessions ────────────────────
+  async listTaskCategories(node: NodePublic): Promise<Array<{ id: number; name: string }>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{ categories?: Array<{ id: number; name: string }>; error?: string }>(
+      node,
+      'GET',
+      '/api/task-categories',
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/task-categories 失败 (${status}): ${data?.error || ''}`);
+    }
+    return Array.isArray(data.categories) ? data.categories : [];
+  }
+
+  async createTaskCategory(node: NodePublic, name: string): Promise<{ id: number; name: string }> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{ id?: number; name?: string; error?: string }>(
+      node,
+      'POST',
+      '/api/task-categories',
+      { token, body: { name } },
+    );
+    if (status < 200 || status >= 300 || !data.id) {
+      throw new Error(`POST /api/task-categories 失败 (${status}): ${data?.error || JSON.stringify(data)}`);
+    }
+    return { id: Number(data.id), name: String(data.name || name) };
+  }
+
+  async ensureTaskCategoryId(node: NodePublic, categoryName: string): Promise<number | null> {
+    const trimmed = categoryName.trim();
+    if (!trimmed) return null;
+    const existing = await this.listTaskCategories(node);
+    const hit = existing.find((c) => c.name.trim().toLowerCase() === trimmed.toLowerCase());
+    if (hit) return hit.id;
+    const created = await this.createTaskCategory(node, trimmed);
+    return created.id;
+  }
+
+  async listRemoteTaskTemplates(
+    node: NodePublic,
+  ): Promise<Array<{ id: number; name: string; description: string; goal: string; category_id?: number | null }>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{
+      templates?: Array<{ id: number; name: string; description: string; goal: string; category_id?: number | null }>;
+      error?: string;
+    }>(node, 'GET', '/api/task-templates', { token });
+    if (status !== 200) {
+      throw new Error(`GET /api/task-templates 失败 (${status}): ${data?.error || ''}`);
+    }
+    return Array.isArray(data.templates) ? data.templates : [];
+  }
+
+  async saveRemoteTaskTemplate(
+    node: NodePublic,
+    payload: {
+      name: string;
+      description: string;
+      goal: string;
+      category_id?: number | null;
+      intercept_rules?: AssetInterceptRuleInput[];
+    },
+    existingId?: number,
+  ): Promise<Record<string, unknown>> {
+    const token = await this.ensureJWT(node);
+    const method = existingId ? 'PATCH' : 'POST';
+    const endpoint = existingId ? `/api/task-templates/${existingId}` : '/api/task-templates';
+    const { status, data } = await this.request<Record<string, unknown>>(node, method, endpoint, {
+      token,
+      body: payload,
+    });
+    if (status < 200 || status >= 300) {
+      throw new Error(`${method} ${endpoint} 失败 (${status}): ${String(data?.error || JSON.stringify(data))}`);
+    }
+    return data;
+  }
+
+  async uploadChatFiles(
+    node: NodePublic,
+    scope: 'staging' | 'task' | 'session',
+    id: string,
+    files: Array<{ name: string; buffer: Buffer; mimeType?: string }>,
+  ): Promise<Array<{ name: string; path: string; size: number; abs?: string }>> {
+    if (files.length === 0) return [];
+    const token = await this.ensureJWT(node);
+    const base = await this.resolveBaseUrl(node);
+    const url = `${base}/api/chat/upload?scope=${encodeURIComponent(scope)}&id=${encodeURIComponent(id)}`;
+    const fd = new FormData();
+    for (const f of files) {
+      const blob = new Blob([new Uint8Array(f.buffer)], {
+        type: f.mimeType || 'application/octet-stream',
+      });
+      fd.append('file', blob, f.name);
+    }
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: fd,
+      signal: AbortSignal.timeout(60000),
+    });
+    const text = await res.text();
+    let data: { attachments?: Array<{ name: string; path: string; size: number; abs?: string }>; error?: string } = {};
+    if (text) {
+      try {
+        data = JSON.parse(text) as typeof data;
+      } catch {
+        data = { error: text };
+      }
+    }
+    if (!res.ok) {
+      throw new Error(`POST /api/chat/upload 失败 (${res.status}): ${data.error || text}`);
+    }
+    return Array.isArray(data.attachments) ? data.attachments : [];
+  }
+
+  async listMainSessions(
+    node: NodePublic,
+    taskId: string,
+  ): Promise<{ sessions: Array<{ seq: number; created_at: string }>; current: number }> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{
+      sessions?: Array<{ seq: number; created_at: string }>;
+      current?: number;
+      error?: string;
+    }>(node, 'GET', `/api/exploration/main-sessions?task=${encodeURIComponent(taskId)}`, { token });
+    if (status !== 200) {
+      throw new Error(`GET /api/exploration/main-sessions 失败 (${status}): ${data?.error || ''}`);
+    }
+    return { sessions: Array.isArray(data.sessions) ? data.sessions : [], current: Number(data.current ?? 0) };
+  }
+
+  async createMainSession(
+    node: NodePublic,
+    taskId: string,
+  ): Promise<{ seq: number; created_at: string; current: number }> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{
+      seq?: number;
+      created_at?: string;
+      current?: number;
+      error?: string;
+    }>(node, 'POST', `/api/exploration/main-session/new?task=${encodeURIComponent(taskId)}`, { token });
+    if (status < 200 || status >= 300) {
+      throw new Error(`POST /api/exploration/main-session/new 失败 (${status}): ${data?.error || ''}`);
+    }
+    return {
+      seq: Number(data.seq ?? 0),
+      created_at: String(data.created_at || ''),
+      current: Number(data.current ?? data.seq ?? 0),
+    };
+  }
+
+  async listTaskIntents(
+    node: NodePublic,
+    taskId: string,
+    before = 0,
+    limit = 300,
+  ): Promise<{ items: Array<Record<string, unknown>>; has_more: boolean }> {
+    const token = await this.ensureJWT(node);
+    const q = new URLSearchParams({
+      task: taskId,
+      page: '1',
+      before: String(before > 0 ? before : 0),
+      limit: String(limit),
+    });
+    const { status, data } = await this.request<{
+      items?: Array<Record<string, unknown>>;
+      has_more?: boolean;
+      error?: string;
+    }>(node, 'GET', `/api/exploration/intents?${q.toString()}`, { token });
+    if (status !== 200) {
+      throw new Error(`GET /api/exploration/intents 失败 (${status}): ${data?.error || ''}`);
+    }
+    if (Array.isArray(data)) {
+      return { items: data as Array<Record<string, unknown>>, has_more: false };
+    }
+    return {
+      items: Array.isArray(data.items) ? data.items : [],
+      has_more: Boolean(data.has_more),
+    };
+  }
+
+  async getTaskTokenStats(node: NodePublic, taskId: string): Promise<Record<string, unknown>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<Record<string, unknown>>(
+      node,
+      'GET',
+      `/api/exploration/tokens?task=${encodeURIComponent(taskId)}`,
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/exploration/tokens 失败 (${status})`);
+    }
+    return data;
+  }
+
+  async getActivityHistory(
+    node: NodePublic,
+    taskId: string,
+    session = 'main',
+    before = 0,
+    limit = 200,
+  ): Promise<{
+    items: Array<Record<string, unknown>>;
+    snapshot_cursor: number;
+    earliest_cursor: number;
+    has_more: boolean;
+  }> {
+    const token = await this.ensureJWT(node);
+    const q = new URLSearchParams({ task: taskId, session, limit: String(limit) });
+    if (before > 0) q.set('before', String(before));
+    const { status, data } = await this.request<{
+      items?: Array<Record<string, unknown>>;
+      snapshot_cursor?: number;
+      earliest_cursor?: number;
+      has_more?: boolean;
+      error?: string;
+    }>(node, 'GET', `/api/exploration/activity/history?${q.toString()}`, { token, timeoutMs: 25000 });
+    if (status !== 200) {
+      throw new Error(`GET /api/exploration/activity/history 失败 (${status}): ${data?.error || ''}`);
+    }
+    return {
+      items: Array.isArray(data.items) ? data.items : [],
+      snapshot_cursor: Number(data.snapshot_cursor ?? 0),
+      earliest_cursor: Number(data.earliest_cursor ?? 0),
+      has_more: Boolean(data.has_more),
+    };
+  }
+
+  async getActivityDetail(node: NodePublic, taskId: string, activityId: number): Promise<string> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{ detail?: string; error?: string }>(
+      node,
+      'GET',
+      `/api/exploration/activity/${activityId}?task=${encodeURIComponent(taskId)}`,
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/exploration/activity/${activityId} 失败 (${status}): ${data?.error || ''}`);
+    }
+    return String(data.detail ?? '');
+  }
+
+  async openActivityStream(
+    node: NodePublic,
+    taskId: string,
+    since = 0,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const token = await this.ensureJWT(node);
+    const base = await this.resolveBaseUrl(node);
+    const url = `${base}/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${since}`;
+    return fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'text/event-stream',
+      },
+      signal,
+    });
+  }
+
+  async getChatStatus(node: NodePublic, taskId: string): Promise<{ running: boolean }> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{ running?: boolean }>(
+      node,
+      'GET',
+      `/api/tasks/${encodeURIComponent(taskId)}/chat/status`,
+      { token },
+    );
+    if (status !== 200) return { running: false };
+    return { running: Boolean(data.running) };
+  }
+
+  async sendChatMessage(
+    node: NodePublic,
+    taskId: string,
+    message: string,
+    attachments?: Array<{ name: string; path: string; size: number }>,
+    seg?: number,
+  ): Promise<{ reply: string; mode: string }> {
+    const token = await this.ensureJWT(node);
+    const body: Record<string, unknown> = { message };
+    if (attachments && attachments.length > 0) body.attachments = attachments;
+    if (seg !== undefined) body.seg = seg;
+    const { status, data } = await this.request<{ reply?: string; mode?: string; error?: string }>(
+      node,
+      'POST',
+      `/api/chat?task=${encodeURIComponent(taskId)}`,
+      { token, body, timeoutMs: 180000 },
+    );
+    if (status < 200 || status >= 300) {
+      throw new Error(`POST /api/chat 失败 (${status}): ${data?.error || JSON.stringify(data)}`);
+    }
+    return { reply: String(data.reply || ''), mode: String(data.mode || '') };
+  }
+
+  async stopChat(node: NodePublic, taskId: string): Promise<{ status: string }> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{ status?: string; error?: string }>(
+      node,
+      'POST',
+      `/api/tasks/${encodeURIComponent(taskId)}/chat/stop`,
+      { token, body: {} },
+    );
+    if (status < 200 || status >= 300) {
+      throw new Error(`POST /api/tasks/${taskId}/chat/stop 失败 (${status}): ${data?.error || ''}`);
+    }
+    return { status: String(data.status || 'stopped') };
+  }
+
+  async listTaskCredentials(node: NodePublic, taskId: string): Promise<Array<Record<string, unknown>>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<Array<Record<string, unknown>> | { credentials?: Array<Record<string, unknown>> }>(
+      node,
+      'GET',
+      `/api/tasks/${encodeURIComponent(taskId)}/credentials`,
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/tasks/${taskId}/credentials 失败 (${status})`);
+    }
+    if (Array.isArray(data)) return data;
+    return Array.isArray(data.credentials) ? data.credentials : [];
+  }
+
+  async listExplorationNodes(
+    node: NodePublic,
+    taskId: string,
+    page = 1,
+    size = 20,
+  ): Promise<Array<Record<string, unknown>>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{ items?: Array<Record<string, unknown>> }>(
+      node,
+      'GET',
+      `/api/exploration/nodes?task=${encodeURIComponent(taskId)}&page=${page}&size=${size}`,
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/exploration/nodes 失败 (${status})`);
+    }
+    return Array.isArray(data.items) ? data.items : [];
   }
 
   async fetchClusterSnapshot(node: NodePublic): Promise<{

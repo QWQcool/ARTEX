@@ -2,6 +2,17 @@ export type AuthType = 'password' | 'key';
 export type DeployMode = 'image' | 'source';
 export type AccessMode = 'tunnel' | 'direct';
 export type NodeStatus = 'unknown' | 'online' | 'deploying' | 'running' | 'stopped' | 'error';
+export type NavTab =
+  | 'dashboard'
+  | 'nodes'
+  | 'deploy'
+  | 'llm'
+  | 'ops'
+  | 'templates'
+  | 'dispatch'
+  | 'sessions'
+  | 'command'
+  | 'cluster';
 
 export interface OsInfo {
   id?: string;
@@ -164,10 +175,103 @@ export interface FleetSettings {
   notify_webhook_url: string;
 }
 
+export type AssetInterceptKind =
+  | 'exact_domain'
+  | 'exact_ip'
+  | 'exact_url'
+  | 'domain_suffix'
+  | 'fuzzy_domain'
+  | 'fuzzy_ip'
+  | 'fuzzy_url'
+  | 'cidr';
+
+export type AssetInterceptAction = 'block' | 'allow';
+
+export interface AssetInterceptRuleInput {
+  action: AssetInterceptAction;
+  kind: AssetInterceptKind;
+  pattern: string;
+  note: string;
+  enabled: boolean;
+}
+
+export interface TaskCredentialInput {
+  domain: string;
+  username: string;
+  password: string;
+  note?: string;
+}
+
+export interface TemplateAttachmentRecord {
+  id: string;
+  template_id: string;
+  original_name: string;
+  stored_path: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+}
+
+export interface TaskTemplateRecord {
+  id: string;
+  name: string;
+  category: string;
+  name_template: string;
+  description: string;
+  goal: string;
+  intercept_rules: AssetInterceptRuleInput[];
+  credentials: TaskCredentialInput[];
+  linked_task_hint: string;
+  scope_mode: ScopeKindMode;
+  timeout_seconds: number;
+  target_gate: boolean;
+  seed_first_intent: boolean;
+  llm_rotate: boolean;
+  coverage_enabled: boolean;
+  llm_template_ids: string[];
+  attachments: TemplateAttachmentRecord[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DispatchGroupInput {
+  id?: string;
+  label?: string;
+  template_id?: string;
+  template_name?: string;
+  targets_text: string;
+  node_ids?: string[];
+  tag_filter?: string;
+  strategy: DispatchStrategy;
+  name_template?: string;
+  category?: string;
+  description_template: string;
+  goal_template: string;
+  intercept_rules?: AssetInterceptRuleInput[];
+  credentials?: TaskCredentialInput[];
+  source_task_ids?: string[];
+  attachment_ids?: string[];
+  llm_template_ids?: string[];
+  auto_sync_missing_llm?: boolean;
+  scope_mode: ScopeKindMode;
+  timeout_seconds?: number;
+  target_gate?: boolean;
+  seed_first_intent?: boolean;
+  llm_rotate?: boolean;
+  coverage_enabled?: boolean;
+}
+
 export interface DispatchPreview {
   targets_count: number;
   nodes_count: number;
+  groups_count?: number;
+  overlap_nodes?: Array<{ node_id: string; node_name: string; groups: string[] }>;
   assignments: Array<{
+    group_index?: number;
+    group_label?: string;
+    template_name?: string;
+    llm_names?: string[];
     node_id: string;
     node_name: string;
     target: string;
@@ -185,7 +289,154 @@ export interface DispatchRecord {
   remote_task_id: string;
   status: 'success' | 'failed';
   error: string;
+  group_label?: string;
+  template_name?: string;
   created_at: string;
+}
+
+export interface SessionIndexRecord {
+  node_id: string;
+  task_id: string;
+  node_name: string;
+  task_name: string;
+  task_status: string;
+  goal_preview: string;
+  main_session_count: number;
+  current_main_seg: number;
+  worker_count: number;
+  active_worker_count: number;
+  failed_worker_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  last_activity_seq: number;
+  last_activity_ts: string;
+  last_activity_summary: string;
+  last_worker: string;
+  has_pending_intercept: boolean;
+  archived_count: number;
+  credentials?: Array<Record<string, unknown>>;
+  milestones?: Array<Record<string, unknown>>;
+  collected_at: string;
+  error: string;
+}
+
+export interface SsoSessionInfo {
+  node_id: string;
+  node_name: string;
+  proxy_port: number;
+  auto_logged_in: boolean;
+  sso_url: string;
+  direct_url: string;
+}
+
+export interface SessionHighlightItem {
+  id: string;
+  node_id: string;
+  node_name: string;
+  task_id: string;
+  task_name: string;
+  seq: number;
+  ts: string;
+  worker: string;
+  kind: string;
+  title: string;
+  tags: string[];
+  has_table: boolean;
+  content: string;
+}
+
+export interface AggregatedCredentialItem {
+  id: string;
+  source: 'task_credentials' | 'session_extract';
+  kind: string;
+  label: string;
+  domain: string;
+  username: string;
+  secret: string;
+  note: string;
+  sources: Array<{ node_id: string; node_name: string; task_id: string; seq?: number }>;
+}
+
+export interface ClusterHighlightsResponse {
+  highlights: SessionHighlightItem[];
+  credentials: AggregatedCredentialItem[];
+  milestones: Array<
+    Record<string, unknown> & {
+      node_id: string;
+      node_name: string;
+      task_id: string;
+      task_name: string;
+    }
+  >;
+  totals: {
+    sessions: number;
+    highlights: number;
+    credentials: number;
+    milestones: number;
+  };
+}
+
+export interface AgentActivityItem {
+  seq: number;
+  intent_id?: string;
+  worker: string;
+  ts: string;
+  kind: string;
+  tool?: string;
+  tool_use_id?: string;
+  is_error?: boolean;
+  summary: string;
+  detail?: string;
+  main_seg?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  metadata?: {
+    llm_transition?: {
+      mode?: string;
+      reason?: string;
+      previous?: { name?: string; model?: string };
+      next?: { name?: string; model?: string };
+    };
+  };
+}
+
+export interface TaskIntentItem {
+  id: string | number;
+  title?: string;
+  description?: string;
+  state?: string;
+  status?: string;
+  worker?: string;
+  created_at?: string;
+}
+
+export interface BroadcastResultItem {
+  node_id: string;
+  node_name: string;
+  task_id: string;
+  ok: boolean;
+  mode?: string;
+  reply?: string;
+  error?: string;
+}
+
+export interface ArchivedSearchItem {
+  node_id: string;
+  task_id: string;
+  seq: number;
+  node_name: string;
+  session_key: string;
+  worker: string;
+  ts: string;
+  kind: string;
+  tool: string;
+  is_error: boolean;
+  summary: string;
+  detail: string;
 }
 
 export interface PendingInterceptItem {

@@ -1,5 +1,17 @@
+import crypto from 'node:crypto';
 import net from 'node:net';
-import type { DispatchStrategy, NodePublic, ParsedTarget, ScopeKindMode } from './types.js';
+import type {
+  AggregatedCredentialItem,
+  ArchivedActivityRecord,
+  BatchDispatchParams,
+  DispatchGroupInput,
+  DispatchStrategy,
+  NodePublic,
+  ParsedTarget,
+  ScopeKindMode,
+  SessionHighlightItem,
+  SessionIndexRecord,
+} from './types.js';
 
 const TWO_LEVEL_TLDS = new Set([
   'co.uk',
@@ -282,6 +294,346 @@ export function renderClusterMarkdownReport(input: ClusterReportInput): string {
   }
 
   lines.push('');
+  return lines.join('\n');
+}
+
+export function extractImportantHighlights(
+  activities: ArchivedActivityRecord[],
+  sessionMetaMap?: Map<string, SessionIndexRecord>,
+): SessionHighlightItem[] {
+  const out: SessionHighlightItem[] = [];
+  for (const a of activities) {
+    if (a.session_key !== 'main' || (a.kind !== 'text' && a.kind !== 'result')) continue;
+    const content = (a.detail || a.summary || '').trim();
+    if (!content || content.length < 30) continue;
+
+    const hasTable = /\|\s*[-:]{2,}\s*\|/.test(content);
+    const tags: string[] = [];
+    if (hasTable) tags.push('表格成果');
+    if (/\b(?:sk-[a-z0-9_-]{10,}|gsk_[a-z0-9_-]{10,}|ghp_[a-z0-9]{10,}|akia[0-9a-z]{12,})\b|(?:key|token|密码|凭据|secret|api\s*key)/i.test(content)) {
+      tags.push('凭据/Key');
+    }
+    if (/漏洞|cve-\d+|xss|sqli|sql\s*注入|ssrf|rce|越权|idor|bola|root|shell|提权|未授权|高危|critical/i.test(content)) {
+      tags.push('漏洞/权限');
+    }
+    if (/总结|汇总|成果|清单|战果|结论|summary|findings|report/i.test(content)) {
+      tags.push('阶段汇总');
+    }
+
+    const isImportant = tags.length > 0 || (a.kind === 'result' && content.length >= 100) || content.length >= 280;
+    if (!isImportant) continue;
+
+    const lines = content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const headingLine = lines.find((l) => /^#{1,4}\s+/.test(l)) || lines[0] || `会话 #${a.seq}`;
+    const title = headingLine.replace(/^#+\s*/, '').slice(0, 90);
+    const meta = sessionMetaMap?.get(`${a.node_id}:${a.task_id}`);
+
+    out.push({
+      id: `${a.node_id}:${a.task_id}:${a.seq}`,
+      node_id: a.node_id,
+      node_name: a.node_name || meta?.node_name || a.node_id,
+      task_id: a.task_id,
+      task_name: meta?.task_name || `Task #${a.task_id}`,
+      seq: a.seq,
+      ts: a.ts,
+      worker: a.worker || 'mainagent',
+      kind: a.kind,
+      title,
+      tags,
+      has_table: hasTable,
+      content,
+    });
+  }
+  return out;
+}
+
+const SECRET_PATTERNS: Array<{ kind: string; label: string; regex: RegExp }> = [
+  { kind: 'anthropic_key', label: 'Anthropic Key', regex: /\bsk-ant-(?:api\d+-|oat\d+-|usr-)[A-Za-z0-9_-]{16,}\b/g },
+  { kind: 'openai_key', label: 'OpenAI Key', regex: /\bsk-(?:proj-|svcacct-)[A-Za-z0-9_-]{16,}\b/g },
+  { kind: 'groq_key', label: 'Groq Key', regex: /\bgsk_[A-Za-z0-9]{20,}\b/g },
+  { kind: 'github_token', label: 'GitHub Token', regex: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
+  { kind: 'aws_ak', label: 'AWS AccessKey', regex: /\bAKIA[0-9A-Z]{16}\b/g },
+  { kind: 'slack_token', label: 'Slack Token', regex: /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/g },
+  { kind: 'generic_sk', label: 'Generic API Key', regex: /\bsk-[A-Za-z0-9]{24,}\b/g },
+];
+
+export function extractCredentialsAndKeys(
+  sessions: SessionIndexRecord[],
+  activities: ArchivedActivityRecord[],
+): AggregatedCredentialItem[] {
+  const map = new Map<string, AggregatedCredentialItem>();
+
+  const addEntry = (
+    item: Omit<AggregatedCredentialItem, 'id' | 'sources'>,
+    src: { node_id: string; node_name: string; task_id: string; seq?: number },
+  ) => {
+    const dedupKey = `${item.source}::${item.kind}::${item.domain}::${item.username}::${item.secret}`;
+    const existing = map.get(dedupKey);
+    if (!existing) {
+      map.set(dedupKey, {
+        id: crypto.createHash('sha256').update(dedupKey).digest('hex').slice(0, 20),
+        ...item,
+        sources: [src],
+      });
+    } else if (
+      !existing.sources.some((s) => s.node_id === src.node_id && s.task_id === src.task_id)
+    ) {
+      existing.sources.push(src);
+    }
+  };
+
+  // 1. Remote structured Task Credentials from ARTEX /api/tasks/{id}/credentials
+  for (const s of sessions) {
+    for (const rawCred of s.credentials || []) {
+      const domain = String(rawCred.domain || '').trim();
+      const username = String(rawCred.username || '').trim();
+      const password = String(rawCred.password || '').trim();
+      if (!domain && !username && !password) continue;
+      addEntry(
+        {
+          source: 'task_credentials',
+          kind: 'account',
+          label: `${String(rawCred.source || 'agent')} 账号`,
+          domain,
+          username,
+          secret: password,
+          note: String(rawCred.note || ''),
+        },
+        { node_id: s.node_id, node_name: s.node_name, task_id: s.task_id },
+      );
+    }
+  }
+
+  // 2. Regex-extracted API Keys / Tokens from captured transcripts
+  for (const a of activities) {
+    const text = `${a.summary}\n${a.detail}`;
+    if (!text.trim()) continue;
+    for (const pat of SECRET_PATTERNS) {
+      pat.regex.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = pat.regex.exec(text)) !== null) {
+        const val = match[0];
+        if (/^(sk-[x*]+|.*placeholder.*|.*example.*)$/i.test(val)) continue;
+        // Skip generic_sk if already covered by more specific sk-ant-/sk-proj-/sk-svcacct- prefix
+        if (
+          pat.kind === 'generic_sk' &&
+          (val.startsWith('sk-ant-') || val.startsWith('sk-proj-') || val.startsWith('sk-svcacct-'))
+        ) {
+          continue;
+        }
+        addEntry(
+          {
+            source: 'session_extract',
+            kind: pat.kind,
+            label: pat.label,
+            domain: '',
+            username: '',
+            secret: val,
+            note: `从 ${a.worker || 'agent'} 会话 #${a.seq} 自动提取`,
+          },
+          { node_id: a.node_id, node_name: a.node_name, task_id: a.task_id, seq: a.seq },
+        );
+      }
+    }
+  }
+
+  return Array.from(map.values());
+}
+
+export function renderCredentialsExport(
+  items: AggregatedCredentialItem[],
+  format: 'csv' | 'md' | 'json',
+): string {
+  if (format === 'json') {
+    return JSON.stringify({ exported_at: new Date().toISOString(), count: items.length, credentials: items }, null, 2);
+  }
+  if (format === 'csv') {
+    const esc = (v: unknown) => {
+      const s = v === null || v === undefined ? '' : String(v);
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const rows = ['source,kind,label,domain,username,secret,sources,note'];
+    for (const it of items) {
+      const srcs = it.sources.map((s) => `${s.node_name}#${s.task_id}`).join('; ');
+      rows.push([it.source, it.kind, it.label, it.domain, it.username, it.secret, srcs, it.note].map(esc).join(','));
+    }
+    return rows.join('\n');
+  }
+  const lines = [
+    '# ARTEX 集群提取凭据与 Key 汇总',
+    '',
+    '| 来源类型 | 标签 | 域名 / 服务 | 用户名 | Secret / Key | 来源节点任务 | 备注 |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+  ];
+  for (const it of items) {
+    const srcs = it.sources.map((s) => `${s.node_name} (#${s.task_id})`).join(', ');
+    lines.push(
+      `| ${it.source} | ${it.label} | ${it.domain || '-'} | ${it.username || '-'} | \`${it.secret || '-'}\` | ${srcs} | ${(it.note || '-').replace(/\|/g, '\\|')} |`,
+    );
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+export function normalizeDispatchGroups(params: BatchDispatchParams): DispatchGroupInput[] {
+  if (Array.isArray(params.groups) && params.groups.length > 0) {
+    return params.groups;
+  }
+  return [
+    {
+      id: 'default',
+      label: params.template_name || '默认分发组',
+      template_id: params.template_id,
+      template_name: params.template_name,
+      targets_text: params.targets_text || '',
+      node_ids: params.node_ids,
+      tag_filter: params.tag_filter,
+      strategy: params.strategy || 'least_busy',
+      name_template: params.name_template,
+      category: params.category,
+      description_template: params.description_template,
+      goal_template: params.goal_template,
+      intercept_rules: params.intercept_rules,
+      credentials: params.credentials,
+      source_task_ids: params.source_task_ids,
+      attachment_ids: params.attachment_ids,
+      scope_mode: params.scope_mode || 'auto',
+      timeout_seconds: params.timeout_seconds,
+      target_gate: params.target_gate,
+      seed_first_intent: params.seed_first_intent,
+      llm_rotate: params.llm_rotate,
+      coverage_enabled: params.coverage_enabled,
+    },
+  ];
+}
+
+export interface MultiGroupAssignment {
+  groupIndex: number;
+  groupLabel: string;
+  group: DispatchGroupInput;
+  node: NodePublic;
+  target: ParsedTarget;
+}
+
+export interface MultiGroupPlan {
+  assignments: MultiGroupAssignment[];
+  overlapNodes: Array<{ node_id: string; node_name: string; groups: string[] }>;
+  totalTargets: number;
+  involvedNodeIds: string[];
+}
+
+export function buildMultiGroupDispatchPlan(
+  groups: DispatchGroupInput[],
+  allNodes: NodePublic[],
+  initialActiveCounts: Record<string, number> = {},
+): MultiGroupPlan {
+  const counts: Record<string, number> = { ...initialActiveCounts };
+  const readyNodes = allNodes.filter(
+    (n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt,
+  );
+  const nodeMap = new Map(allNodes.map((n) => [n.id, n]));
+  const nodeGroupsMap = new Map<string, Set<string>>();
+  const assignments: MultiGroupAssignment[] = [];
+  let totalTargets = 0;
+
+  for (let idx = 0; idx < groups.length; idx++) {
+    const group = groups[idx];
+    const groupLabel = (group.label || group.template_name || `分组 #${idx + 1}`).trim();
+    const targets = parseTargetsText(group.targets_text || '');
+    totalTargets += targets.length;
+    if (targets.length === 0) continue;
+
+    const candidateNodes =
+      Array.isArray(group.node_ids) && group.node_ids.length > 0
+        ? group.node_ids.map((id) => nodeMap.get(id)).filter((n): n is NodePublic => Boolean(n))
+        : readyNodes;
+
+    const assigned = assignTargetsToNodes(
+      targets,
+      candidateNodes,
+      group.strategy || 'least_busy',
+      counts,
+      group.tag_filter,
+    );
+
+    for (const item of assigned) {
+      counts[item.node.id] = (counts[item.node.id] ?? 0) + 1;
+      let set = nodeGroupsMap.get(item.node.id);
+      if (!set) {
+        set = new Set<string>();
+        nodeGroupsMap.set(item.node.id, set);
+      }
+      set.add(groupLabel);
+      assignments.push({
+        groupIndex: idx,
+        groupLabel,
+        group,
+        node: item.node,
+        target: item.target,
+      });
+    }
+  }
+
+  const overlapNodes: Array<{ node_id: string; node_name: string; groups: string[] }> = [];
+  for (const [nodeId, groupSet] of nodeGroupsMap.entries()) {
+    if (groupSet.size > 1) {
+      overlapNodes.push({
+        node_id: nodeId,
+        node_name: nodeMap.get(nodeId)?.name || nodeId,
+        groups: Array.from(groupSet),
+      });
+    }
+  }
+
+  return {
+    assignments,
+    overlapNodes,
+    totalTargets,
+    involvedNodeIds: Array.from(nodeGroupsMap.keys()),
+  };
+}
+
+export function formatAttachmentsDescriptionBlock(
+  uploaded: Array<{ name: string; abs?: string; path: string }>,
+): string {
+  if (!uploaded || uploaded.length === 0) return '';
+  const lines = uploaded.map((u) => `- ${u.name}: ${u.abs || u.path}`);
+  return `\n\n附件文件（供 Worker 用 Read/Bash 打开）：\n${lines.join('\n')}`;
+}
+
+export function deriveSessionKeyFromActivity(act: Record<string, unknown>): string {
+  const intentId = act.intent_id;
+  if (intentId !== undefined && intentId !== null && String(intentId).trim() !== '') {
+    return `intent:${String(intentId).trim()}`;
+  }
+  const worker = String(act.worker || '').trim();
+  if (worker === 'planner') return 'plan';
+  return 'main';
+}
+
+export function renderSessionArchiveMarkdown(
+  meta: { nodeName: string; taskId: string; taskName?: string },
+  activities: ArchivedActivityRecord[],
+): string {
+  const lines: string[] = [
+    `# ARTEX Agent 会话归档 · ${meta.taskName || `Task #${meta.taskId}`}`,
+    '',
+    `- **节点**: ${meta.nodeName}`,
+    `- **Task ID**: ${meta.taskId}`,
+    `- **归档条数**: ${activities.length}`,
+    '',
+    '---',
+    '',
+  ];
+  for (const a of activities) {
+    const header = `### [#${a.seq}] ${a.worker || 'agent'} · ${a.kind}${a.tool ? ` (${a.tool})` : ''} · ${a.ts}`;
+    lines.push(header);
+    if (a.summary) lines.push('', a.summary);
+    if (a.detail && a.detail !== a.summary) {
+      lines.push('', '```text', a.detail, '```');
+    }
+    lines.push('');
+  }
   return lines.join('\n');
 }
 

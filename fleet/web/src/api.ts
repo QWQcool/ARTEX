@@ -1,4 +1,4 @@
-import type { JobStreamEvent } from './types';
+import type { AgentActivityItem, JobStreamEvent } from './types';
 
 const TOKEN_KEY = 'artex_fleet_panel_token';
 
@@ -22,7 +22,7 @@ export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<
   if (tok) {
     headers.set('Authorization', `Bearer ${tok}`);
   }
-  if (init.body && !headers.has('Content-Type')) {
+  if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
@@ -46,6 +46,67 @@ export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<
     throw new Error(errMsg);
   }
   return data as T;
+}
+
+export async function apiUploadRawFile<T>(url: string, file: File): Promise<T> {
+  const headers = new Headers({
+    'Content-Type': 'application/octet-stream',
+    'X-File-Name': encodeURIComponent(file.name),
+    'X-File-Mime': file.type || 'application/octet-stream',
+  });
+  const tok = getPanelToken();
+  if (tok) {
+    headers.set('Authorization', `Bearer ${tok}`);
+  }
+
+  const buf = await file.arrayBuffer();
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: buf,
+  });
+  if (res.status === 401) {
+    unauthorizedHandler?.();
+  }
+  const text = await res.text();
+  let data: unknown = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { error: text };
+    }
+  }
+  if (!res.ok) {
+    const errMsg = (data as { error?: string })?.error || `上传失败 (${res.status})`;
+    throw new Error(errMsg);
+  }
+  return data as T;
+}
+
+export function openNodeSessionStream(
+  nodeId: string,
+  taskId: string,
+  since: number,
+  onActivity: (act: AgentActivityItem) => void,
+  onError?: () => void,
+): () => void {
+  const url = withTokenQuery(
+    `/api/nodes/${encodeURIComponent(nodeId)}/tasks/${encodeURIComponent(taskId)}/sessions/stream?since=${since}`,
+  );
+  const es = new EventSource(url);
+  es.onmessage = (msg) => {
+    try {
+      const parsed = JSON.parse(msg.data) as AgentActivityItem;
+      onActivity(parsed);
+    } catch {
+      // ignore parse errors
+    }
+  };
+  es.onerror = () => {
+    onError?.();
+  };
+  return () => es.close();
 }
 
 export function openJobStream(
