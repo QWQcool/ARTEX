@@ -15,9 +15,11 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Rocket,
+  ScrollText,
   Search,
   Send,
   Server,
+  Settings,
   ShieldCheck,
   Sun,
   Unplug,
@@ -28,6 +30,7 @@ import { apiFetch, getPanelToken, onUnauthorized, setPanelToken } from './api';
 import { CommandPalette } from './components/CommandPalette';
 import { CopyButton } from './components/CopyButton';
 import { Drawer } from './components/Drawer';
+import { DEFAULT_ENABLED_MODULES, FleetSettingsModal } from './components/FleetSettingsModal';
 import { Modal } from './components/Modal';
 import { NodeConsoleWorkspace } from './components/NodeConsoleWorkspace';
 import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS } from './components/ui';
@@ -39,6 +42,7 @@ import { DashboardPage } from './pages/DashboardPage';
 import { DeployPage } from './pages/DeployPage';
 import { DispatchPage } from './pages/DispatchPage';
 import { LLMHubPage } from './pages/LLMHubPage';
+import { LogsPage } from './pages/LogsPage';
 import { NodesPage } from './pages/NodesPage';
 import { OperationsPage } from './pages/OperationsPage';
 import { ReportsPage } from './pages/ReportsPage';
@@ -46,6 +50,8 @@ import { TaskTemplatesPage } from './pages/TaskTemplatesPage';
 import type {
   BackupRecord,
   ClusterSummary,
+  FleetEnabledModules,
+  FleetSettings,
   HealthInfo,
   JobRecord,
   LLMTemplatePublic,
@@ -69,6 +75,7 @@ const VALID_TABS: NavTab[] = [
   'reports',
   'command',
   'cluster',
+  'logs',
 ];
 
 function parseHashTab(): NavTab {
@@ -93,6 +100,12 @@ export const App: React.FC = () => {
   const [taskTemplates, setTaskTemplates] = useState<TaskTemplateRecord[]>([]);
   const [backups, setBackups] = useState<BackupRecord[]>([]);
   const [cluster, setCluster] = useState<ClusterSummary | null>(null);
+  const [fleetSettings, setFleetSettings] = useState<FleetSettings>({
+    auto_sync_enabled: true,
+    auto_sync_interval_sec: 30,
+    notify_webhook_url: '',
+    enabled_modules: DEFAULT_ENABLED_MODULES,
+  });
 
   const [preselectedDeployIds, setPreselectedDeployIds] = useState<string[]>([]);
   const [preselectedDispatchTemplateId, setPreselectedDispatchTemplateId] = useState<string | null>(null);
@@ -100,8 +113,9 @@ export const App: React.FC = () => {
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [syncingCluster, setSyncingCluster] = useState(false);
 
-  // Command Palette & Tunnel drawer
+  // Command Palette, Settings & Tunnel drawer
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [tunnelDrawerOpen, setTunnelDrawerOpen] = useState(false);
 
   // Panel lock modal
@@ -175,7 +189,7 @@ export const App: React.FC = () => {
         setAuthLocked(true);
         return;
       }
-      const [nRes, jRes, tRes, tplRes, taskTplRes, bRes, cRes] = await Promise.all([
+      const [nRes, jRes, tRes, tplRes, taskTplRes, bRes, cRes, sRes] = await Promise.all([
         apiFetch<{ nodes: NodePublic[] }>('/api/nodes'),
         apiFetch<{ jobs: JobRecord[] }>('/api/jobs?limit=30'),
         apiFetch<{ tunnels: TunnelInfo[] }>('/api/tunnels'),
@@ -183,6 +197,7 @@ export const App: React.FC = () => {
         apiFetch<{ templates: TaskTemplateRecord[] }>('/api/task-templates'),
         apiFetch<{ backups: BackupRecord[] }>('/api/backups'),
         apiFetch<ClusterSummary>('/api/cluster/summary'),
+        apiFetch<{ settings: FleetSettings }>('/api/settings/fleet'),
       ]);
       setNodes(nRes.nodes);
       setJobs(jRes.jobs);
@@ -191,6 +206,9 @@ export const App: React.FC = () => {
       setTaskTemplates(taskTplRes.templates);
       setBackups(bRes.backups);
       setCluster(cRes);
+      if (sRes?.settings) {
+        setFleetSettings(sRes.settings);
+      }
       setAuthLocked(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -381,8 +399,22 @@ export const App: React.FC = () => {
   };
 
   const pendingCount = cluster?.totals.pending_intercepts ?? 0;
+  const enabledModules: FleetEnabledModules = fleetSettings.enabled_modules ?? DEFAULT_ENABLED_MODULES;
+  const isModuleEnabled = useCallback(
+    (id: NavTab) => (id in enabledModules ? enabledModules[id as keyof FleetEnabledModules] !== false : true),
+    [enabledModules],
+  );
 
-  const navGroups: Array<{
+  useEffect(() => {
+    if (!isModuleEnabled(tab)) {
+      setTab('dashboard');
+      if (window.location.hash !== '#dashboard') {
+        window.location.hash = 'dashboard';
+      }
+    }
+  }, [tab, isModuleEnabled]);
+
+  const rawNavGroups: Array<{
     section: string;
     items: Array<{
       id: NavTab;
@@ -415,10 +447,17 @@ export const App: React.FC = () => {
         { id: 'sessions', label: 'Agent 会话', icon: MessageSquare },
         { id: 'reports', label: '报告中心', icon: FileSpreadsheet },
         { id: 'command', label: '审批与监控', icon: ShieldCheck, badge: pendingCount },
-        { id: 'cluster', label: '数据汇总', icon: Database },
+        { id: 'cluster', label: '漏洞与任务', icon: Database },
+        { id: 'logs', label: '日志中心', icon: ScrollText },
       ],
     },
   ];
+  const navGroups = rawNavGroups
+    .map((grp) => ({
+      ...grp,
+      items: grp.items.filter((it) => isModuleEnabled(it.id)),
+    }))
+    .filter((grp) => grp.items.length > 0);
 
   const allNavItems = navGroups.flatMap((g) => g.items);
 
@@ -560,9 +599,9 @@ export const App: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => navigateTab('cluster')}
+              onClick={() => navigateTab(isModuleEnabled('cluster') ? 'cluster' : 'dashboard')}
               className="hidden md:inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-subtle border border-line text-[11px] text-ink-secondary hover:border-line-strong tabular-nums"
-              title="点击查看跨节点数据汇总"
+              title="点击查看跨节点漏洞与任务"
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
               <span>节点 {health?.running_nodes ?? 0}/{health?.total_nodes ?? 0}</span>
@@ -582,7 +621,7 @@ export const App: React.FC = () => {
               <kbd className="px-1 py-0.5 text-[10px] font-mono rounded bg-surface border border-line">Ctrl+K</kbd>
             </button>
 
-            {pendingCount > 0 && (
+            {enabledModules.command !== false && pendingCount > 0 && (
               <button
                 type="button"
                 onClick={() => navigateTab('command')}
@@ -594,9 +633,14 @@ export const App: React.FC = () => {
             )}
 
             {cluster?.auto_sync?.enabled && (
-              <span className="hidden xl:inline-flex px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300">
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="hidden xl:inline-flex px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                title="点击管理巡检周期或模块开关"
+              >
                 自动巡检: {cluster.auto_sync.interval_sec}s
-              </span>
+              </button>
             )}
 
             <button
@@ -630,6 +674,17 @@ export const App: React.FC = () => {
                   <span className="hidden md:inline">暗夜</span>
                 </>
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              title="系统设置与模块开关"
+              aria-label="系统设置与模块开关"
+              className="px-2.5 py-1.5 rounded-lg border border-line bg-subtle hover:bg-muted-bg text-ink-secondary flex items-center gap-1.5 transition-colors"
+            >
+              <Settings className="w-3.5 h-3.5 text-brand-fg" />
+              <span className="hidden md:inline">设置</span>
             </button>
 
             <span className="hidden 2xl:inline text-ink-muted">AES-256-GCM Vault</span>
@@ -789,6 +844,10 @@ export const App: React.FC = () => {
               notify={notify}
             />
           )}
+
+          {tab === 'logs' && (
+            <LogsPage nodes={nodes} jobs={jobs} onRefreshJobs={refreshAll} notify={notify} />
+          )}
         </main>
       </div>
 
@@ -810,6 +869,7 @@ export const App: React.FC = () => {
         nodes={nodes}
         taskTemplates={taskTemplates}
         theme={theme}
+        enabledModules={enabledModules}
         onNavigate={navigateTab}
         onOpenSession={openSession}
         onEnterNodePanel={(node) => void handleEnterNodePanel(node)}
@@ -818,7 +878,20 @@ export const App: React.FC = () => {
         onSyncCluster={() => void handleSyncCluster()}
         onCollectSessions={() => void handleCollectSessionsQuick()}
         onOpenTunnels={() => setTunnelDrawerOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
         onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+      />
+
+      <FleetSettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={fleetSettings}
+        autoSync={cluster?.auto_sync ?? null}
+        onSaved={(next) => {
+          setFleetSettings(next);
+          void refreshAll();
+        }}
+        notify={notify}
       />
 
       {/* SSH Tunnels Drawer */}

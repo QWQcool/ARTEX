@@ -233,6 +233,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const a = Buffer.from(pw);
     const b = Buffer.from(config.adminPassword);
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      db.addLog({ level: 'warn', category: 'system', title: '面板登录失败：管理密码错误' });
       res.status(401).json({ error: '管理密码错误' });
       return;
     }
@@ -329,6 +330,14 @@ export function createApiApp(deps: RouterDeps): express.Express {
       access_mode: body.access_mode || (derivedUrl ? 'direct' : 'tunnel'),
       artex_password: body.artex_password,
     });
+    db.addLog({
+      level: 'info',
+      category: 'node',
+      node_id: created.id,
+      node_name: created.name,
+      title: `接入节点「${created.name}」`,
+      detail: `${created.host}:${created.artex_port} (${created.access_mode})`,
+    });
     res.status(201).json({ node: created });
   });
 
@@ -366,6 +375,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
   });
 
   app.delete('/api/nodes/:id', (req, res) => {
+    const existing = db.getNode(req.params.id);
     nodeProxies?.closeProxy(req.params.id);
     tunnels.closeTunnel(req.params.id);
     const ok = db.deleteNode(req.params.id);
@@ -373,6 +383,13 @@ export function createApiApp(deps: RouterDeps): express.Express {
       res.status(404).json({ error: '节点不存在' });
       return;
     }
+    db.addLog({
+      level: 'info',
+      category: 'node',
+      node_id: req.params.id,
+      node_name: existing?.name || '',
+      title: `移除节点「${existing?.name || req.params.id}」`,
+    });
     res.json({ ok: true });
   });
 
@@ -1047,6 +1064,13 @@ export function createApiApp(deps: RouterDeps): express.Express {
         );
       }
 
+      db.addLog({
+        level: 'info',
+        category: 'sub2api',
+        title: `Sub2API 导入 ${imported.length} 个模型模板（新增 ${createdCount} / 更新 ${updatedCount}）`,
+        detail: syncNodeIds.length > 0 ? `并已下发至 ${syncNodeIds.length} 台节点` : '',
+      });
+
       res.json({
         imported,
         created_count: createdCount,
@@ -1105,6 +1129,12 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const body = req.body as FleetSettingsPatch;
     const settings = db.saveFleetSettings(body);
     scheduler?.reconfigure();
+    db.addLog({
+      level: 'info',
+      category: 'system',
+      title: '更新系统设置与模块开关',
+      detail: `自动巡检=${settings.auto_sync_enabled ? `${settings.auto_sync_interval_sec}s` : '关闭'} · 审批监控=${settings.enabled_modules.command ? '开' : '关'} · 日志=${settings.enabled_modules.logs ? '开' : '关'}`,
+    });
     res.json({
       settings,
       auto_sync: scheduler?.getStatus() ?? null,
@@ -1340,6 +1370,13 @@ export function createApiApp(deps: RouterDeps): express.Express {
         paused_as_idle: Boolean(body.paused_as_idle),
         auto_watch: Boolean(body.auto_watch),
         items: itemsInput,
+      });
+
+      db.addLog({
+        level: 'info',
+        category: 'dispatch',
+        title: `创建 1:1 附件分发批次「${batch.label}」(${itemsInput.length} 个文件)`,
+        detail: `auto_watch=${batch.auto_watch ? '开' : '关'} · paused_as_idle=${batch.paused_as_idle ? '开' : '关'}`,
       });
 
       if (body.dispatch_immediately === false) {
@@ -1856,6 +1893,12 @@ export function createApiApp(deps: RouterDeps): express.Express {
         importedCount++;
       }
 
+      db.addLog({
+        level: 'info',
+        category: 'template',
+        title: `从节点导入任务模板 (${importedCount} 个)`,
+        detail: `跳过已存在 ${skipped} 个`,
+      });
       res.json({ imported_count: importedCount, skipped, templates: db.listTaskTemplates() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1889,6 +1932,12 @@ export function createApiApp(deps: RouterDeps): express.Express {
         llm_template_ids: Array.isArray(body.llm_template_ids) ? body.llm_template_ids : [],
         attachment_ids: Array.isArray(body.attachment_ids) ? body.attachment_ids : [],
       });
+      db.addLog({
+        level: 'info',
+        category: 'template',
+        title: `创建任务模板「${created.name}」`,
+        detail: created.category ? `分类: ${created.category}` : '',
+      });
       res.status(201).json({ template: created });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1902,6 +1951,12 @@ export function createApiApp(deps: RouterDeps): express.Express {
         res.status(404).json({ error: '任务模板不存在' });
         return;
       }
+      db.addLog({
+        level: 'info',
+        category: 'template',
+        title: `更新任务模板「${updated.name}」`,
+        detail: updated.category ? `分类: ${updated.category}` : '',
+      });
       res.json({ template: updated });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1909,6 +1964,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
   });
 
   app.delete('/api/task-templates/:id', (req, res) => {
+    const existing = db.getTaskTemplate(req.params.id);
     const out = db.deleteTaskTemplate(req.params.id);
     if (!out.deleted) {
       res.status(404).json({ error: '任务模板不存在' });
@@ -1917,6 +1973,11 @@ export function createApiApp(deps: RouterDeps): express.Express {
     for (const p of out.attachmentPaths) {
       safeUnlinkAttachment(p);
     }
+    db.addLog({
+      level: 'info',
+      category: 'template',
+      title: `删除任务模板「${existing?.name || req.params.id}」`,
+    });
     res.json({ ok: true });
   });
 
@@ -2941,6 +3002,21 @@ export function createApiApp(deps: RouterDeps): express.Express {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="artex-cluster-export.json"');
     res.send(JSON.stringify({ exported_at: generatedAt, deduplicated: dedup, tasks: state.tasks, findings: chosenFindings }, null, 2));
+  });
+
+  // ── Fleet Operation & Scheduling Logs ─────────────────────────────────────
+  app.get('/api/logs/events', (req, res) => {
+    const level = typeof req.query.level === 'string' ? req.query.level : '';
+    const category = typeof req.query.category === 'string' ? req.query.category : '';
+    const node_id = typeof req.query.node_id === 'string' ? req.query.node_id : '';
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 100));
+    res.json(db.listLogs({ level, category, node_id, q, limit }));
+  });
+
+  app.delete('/api/logs/events', (_req, res) => {
+    const cleared = db.clearLogs();
+    res.json({ ok: true, cleared });
   });
 
   // ── Serve Built Frontend SPA ──────────────────────────────────────────────

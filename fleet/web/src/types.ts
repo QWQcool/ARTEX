@@ -14,7 +14,8 @@ export type NavTab =
   | 'sessions'
   | 'reports'
   | 'command'
-  | 'cluster';
+  | 'cluster'
+  | 'logs';
 
 export interface OsInfo {
   id?: string;
@@ -306,10 +307,44 @@ export interface AutoSyncStatus {
   last_file_watch_at?: string;
 }
 
+export type FleetLogLevel = 'info' | 'warn' | 'error';
+export type FleetLogCategory =
+  | 'dispatch'
+  | 'file_watch'
+  | 'template'
+  | 'llm'
+  | 'sub2api'
+  | 'session'
+  | 'sync'
+  | 'node'
+  | 'system';
+
+export interface FleetLogRecord {
+  id: number;
+  ts: string;
+  level: FleetLogLevel;
+  category: FleetLogCategory;
+  node_id: string;
+  node_name: string;
+  title: string;
+  detail: string;
+}
+
+export interface FleetEnabledModules {
+  command: boolean;
+  deploy: boolean;
+  ops: boolean;
+  sessions: boolean;
+  reports: boolean;
+  cluster: boolean;
+  logs: boolean;
+}
+
 export interface FleetSettings {
   auto_sync_enabled: boolean;
   auto_sync_interval_sec: number;
   notify_webhook_url: string;
+  enabled_modules?: FleetEnabledModules;
   custom_deploy_mode?: DeployMode;
   custom_image_prefix?: string;
   custom_image_tag?: string;

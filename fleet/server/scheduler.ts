@@ -88,6 +88,13 @@ export class AutoSyncScheduler {
     try {
       const dispatched = await this.orchestrator.tickAutoWatchFileBatches();
       this.lastFileWatchAt = new Date().toISOString();
+      if (dispatched > 0) {
+        this.db.addLog({
+          level: 'info',
+          category: 'file_watch',
+          title: `后台自动补发下发 ${dispatched} 个附件任务`,
+        });
+      }
       return dispatched;
     } catch {
       return 0;
@@ -106,6 +113,12 @@ export class AutoSyncScheduler {
       await this.checkAndNotifyPendingIntercepts();
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
+      this.db.addLog({
+        level: 'warn',
+        category: 'sync',
+        title: '集群定时巡检异常',
+        detail: this.lastError,
+      });
     } finally {
       this.running = false;
     }
@@ -113,6 +126,7 @@ export class AutoSyncScheduler {
 
   private async checkAndNotifyPendingIntercepts(): Promise<void> {
     const settings = this.db.getFleetSettings();
+    if (settings.enabled_modules?.command === false) return;
     const nodes = this.db.listNodes();
     const nodeNames = new Map(nodes.map((n) => [n.id, n.name]));
     const snapshots = this.db.listSnapshots();

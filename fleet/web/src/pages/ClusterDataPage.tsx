@@ -163,7 +163,7 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
       {/* Header Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-ink">分布式集群数据汇总中心</h2>
+          <h2 className="text-base font-semibold text-ink">漏洞与任务中心</h2>
         </div>
         <div className="flex flex-wrap gap-2">
           <button

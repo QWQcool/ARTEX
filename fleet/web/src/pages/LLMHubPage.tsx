@@ -503,7 +503,7 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
         </div>
         {!telemetry || telemetry.pools.length === 0 ? (
           <div className="py-8 text-center text-xs text-ink-muted border border-dashed border-line rounded-lg">
-            暂无集群 LLM Pool 遥测快照（可在「集群总览」或「数据汇总」同步集群快照）。
+            暂无集群 LLM Pool 遥测快照（可在「集群总览」或「漏洞与任务」同步集群快照）。
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

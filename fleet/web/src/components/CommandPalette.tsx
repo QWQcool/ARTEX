@@ -10,12 +10,14 @@ import {
   Moon,
   Network,
   RefreshCw,
+  ScrollText,
   Search,
   Server,
+  Settings,
   Sun,
   Terminal,
 } from 'lucide-react';
-import type { NavTab, NodePublic, TaskTemplateRecord } from '../types';
+import type { FleetEnabledModules, NavTab, NodePublic, TaskTemplateRecord } from '../types';
 import { StatusBadge } from './StatusBadge';
 
 export interface CommandItem {
@@ -34,6 +36,7 @@ interface CommandPaletteProps {
   nodes: NodePublic[];
   taskTemplates: TaskTemplateRecord[];
   theme: 'dark' | 'light';
+  enabledModules?: FleetEnabledModules;
   onNavigate: (tab: NavTab) => void;
   onOpenSession: (nodeId: string, taskId?: string) => void;
   onEnterNodePanel: (node: NodePublic) => void;
@@ -42,6 +45,7 @@ interface CommandPaletteProps {
   onSyncCluster: () => void;
   onCollectSessions: () => void;
   onOpenTunnels: () => void;
+  onOpenSettings?: () => void;
   onToggleTheme: () => void;
 }
 
@@ -51,6 +55,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   nodes,
   taskTemplates,
   theme,
+  enabledModules,
   onNavigate,
   onOpenSession,
   onEnterNodePanel,
@@ -59,6 +64,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onSyncCluster,
   onCollectSessions,
   onOpenTunnels,
+  onOpenSettings,
   onToggleTheme,
 }) => {
   const [query, setQuery] = useState('');
@@ -74,7 +80,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   }, [open]);
 
   const allItems = useMemo<CommandItem[]>(() => {
-    const pages: CommandItem[] = [
+    const rawPages: CommandItem[] = [
       { id: 'nav:dashboard', group: '页面导航', title: '集群总览', subtitle: '节点健康与状态', icon: Layers, run: () => onNavigate('dashboard') },
       { id: 'nav:connect', group: '页面导航', title: '接入 ARTEX', subtitle: 'URL 直连 / SSH 纳管 / 自定义源', icon: Link2, run: () => onNavigate('connect') },
       { id: 'nav:nodes', group: '页面导航', title: '服务器管理', subtitle: 'SSH 凭据与环境探测', icon: Server, run: () => onNavigate('nodes') },
@@ -86,13 +92,32 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       { id: 'nav:sessions', group: '页面导航', title: 'Agent 会话', subtitle: '双栏会话工作台、批量群发与战果汇总', icon: MessageSquare, run: () => onNavigate('sessions') },
       { id: 'nav:reports', group: '页面导航', title: '报告中心', subtitle: '集群原生 Markdown 报告查看与导出', icon: FileSpreadsheet, run: () => onNavigate('reports') },
       { id: 'nav:command', group: '页面导航', title: '审批与监控', subtitle: '拦截审批与 LLM 状态池', icon: RefreshCw, run: () => onNavigate('command') },
-      { id: 'nav:cluster', group: '页面导航', title: '数据汇总', subtitle: '跨节点任务与漏洞汇总导出', icon: Layers, run: () => onNavigate('cluster') },
+      { id: 'nav:cluster', group: '页面导航', title: '漏洞与任务', subtitle: '跨节点去重漏洞与任务批量控制', icon: Layers, run: () => onNavigate('cluster') },
+      { id: 'nav:logs', group: '页面导航', title: '日志中心', subtitle: '操作审计、批量作业与节点容器日志', icon: ScrollText, run: () => onNavigate('logs') },
     ];
+    const pages = enabledModules
+      ? rawPages.filter((p) => {
+          const k = p.id.replace('nav:', '');
+          return k in enabledModules ? enabledModules[k as keyof FleetEnabledModules] !== false : true;
+        })
+      : rawPages;
 
     const quick: CommandItem[] = [
       { id: 'act:sync', group: '集群快捷动作', title: '立即同步全集群数据', subtitle: '刷新任务、漏洞与待审批收件箱', icon: RefreshCw, run: onSyncCluster },
       { id: 'act:collect-sess', group: '集群快捷动作', title: '收集全集群 Agent 会话索引', subtitle: '批量抓取各节点任务主 Agent 与 Worker 状态', icon: MessageSquare, run: onCollectSessions },
       { id: 'act:tunnels', group: '集群快捷动作', title: '查看 SSH 本地隧道池', subtitle: '管理 127.0.0.1 安全端口转发', icon: Network, run: onOpenTunnels },
+      ...(onOpenSettings
+        ? [
+            {
+              id: 'act:settings',
+              group: '集群快捷动作' as const,
+              title: '系统设置与功能模块开关',
+              subtitle: '按需开启/隐藏侧边栏模块、配置自动巡检与告警 Webhook',
+              icon: Settings,
+              run: onOpenSettings,
+            },
+          ]
+        : []),
       {
         id: 'act:theme',
         group: '集群快捷动作',
@@ -147,6 +172,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     nodes,
     taskTemplates,
     theme,
+    enabledModules,
     onNavigate,
     onOpenSession,
     onEnterNodePanel,
@@ -155,6 +181,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onSyncCluster,
     onCollectSessions,
     onOpenTunnels,
+    onOpenSettings,
     onToggleTheme,
   ]);
 

@@ -1003,6 +1003,12 @@ export class FleetOrchestrator {
     if (nodes.length === 0) throw new Error('请至少选择一个节点');
 
     const namesSummary = tpls.map((t) => t.name).join(', ');
+    this.db.addLog({
+      level: 'info',
+      category: 'llm',
+      title: `发起 LLM 配置同步 (${nodes.length} 台节点)`,
+      detail: namesSummary,
+    });
     return this.createAndLaunch(
       'sync_llm',
       { node_ids: nodeIds, template_ids: tpls.map((t) => t.id), template_names: namesSummary },
@@ -1329,6 +1335,12 @@ export class FleetOrchestrator {
       byNode.set(a.node.id, arr);
     }
     const targetNodes = this.resolveNodes(plan.involvedNodeIds);
+    this.db.addLog({
+      level: 'info',
+      category: 'dispatch',
+      title: `发起批量任务分发 (${hydratedGroups.length} 组 / ${plan.assignments.length} 个目标)`,
+      detail: `涉及节点: ${targetNodes.map((n) => n.name).join(', ')}`,
+    });
 
     return this.createAndLaunch(
       'dispatch',
@@ -1551,6 +1563,12 @@ export class FleetOrchestrator {
         ? templateIds.map((id) => this.db.getTaskTemplate(id)).filter((t): t is NonNullable<typeof t> => Boolean(t))
         : this.db.listTaskTemplates();
     if (templates.length === 0) throw new Error('没有可同步的任务模板');
+    this.db.addLog({
+      level: 'info',
+      category: 'template',
+      title: `同步 ${templates.length} 个任务模板至 ${nodes.length} 台节点`,
+      detail: templates.map((t) => t.name).join(', '),
+    });
 
     return this.createAndLaunch(
       'sync_task_templates',
@@ -1914,6 +1932,15 @@ export class FleetOrchestrator {
           error: err instanceof Error ? err.message : String(err),
         });
       }
+    });
+
+    const okCnt = results.filter((r) => r.ok).length;
+    const failCnt = results.length - okCnt;
+    this.db.addLog({
+      level: failCnt > 0 ? 'warn' : 'info',
+      category: 'session',
+      title: `会话消息群发完成 (成功 ${okCnt} / 失败 ${failCnt})`,
+      detail: message ? message.slice(0, 200) : `[${files.length} 个附件]`,
     });
 
     return results;
@@ -2317,6 +2344,14 @@ export class FleetOrchestrator {
             group_label: batch.label || '附件 1:1 分发',
             template_name: batch.template_name || '',
           });
+          this.db.addLog({
+            level: 'info',
+            category: 'file_watch',
+            node_id: node.id,
+            node_name: node.name,
+            title: `附件分发成功：${item.file_name} → ${taskName}`,
+            detail: `task_id=${remoteId || '-'} · ${scopeNote}`,
+          });
           dispatchedNow++;
           touchedNodeIds.push(node.id);
         } catch (err) {
@@ -2337,6 +2372,14 @@ export class FleetOrchestrator {
             error: msg,
             group_label: batch.label || '附件 1:1 分发',
             template_name: batch.template_name || '',
+          });
+          this.db.addLog({
+            level: 'error',
+            category: 'file_watch',
+            node_id: node.id,
+            node_name: node.name,
+            title: `附件分发失败：${item.file_name}`,
+            detail: msg,
           });
         } finally {
           this.inFlightFileNodes.delete(node.id);
@@ -2360,6 +2403,14 @@ export class FleetOrchestrator {
       last_tick_at: new Date().toISOString(),
       last_note: summaryNote,
     })!;
+    if (dispatchedNow > 0 || nextStatus === 'completed') {
+      this.db.addLog({
+        level: 'info',
+        category: 'file_watch',
+        title: `队列「${finalBatch.label || finalBatch.id.slice(0, 8)}」${nextStatus === 'completed' ? '已完成' : '本轮调度'}`,
+        detail: summaryNote,
+      });
+    }
 
     return {
       batch: finalBatch,

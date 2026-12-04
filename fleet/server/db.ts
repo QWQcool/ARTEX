@@ -17,6 +17,10 @@ import type {
   FileDispatchBatchStatus,
   FileDispatchItemRecord,
   FileDispatchItemStatus,
+  FleetEnabledModules,
+  FleetLogCategory,
+  FleetLogLevel,
+  FleetLogRecord,
   FleetSettings,
   FleetSettingsPatch,
   JobKind,
@@ -47,6 +51,29 @@ import type {
 } from './types.js';
 
 type Row = Record<string, unknown>;
+
+export const DEFAULT_ENABLED_MODULES: FleetEnabledModules = {
+  command: true,
+  deploy: true,
+  ops: true,
+  sessions: true,
+  reports: true,
+  cluster: true,
+  logs: true,
+};
+
+export function normalizeEnabledModules(raw: unknown): FleetEnabledModules {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    command: src.command !== false,
+    deploy: src.deploy !== false,
+    ops: src.ops !== false,
+    sessions: src.sessions !== false,
+    reports: src.reports !== false,
+    cluster: src.cluster !== false,
+    logs: src.logs !== false,
+  };
+}
 
 export function normalizeHeartbeatSeconds(val: unknown): number {
   const n = Number(val);
@@ -364,6 +391,20 @@ export class FleetDB {
       );
 
       CREATE INDEX IF NOT EXISTS idx_file_dispatch_items_batch ON file_dispatch_items(batch_id, seq);
+
+      CREATE TABLE IF NOT EXISTS fleet_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        level TEXT NOT NULL DEFAULT 'info',
+        category TEXT NOT NULL DEFAULT 'system',
+        node_id TEXT NOT NULL DEFAULT '',
+        node_name TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_fleet_logs_cat_lvl ON fleet_logs(category, level);
+      CREATE INDEX IF NOT EXISTS idx_fleet_logs_node ON fleet_logs(node_id);
     `);
 
     // Recover any interrupted 'dispatching' file items back to 'pending' on startup
@@ -1022,10 +1063,12 @@ export class FleetDB {
     const map = new Map(rows.map((r) => [r.key, r.value]));
     const interval = Number.parseInt(map.get('auto_sync_interval_sec') || '30', 10);
     const customMode = map.get('custom_deploy_mode');
+    const rawModules = parseJsonObject<Partial<FleetEnabledModules>>(map.get('enabled_modules_json'), {});
     return {
       auto_sync_enabled: map.get('auto_sync_enabled') !== 'false',
       auto_sync_interval_sec: Number.isFinite(interval) && interval >= 10 ? Math.min(3600, interval) : 30,
       notify_webhook_url: map.get('notify_webhook_url') || '',
+      enabled_modules: normalizeEnabledModules(rawModules),
       custom_deploy_mode: customMode === 'source' ? 'source' : 'image',
       custom_image_prefix: map.get('custom_image_prefix') || '',
       custom_image_tag: map.get('custom_image_tag') || '',
@@ -1062,6 +1105,10 @@ export class FleetDB {
         patch.notify_webhook_url !== undefined
           ? patch.notify_webhook_url.trim()
           : current.notify_webhook_url,
+      enabled_modules: normalizeEnabledModules({
+        ...current.enabled_modules,
+        ...(patch.enabled_modules || {}),
+      }),
       custom_deploy_mode: patch.custom_deploy_mode ?? current.custom_deploy_mode ?? 'image',
       custom_image_prefix:
         patch.custom_image_prefix !== undefined
@@ -1093,6 +1140,7 @@ export class FleetDB {
     stmt.run('auto_sync_enabled', next.auto_sync_enabled ? 'true' : 'false', ts);
     stmt.run('auto_sync_interval_sec', String(next.auto_sync_interval_sec), ts);
     stmt.run('notify_webhook_url', next.notify_webhook_url, ts);
+    stmt.run('enabled_modules_json', JSON.stringify(next.enabled_modules), ts);
     stmt.run('custom_deploy_mode', next.custom_deploy_mode || 'image', ts);
     stmt.run('custom_image_prefix', next.custom_image_prefix || '', ts);
     stmt.run('custom_image_tag', next.custom_image_tag || '', ts);
@@ -2071,6 +2119,90 @@ export class FleetDB {
     this.db
       .prepare("UPDATE file_dispatch_batches SET status = 'cancelled', auto_watch = 0, updated_at = ? WHERE id = ?")
       .run(ts, batchId);
+    return Number(info.changes);
+  }
+
+  addLog(input: {
+    level?: FleetLogLevel;
+    category?: FleetLogCategory;
+    node_id?: string;
+    node_name?: string;
+    title: string;
+    detail?: string;
+  }): FleetLogRecord {
+    const ts = nowIso();
+    const level: FleetLogLevel = input.level === 'warn' || input.level === 'error' ? input.level : 'info';
+    const category: FleetLogCategory = input.category || 'system';
+    const nodeId = (input.node_id || '').trim();
+    const nodeName = (input.node_name || '').trim();
+    const title = String(input.title || '').trim() || '(no title)';
+    const detail = String(input.detail || '').slice(0, 8000);
+    const info = this.db
+      .prepare(
+        `INSERT INTO fleet_logs (ts, level, category, node_id, node_name, title, detail)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(ts, level, category, nodeId, nodeName, title, detail);
+    const id = Number(info.lastInsertRowid);
+    if (id % 50 === 0) {
+      this.db
+        .prepare('DELETE FROM fleet_logs WHERE id <= (SELECT MAX(id) - 2000 FROM fleet_logs)')
+        .run();
+    }
+    return { id, ts, level, category, node_id: nodeId, node_name: nodeName, title, detail };
+  }
+
+  listLogs(opts?: {
+    level?: string;
+    category?: string;
+    node_id?: string;
+    q?: string;
+    limit?: number;
+  }): { events: FleetLogRecord[]; total: number } {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts?.level?.trim()) {
+      clauses.push('level = ?');
+      params.push(opts.level.trim());
+    }
+    if (opts?.category?.trim()) {
+      clauses.push('category = ?');
+      params.push(opts.category.trim());
+    }
+    if (opts?.node_id?.trim()) {
+      clauses.push('node_id = ?');
+      params.push(opts.node_id.trim());
+    }
+    if (opts?.q?.trim()) {
+      const pattern = `%${opts.q.trim()}%`;
+      clauses.push('(title LIKE ? OR detail LIKE ? OR node_name LIKE ?)');
+      params.push(pattern, pattern, pattern);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(500, Number(opts?.limit) || 100));
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM fleet_logs ${whereSql}`)
+      .get(...params) as { cnt: number };
+    const rows = this.db
+      .prepare(`SELECT * FROM fleet_logs ${whereSql} ORDER BY id DESC LIMIT ?`)
+      .all(...params, limit) as Row[];
+    return {
+      total: Number(countRow?.cnt || 0),
+      events: rows.map((r) => ({
+        id: Number(r.id),
+        ts: String(r.ts),
+        level: (String(r.level) as FleetLogLevel) || 'info',
+        category: (String(r.category) as FleetLogCategory) || 'system',
+        node_id: String(r.node_id || ''),
+        node_name: String(r.node_name || ''),
+        title: String(r.title || ''),
+        detail: String(r.detail || ''),
+      })),
+    };
+  }
+
+  clearLogs(): number {
+    const info = this.db.prepare('DELETE FROM fleet_logs').run();
     return Number(info.changes);
   }
 }
