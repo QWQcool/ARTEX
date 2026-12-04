@@ -18,6 +18,7 @@ import { apiFetch } from '../api';
 import { StatusBadge } from './StatusBadge';
 import { BTN_ACCENT, BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from './ui';
 import type {
+  GatewayProtocol,
   JobRecord,
   LLMTemplatePublic,
   NodePublic,
@@ -83,6 +84,8 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
   const [innerTab, setInnerTab] = useState<InnerTab>('models');
 
   // Config form state (secrets stay blank unless editing/replacing)
+  const [gatewayTypeInput, setGatewayTypeInput] = useState<GatewayProtocol>('auto');
+  const [userIdInput, setUserIdInput] = useState('');
   const [baseUrlInput, setBaseUrlInput] = useState('');
   const [emailInput, setEmailInput] = useState('');
   const [adminKeyInput, setAdminKeyInput] = useState('');
@@ -138,6 +141,8 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
         overview: Sub2ApiOverview | null;
       }>('/api/sub2api/overview');
       setConfig(res.config);
+      setGatewayTypeInput(res.config.gateway_type || 'auto');
+      setUserIdInput(res.config.user_id || '');
       setBaseUrlInput(res.config.base_url);
       setEmailInput(res.config.email);
       setOverview(res.overview);
@@ -185,6 +190,8 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
     setSavingConfig(true);
     try {
       const payload: Record<string, unknown> = {
+        gateway_type: gatewayTypeInput,
+        user_id: userIdInput.trim(),
         base_url: baseUrlInput.trim(),
         email: emailInput.trim(),
         enabled: true,
@@ -206,7 +213,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
       setAdminKeyInput('');
       setPasswordInput('');
       setClientKeyInput('');
-      notify('success', 'Sub2API 连接配置已保存');
+      notify('success', '中转网关连接配置已保存');
       await loadOverview();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
@@ -219,6 +226,8 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
     setTesting(true);
     try {
       const payload: Record<string, unknown> = {
+        gateway_type: gatewayTypeInput,
+        user_id: userIdInput.trim(),
         base_url: baseUrlInput.trim(),
         email: emailInput.trim(),
       };
@@ -233,9 +242,10 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
       setOverview(res.overview);
       syncDraftsFromModels(res.overview.models || [], res.overview.base_url);
       if (res.ok) {
-        notify('success', `Sub2API 连通成功（模式: ${formatModeLabel(res.overview.mode)}）`);
+        const gwName = res.overview.system_name || (res.overview.gateway_type === 'new-api' ? 'New API' : 'Sub2API');
+        notify('success', `${gwName} 连通成功（模式: ${formatModeLabel(res.overview.mode)}）`);
       } else {
-        notify('error', res.overview.error || 'Sub2API 连通失败');
+        notify('error', res.overview.error || '网关连通失败');
       }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
@@ -273,11 +283,13 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
     if (!newKeyName.trim()) return;
     setCreatingKey(true);
     try {
+      const grp = overview?.groups.find((g) => String(g.id) === newKeyGroupId);
       const res = await apiFetch<{ key: { id: string; name: string } }>('/api/sub2api/keys', {
         method: 'POST',
         body: JSON.stringify({
           name: newKeyName.trim(),
           group_id: newKeyGroupId ? Number(newKeyGroupId) : null,
+          group_name: grp?.name,
         }),
       });
       setNewKeyName('');
@@ -375,6 +387,12 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
   const activeKeyCount = overview?.api_keys.filter((k) => k.status.toLowerCase() === 'active').length ?? 0;
   const selectedKeyObj = overview?.api_keys.find((k) => k.id === selectedKeyId);
 
+  const isNewApiMode =
+    gatewayTypeInput === 'new-api' ||
+    (gatewayTypeInput === 'auto' && overview?.gateway_type === 'new-api');
+  const detectedGwLabel =
+    overview?.system_name || (overview?.gateway_type === 'new-api' ? 'New API' : 'Sub2API');
+
   return (
     <div className="space-y-5">
       {/* Connection Config Card */}
@@ -382,18 +400,18 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
         <div className="px-4 py-3 border-b border-line flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 min-w-0">
             <Link2 className="w-4 h-4 text-brand-fg shrink-0" />
-            <span className="font-semibold text-ink">Sub2API 网关连接配置</span>
+            <span className="font-semibold text-ink">中转网关连接配置（Sub2API / New API 双协议）</span>
             {overview?.connected ? (
               <span className="px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 font-medium inline-flex items-center gap-1">
-                <CheckCircle2 className="w-3 h-3" /> {formatModeLabel(overview.mode)}
-                {overview.version ? ` · v${overview.version}` : ''}
+                <CheckCircle2 className="w-3 h-3" /> {detectedGwLabel} · {formatModeLabel(overview.mode)}
+                {overview.version ? ` · v${overview.version.replace(/^v/i, '')}` : ''}
               </span>
             ) : config?.base_url ? (
               <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-600 dark:text-amber-400">
                 已配置待测试
               </span>
             ) : (
-              <span className="text-ink-muted">支持 Admin Key / 账户 JWT / Client API Key</span>
+              <span className="text-ink-muted">自动兼容 Wei-Shaw/sub2api 与 QuantumNous/new-api · One API</span>
             )}
           </div>
 
@@ -420,19 +438,34 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
         {configOpen && (
           <div className="p-4 space-y-4 text-xs">
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-ink-muted mb-1">网关协议类型</label>
+                <select
+                  value={gatewayTypeInput}
+                  onChange={(e) => setGatewayTypeInput(e.target.value as GatewayProtocol)}
+                  className={SELECT_CLS}
+                >
+                  <option value="auto">自动识别 (Sub2API / New API)</option>
+                  <option value="new-api">New API / One API</option>
+                  <option value="sub2api">Sub2API (Wei-Shaw)</option>
+                </select>
+              </div>
+
               <div className="lg:col-span-2">
-                <label className="block text-ink-muted mb-1">Sub2API 网关地址 *</label>
+                <label className="block text-ink-muted mb-1">网关地址 *</label>
                 <input
                   value={baseUrlInput}
                   onChange={(e) => setBaseUrlInput(e.target.value)}
-                  placeholder="https://sub2api.example.com 或 http://127.0.0.1:8080"
+                  placeholder="https://sub2api.example.com 或 http://127.0.0.1:3000"
                   className={`${INPUT_CLS} font-mono`}
                 />
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-ink-muted">Admin API Key (x-api-key)</label>
+                  <label className="text-ink-muted">
+                    {isNewApiMode ? 'System Access Token (系统访问令牌)' : 'Admin API Key / Access Token'}
+                  </label>
                   {config?.has_admin_api_key && (
                     <button
                       type="button"
@@ -447,24 +480,26 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
                   type="password"
                   value={adminKeyInput}
                   onChange={(e) => setAdminKeyInput(e.target.value)}
-                  placeholder={config?.has_admin_api_key ? '已保存（留空保持不变）' : '管理员全量读取 Key（可选）'}
+                  placeholder={config?.has_admin_api_key ? '已保存（留空保持不变）' : isNewApiMode ? 'New API 系统访问令牌（可选）' : '管理员 Key（可选）'}
                   className={`${INPUT_CLS} font-mono`}
                 />
               </div>
 
               <div>
-                <label className="block text-ink-muted mb-1">账户邮箱 (获取余额 / 创建 Key)</label>
+                <label className="block text-ink-muted mb-1">
+                  {isNewApiMode ? '用户名 (Username)' : '账户邮箱 / 用户名'}
+                </label>
                 <input
                   value={emailInput}
                   onChange={(e) => setEmailInput(e.target.value)}
-                  placeholder="user@example.com（可选）"
+                  placeholder={isNewApiMode ? 'root 或普通用户名（可选）' : 'user@example.com（可选）'}
                   className={INPUT_CLS}
                 />
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-ink-muted">账户密码</label>
+                  <label className="text-ink-muted">登录密码</label>
                   {config?.has_password && (
                     <button
                       type="button"
@@ -484,7 +519,19 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
                 />
               </div>
 
-              <div>
+              {gatewayTypeInput !== 'sub2api' && (
+                <div>
+                  <label className="block text-ink-muted mb-1">New-Api-User ID (Access Token 必填)</label>
+                  <input
+                    value={userIdInput}
+                    onChange={(e) => setUserIdInput(e.target.value)}
+                    placeholder="默认为 1（系统管理员 ID）"
+                    className={`${INPUT_CLS} font-mono`}
+                  />
+                </div>
+              )}
+
+              <div className={gatewayTypeInput !== 'sub2api' ? 'lg:col-span-2' : 'lg:col-span-3'}>
                 <div className="flex items-center justify-between mb-1">
                   <label className="text-ink-muted">默认 Client API Key (sk-...)</label>
                   {config?.has_client_api_key && (
@@ -501,7 +548,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
                   type="password"
                   value={clientKeyInput}
                   onChange={(e) => setClientKeyInput(e.target.value)}
-                  placeholder={config?.has_client_api_key ? '已加密保存（留空保持不变）' : '用于探测 /v1/models 与下发节点'}
+                  placeholder={config?.has_client_api_key ? '已加密保存（留空保持不变）' : '用于探测 /v1/models 与直接下发 ARTEX 节点'}
                   className={`${INPUT_CLS} font-mono`}
                 />
               </div>
@@ -557,13 +604,13 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
               </div>
               <div className="text-[11px] text-ink-muted mt-0.5">
                 {overview.profile
-                  ? `${overview.profile.email || overview.profile.username} · 并发 ${overview.profile.concurrency}`
+                  ? `${overview.profile.email || overview.profile.username}${overview.profile.concurrency > 0 ? ` · 并发 ${overview.profile.concurrency}` : ` · ${overview.profile.role}`}`
                   : '仅 Admin/Client Key 模式'}
               </div>
             </div>
 
             <div className="bg-surface border border-line rounded-xl p-3.5">
-              <div className="text-xs text-ink-muted">Sub2API 分组</div>
+              <div className="text-xs text-ink-muted">{detectedGwLabel} 分组</div>
               <div className="text-lg font-bold text-brand-fg mt-1 tabular-nums">{overview.groups.length}</div>
               <div className="text-[11px] text-ink-muted mt-0.5">可用调度分组</div>
             </div>
@@ -639,7 +686,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
             <div className="bg-surface border border-line rounded-xl p-4 space-y-4 text-xs">
               <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
                 <div className="md:col-span-4">
-                  <label className="block text-ink-muted mb-1">选用 Sub2API Key（探测与下发凭据）</label>
+                  <label className="block text-ink-muted mb-1">选用网关 API Key（探测与下发凭据）</label>
                   <select
                     value={selectedKeyId}
                     onChange={(e) => setSelectedKeyId(e.target.value)}
@@ -888,13 +935,14 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
           {/* Inner Tab 2: API Keys & Groups */}
           {innerTab === 'keys' && (
             <div className="space-y-4 text-xs">
-              {config?.has_password && config?.email && (
+              {((config?.has_password && config?.email) ||
+                (overview.gateway_type === 'new-api' && config?.has_admin_api_key)) && (
                 <form
                   onSubmit={handleCreateKey}
                   className="bg-surface border border-line rounded-xl p-3.5 flex flex-wrap items-center gap-3"
                 >
                   <span className="font-semibold text-ink inline-flex items-center gap-1.5">
-                    <Plus className="w-3.5 h-3.5 text-brand-fg" /> 在 Sub2API 新建 Key
+                    <Plus className="w-3.5 h-3.5 text-brand-fg" /> 在 {detectedGwLabel} 新建 Key
                   </span>
                   <input
                     required

@@ -588,7 +588,12 @@ export interface DeployParams {
   skills_dir?: string;
 }
 
+export type GatewayProtocol = 'auto' | 'sub2api' | 'new-api';
+export type DetectedGatewayProtocol = 'sub2api' | 'new-api';
+
 export interface Sub2ApiConfigPublic {
+  gateway_type: GatewayProtocol;
+  user_id: string;
   base_url: string;
   email: string;
   enabled: boolean;
@@ -600,6 +605,8 @@ export interface Sub2ApiConfigPublic {
 }
 
 export interface Sub2ApiConfigPatch {
+  gateway_type?: GatewayProtocol;
+  user_id?: string;
   base_url?: string;
   email?: string;
   enabled?: boolean;
@@ -609,6 +616,8 @@ export interface Sub2ApiConfigPatch {
 }
 
 export interface Sub2ApiSecrets {
+  gateway_type: GatewayProtocol;
+  user_id: string;
   base_url: string;
   email: string;
   enabled: boolean;
@@ -714,6 +723,8 @@ export interface Sub2ApiDiscoveredModel {
 
 export interface Sub2ApiOverview {
   connected: boolean;
+  gateway_type?: DetectedGatewayProtocol;
+  system_name?: string;
   base_url: string;
   mode: 'admin_key' | 'jwt_admin' | 'jwt_user' | 'client_key' | 'none';
   version: string;

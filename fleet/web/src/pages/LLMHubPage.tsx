@@ -210,9 +210,9 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
               }`}
             >
               <Link2 className="w-3.5 h-3.5" />
-              Sub2API 网关同步
+              中转网关同步 (Sub2API / New API)
               {sub2apiConfigured && (
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" title="已配置 Sub2API" />
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" title="已配置中转网关" />
               )}
             </button>
           </div>

@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Archive,
+  BookOpen,
   CheckSquare,
+  Code2,
   Download,
   ExternalLink,
   FileCode2,
   FileText,
+  LayoutList,
+  Maximize2,
+  Minimize2,
   RefreshCw,
   Search,
 } from 'lucide-react';
@@ -13,8 +18,12 @@ import { apiFetch, withTokenQuery } from '../api';
 import { CopyButton } from '../components/CopyButton';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { StatusBadge } from '../components/StatusBadge';
+import { StructuredReportView } from '../components/StructuredReportView';
 import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from '../components/ui';
+import { parseArtexReportMarkdown } from '../reportParser';
 import type { ClusterReportSummaryItem, NodePublic, TaskReportRecord } from '../types';
+
+type ReportViewMode = 'structured' | 'rendered' | 'raw';
 
 interface ReportsPageProps {
   nodes: NodePublic[];
@@ -44,6 +53,15 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
   const [activeReport, setActiveReport] = useState<TaskReportRecord | null>(null);
   const [loadingReport, setLoadingReport] = useState(false);
   const [reportError, setReportError] = useState('');
+  const [viewMode, setViewMode] = useState<ReportViewMode>('structured');
+  const [wideFocus, setWideFocus] = useState(false);
+
+  const parsedReport = useMemo(
+    () => (activeReport?.markdown ? parseArtexReportMarkdown(activeReport.markdown) : null),
+    [activeReport?.markdown],
+  );
+  const effectiveViewMode: ReportViewMode =
+    viewMode === 'structured' && !parsedReport?.isStructured ? 'rendered' : viewMode;
 
   const loadCatalog = useCallback(async () => {
     setLoadingList(true);
@@ -245,7 +263,9 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
           >
             <option value="">全部状态</option>
             <option value="running">运行中</option>
+            <option value="done">已完成 (done)</option>
             <option value="completed">已完成</option>
+            <option value="paused">已暂停</option>
             <option value="stopped">已停止</option>
             <option value="failed">失败</option>
           </select>
@@ -261,6 +281,15 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
         </div>
         <button
           type="button"
+          onClick={() => setWideFocus((v) => !v)}
+          className={`px-3 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+          title={wideFocus ? '显示左侧任务目录' : '收起任务目录以宽屏阅读'}
+        >
+          {wideFocus ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          {wideFocus ? '显示目录' : '宽屏阅读'}
+        </button>
+        <button
+          type="button"
           disabled={loadingList}
           onClick={() => void loadCatalog()}
           className={`px-3 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
@@ -272,6 +301,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       {/* Split Pane */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Left Task Catalog */}
+        {!wideFocus && (
         <div className="lg:col-span-4 bg-surface border border-line rounded-xl overflow-hidden">
           <div className="px-3.5 py-2.5 border-b border-line flex items-center justify-between text-xs bg-subtle/40">
             <button
@@ -347,12 +377,13 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
             )}
           </div>
         </div>
+        )}
 
         {/* Right Markdown Viewer */}
-        <div className="lg:col-span-8 bg-surface border border-line rounded-xl overflow-hidden min-h-[460px] flex flex-col">
+        <div className={`${wideFocus ? 'lg:col-span-12' : 'lg:col-span-8'} bg-surface border border-line rounded-xl overflow-hidden min-h-[500px] flex flex-col`}>
           {activeReport ? (
             <>
-              <div className="px-4 py-3 border-b border-line flex flex-wrap items-center justify-between gap-2 bg-subtle/40">
+              <div className="px-4 py-3 border-b border-line flex flex-wrap items-center justify-between gap-2.5 bg-subtle/40">
                 <div className="min-w-0">
                   <div className="text-sm font-semibold text-ink truncate flex items-center gap-2">
                     <FileText className="w-4 h-4 text-brand-fg shrink-0" />
@@ -364,6 +395,43 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <div className="inline-flex rounded-lg bg-surface border border-line p-0.5 text-[11px] mr-1">
+                    {parsedReport?.isStructured && (
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('structured')}
+                        className={`px-2 py-1 rounded-md inline-flex items-center gap-1 transition-colors ${
+                          effectiveViewMode === 'structured'
+                            ? 'bg-primary text-primary-ink font-medium'
+                            : 'text-ink-secondary hover:text-ink'
+                        }`}
+                      >
+                        <LayoutList className="w-3 h-3" /> 结构化阅读
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('rendered')}
+                      className={`px-2 py-1 rounded-md inline-flex items-center gap-1 transition-colors ${
+                        effectiveViewMode === 'rendered'
+                          ? 'bg-primary text-primary-ink font-medium'
+                          : 'text-ink-secondary hover:text-ink'
+                      }`}
+                    >
+                      <BookOpen className="w-3 h-3" /> 渲染文档
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('raw')}
+                      className={`px-2 py-1 rounded-md inline-flex items-center gap-1 transition-colors ${
+                        effectiveViewMode === 'raw'
+                          ? 'bg-primary text-primary-ink font-medium'
+                          : 'text-ink-secondary hover:text-ink'
+                      }`}
+                    >
+                      <Code2 className="w-3 h-3" /> 原始 MD
+                    </button>
+                  </div>
                   <button
                     type="button"
                     disabled={loadingReport}
@@ -395,11 +463,19 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                 </div>
               </div>
 
-              <div className="p-5 flex-1 max-h-[calc(100vh-17rem)] overflow-y-auto">
+              <div className="p-5 sm:p-6 flex-1 max-h-[calc(100vh-14.5rem)] overflow-y-auto">
                 {loadingReport && !activeReport.markdown ? (
                   <div className="py-20 text-center text-xs text-ink-muted">正在加载报告...</div>
                 ) : activeReport.markdown ? (
-                  <MarkdownContent content={activeReport.markdown} />
+                  effectiveViewMode === 'structured' && parsedReport ? (
+                    <StructuredReportView parsed={parsedReport} />
+                  ) : effectiveViewMode === 'raw' ? (
+                    <pre className="p-4 rounded-xl border border-zinc-800 bg-zinc-950 text-zinc-200 font-mono text-xs leading-6 whitespace-pre-wrap break-words">
+                      {activeReport.markdown}
+                    </pre>
+                  ) : (
+                    <MarkdownContent content={activeReport.markdown} />
+                  )
                 ) : (
                   <div className="py-20 text-center text-xs text-ink-muted">暂无报告内容</div>
                 )}

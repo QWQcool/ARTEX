@@ -1,5 +1,7 @@
 import { maskSecret } from './crypto.js';
 import type {
+  DetectedGatewayProtocol,
+  GatewayProtocol,
   LLMTemplateInput,
   Sub2ApiAccount,
   Sub2ApiApiKeyPublic,
@@ -234,8 +236,15 @@ export async function fetchSub2ApiModelsForKey(
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const ownedBy = asStr(rec?.owned_by || rec?.provider);
+    const endpoints = Array.isArray(rec?.supported_endpoint_types)
+      ? rec.supported_endpoint_types.map((e) => asStr(e).toLowerCase())
+      : [];
+    const inferredPlatform =
+      endpoints.includes('anthropic') && !endpoints.includes('openai')
+        ? 'anthropic'
+        : opts?.platform || ownedBy;
     const derived = deriveArtexTemplateFromSub2Api(origin, id, {
-      platform: opts?.platform || ownedBy,
+      platform: inferredPlatform,
       groupName: opts?.groupName,
     });
     out.push({
@@ -371,11 +380,474 @@ function normalizeDashboardStats(data: unknown): Sub2ApiDashboardStats | null {
   };
 }
 
+async function newApiRawJson(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 15000,
+): Promise<{ parsed: unknown; headers: Headers }> {
+  const headers = new Headers(init.headers);
+  if (!headers.has('Accept')) headers.set('Accept', 'application/json');
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(url, {
+    ...init,
+    headers,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await res.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+  const obj = asRecord(parsed);
+  if (!res.ok) {
+    const errMsg = asStr(obj?.message || obj?.error || obj?.detail) || text.slice(0, 200) || `HTTP ${res.status}`;
+    throw new Error(`HTTP ${res.status}: ${errMsg}`);
+  }
+  if (obj && typeof obj.success === 'boolean' && !obj.success) {
+    throw new Error(asStr(obj.message || obj.message_key || obj.error) || 'New API 请求失败');
+  }
+  return { parsed: parsed ?? {}, headers: res.headers };
+}
+
+function extractCookieHeader(headers: Headers): string {
+  const withGetSet = headers as unknown as { getSetCookie?: () => string[] };
+  const rawList = typeof withGetSet.getSetCookie === 'function'
+    ? withGetSet.getSetCookie()
+    : headers.get('set-cookie')
+      ? [headers.get('set-cookie')!]
+      : [];
+  return rawList
+    .map((c) => c.split(';')[0].trim())
+    .filter((pair) => pair.includes('='))
+    .join('; ');
+}
+
+function newApiChannelPlatform(channelType: number): string {
+  switch (channelType) {
+    case 1:
+    case 3:
+    case 8:
+    case 20:
+      return 'openai';
+    case 14:
+      return 'anthropic';
+    case 24:
+      return 'gemini';
+    case 40:
+      return 'doubao';
+    default:
+      return `channel-${channelType || 0}`;
+  }
+}
+
+function normalizeNewApiSk(rawKey: string): { usableRaw: string; hint: string; hasKey: boolean } {
+  const trimmed = rawKey.trim();
+  if (!trimmed) return { usableRaw: '', hint: '', hasKey: false };
+  if (isLikelyRedacted(trimmed)) return { usableRaw: '', hint: trimmed, hasKey: false };
+  const normalized = trimmed.startsWith('sk-') ? trimmed : `sk-${trimmed}`;
+  return { usableRaw: normalized, hint: maskSecret(normalized), hasKey: true };
+}
+
+function normalizeNewApiToken(
+  rec: Record<string, unknown>,
+  quotaPerUnit: number,
+  source: 'user' | 'admin_group' | 'client_config' = 'user',
+): { publicKey: Sub2ApiApiKeyPublic; rawKey: string } {
+  const id = asStr(rec.id || rec.name || Math.random());
+  const { usableRaw, hint, hasKey } = normalizeNewApiSk(asStr(rec.key));
+  const unlimited = Boolean(rec.unlimited_quota);
+  const remainQuota = unlimited ? 0 : Number((asNum(rec.remain_quota) / quotaPerUnit).toFixed(4));
+  const usedQuota = Number((asNum(rec.used_quota) / quotaPerUnit).toFixed(4));
+  const groupName = asStr(rec.group || 'default');
+  const status = asNum(rec.status, 1) === 1 ? 'active' : 'disabled';
+  const expiredTs = asNum(rec.expired_time, -1);
+  const expiresAt = expiredTs > 0 ? new Date(expiredTs * 1000).toISOString() : '';
+
+  return {
+    publicKey: {
+      id,
+      name: asStr(rec.name) || `token-${id}`,
+      key_hint: hint,
+      has_key: hasKey,
+      group_id: null,
+      group_name: groupName,
+      platform: '',
+      status,
+      quota: remainQuota,
+      quota_used: usedQuota,
+      current_concurrency: 0,
+      rate_limit_5h: 0,
+      rate_limit_1d: 0,
+      rate_limit_7d: 0,
+      usage_5h: 0,
+      usage_1d: 0,
+      usage_7d: 0,
+      expires_at: expiresAt,
+      source,
+    },
+    rawKey: usableRaw,
+  };
+}
+
+export async function detectGatewayProtocol(
+  origin: string,
+  configured: GatewayProtocol = 'auto',
+): Promise<{ kind: DetectedGatewayProtocol; statusData: Record<string, unknown> | null }> {
+  if (configured === 'sub2api') {
+    return { kind: 'sub2api', statusData: null };
+  }
+
+  let statusData: Record<string, unknown> | null = null;
+  try {
+    const res = await fetch(`${origin}/api/status`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (res.ok) {
+      const parsed = (await res.json()) as unknown;
+      const obj = asRecord(parsed);
+      const dataObj = asRecord(obj?.data);
+      if (
+        obj?.success === true &&
+        dataObj &&
+        ('system_name' in dataObj || 'quota_per_unit' in dataObj || 'version' in dataObj)
+      ) {
+        statusData = dataObj;
+        return { kind: 'new-api', statusData };
+      }
+    }
+  } catch {
+    // ignore status probe failure and fall back cleanly
+  }
+
+  if (configured === 'new-api') {
+    return { kind: 'new-api', statusData };
+  }
+  return { kind: 'sub2api', statusData: null };
+}
+
+async function loginNewApi(
+  origin: string,
+  username: string,
+  password: string,
+): Promise<{ headers: Record<string, string>; user: Record<string, unknown> | null; userId: string }> {
+  const { parsed, headers } = await newApiRawJson(`${origin}/api/user/login`, {
+    method: 'POST',
+    body: JSON.stringify({ username: username.trim(), password }),
+  });
+  const obj = asRecord(parsed) || {};
+  const user = asRecord(obj.data);
+  const userId = asStr(user?.id);
+  const cookie = extractCookieHeader(headers);
+  const token = asStr(user?.token);
+  const authHeaders: Record<string, string> = {};
+  if (cookie) authHeaders.Cookie = cookie;
+  else if (token) authHeaders.Authorization = `Bearer ${token}`;
+  else throw new Error('New API 登录未返回会话 Cookie 或 Token');
+  if (userId) authHeaders['New-Api-User'] = userId;
+  return { headers: authHeaders, user, userId };
+}
+
+async function fetchNewApiOverviewInternal(
+  origin: string,
+  secrets: Sub2ApiSecrets,
+  initialStatusData: Record<string, unknown> | null,
+): Promise<{ overview: Sub2ApiOverview; rawKeysById: Map<string, string> }> {
+  const warnings: string[] = [];
+  const rawKeysById = new Map<string, string>();
+
+  let statusData = initialStatusData;
+  if (!statusData) {
+    try {
+      const { parsed } = await newApiRawJson(`${origin}/api/status`, {}, 6000);
+      statusData = asRecord(asRecord(parsed)?.data);
+    } catch (err) {
+      warnings.push(`New API 状态探测失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  const version = asStr(statusData?.version).replace(/^v/i, '');
+  const systemName = asStr(statusData?.system_name) || 'New API';
+  const quotaPerUnit = Math.max(1, asNum(statusData?.quota_per_unit, 500000));
+
+  const groupsMap = new Map<number, Sub2ApiGroup>();
+  const pricingEndpoints = new Map<string, string[]>();
+  const pricingModels: Sub2ApiDiscoveredModel[] = [];
+
+  try {
+    const { parsed } = await newApiRawJson(`${origin}/api/pricing`, {}, 8000);
+    const pr = asRecord(parsed);
+    const groupRatio = asRecord(pr?.group_ratio) || {};
+    const usableGroup = asRecord(pr?.usable_group) || {};
+    const autoGroups = Array.isArray(pr?.auto_groups) ? pr.auto_groups.map((x) => asStr(x)).filter(Boolean) : [];
+    const allGroupNames = Array.from(
+      new Set([...autoGroups, ...Object.keys(groupRatio), ...Object.keys(usableGroup)].filter(Boolean)),
+    );
+    allGroupNames.forEach((gName, idx) => {
+      groupsMap.set(idx + 1, {
+        id: idx + 1,
+        name: gName,
+        description: asStr(usableGroup[gName]) || gName,
+        platform: '',
+        rate_multiplier: asNum(groupRatio[gName], 1),
+        is_exclusive: false,
+        status: 'active',
+        subscription_type: 'standard',
+        daily_limit_usd: null,
+        weekly_limit_usd: null,
+        monthly_limit_usd: null,
+      });
+    });
+
+    for (const item of extractItems(pr?.data)) {
+      const modelId = asStr(item.model_name || item.id);
+      if (!modelId) continue;
+      const eps = Array.isArray(item.supported_endpoint_types)
+        ? item.supported_endpoint_types.map((e) => asStr(e).toLowerCase())
+        : [];
+      pricingEndpoints.set(modelId, eps);
+      const platformHint = eps.includes('anthropic') && !eps.includes('openai') ? 'anthropic' : asStr(item.owner_by || 'openai');
+      const derived = deriveArtexTemplateFromSub2Api(origin, modelId, { platform: platformHint });
+      pricingModels.push({
+        id: modelId,
+        owned_by: asStr(item.owner_by || platformHint),
+        suggested_format: derived.format,
+        suggested_base_url: derived.base_url,
+        suggested_name: derived.name,
+      });
+    }
+  } catch {
+    // /api/pricing is optional on older One API builds
+  }
+
+  const accessToken = secrets.admin_api_key.trim();
+  const hasLoginCreds = Boolean(secrets.email.trim() && secrets.password);
+  const clientKey = secrets.client_api_key.trim();
+
+  let cookieSession: { headers: Record<string, string>; user: Record<string, unknown> | null; userId: string } | null = null;
+  if (hasLoginCreds) {
+    try {
+      cookieSession = await loginNewApi(origin, secrets.email, secrets.password);
+    } catch (err) {
+      warnings.push(`New API 登录失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  const tokenHeaders: Record<string, string> | null = accessToken
+    ? {
+        Authorization: `Bearer ${accessToken}`,
+        'New-Api-User': secrets.user_id.trim() || cookieSession?.userId || '1',
+      }
+    : null;
+  const authHeaders: Record<string, string> | null = tokenHeaders || cookieSession?.headers || null;
+
+  let profile: Sub2ApiProfile | null = null;
+  let roleNum = asNum(cookieSession?.user?.role, 0);
+  const keysMap = new Map<string, Sub2ApiApiKeyPublic>();
+  let accounts: Sub2ApiAccount[] = [];
+  let dashboardStats: Sub2ApiDashboardStats | null = null;
+  let authSuccess = false;
+
+  if (authHeaders) {
+    const [selfRes, tokRes] = await Promise.allSettled([
+      newApiRawJson(`${origin}/api/user/self`, { headers: authHeaders }),
+      newApiRawJson(`${origin}/api/token/?p=0&size=100`, { headers: authHeaders }),
+    ]);
+
+    if (selfRes.status === 'fulfilled') {
+      authSuccess = true;
+      const u = asRecord(asRecord(selfRes.value.parsed)?.data) || cookieSession?.user;
+      if (u) {
+        roleNum = asNum(u.role, roleNum);
+        const quota = asNum(u.quota);
+        const usedQuota = asNum(u.used_quota);
+        profile = {
+          id: (u.id as number | string) ?? '',
+          email: asStr(u.email),
+          username: asStr(u.username || u.display_name),
+          role: roleNum >= 100 ? 'root' : roleNum >= 10 ? 'admin' : 'user',
+          balance: Number((quota / quotaPerUnit).toFixed(4)),
+          frozen_balance: 0,
+          concurrency: 0,
+          status: asNum(u.status, 1) === 1 ? 'active' : 'disabled',
+          total_recharged: Number(((quota + usedQuota) / quotaPerUnit).toFixed(4)),
+        };
+      }
+    } else {
+      warnings.push(`拉取用户信息失败: ${selfRes.reason instanceof Error ? selfRes.reason.message : String(selfRes.reason)}`);
+    }
+
+    if (tokRes.status === 'fulfilled') {
+      authSuccess = true;
+      const d = asRecord(tokRes.value.parsed)?.data;
+      const tokenItems = extractItems(asRecord(d)?.items ?? d);
+      for (const rec of tokenItems) {
+        const { publicKey, rawKey } = normalizeNewApiToken(rec, quotaPerUnit, 'user');
+        keysMap.set(publicKey.id, publicKey);
+        if (rawKey) rawKeysById.set(publicKey.id, rawKey);
+      }
+    } else {
+      warnings.push(`拉取令牌列表失败: ${tokRes.reason instanceof Error ? tokRes.reason.message : String(tokRes.reason)}`);
+    }
+
+    if (roleNum >= 10 || Boolean(accessToken)) {
+      try {
+        const chRes = await newApiRawJson(`${origin}/api/channel/?p=0&page_size=100`, { headers: authHeaders });
+        const d = asRecord(chRes.parsed)?.data;
+        const chItems = extractItems(asRecord(d)?.items ?? d);
+        accounts = chItems.map((ch) => ({
+          id: asNum(ch.id),
+          name: asStr(ch.name) || `channel-${asNum(ch.id)}`,
+          platform: newApiChannelPlatform(asNum(ch.type)),
+          type: String(ch.type ?? ''),
+          concurrency: 0,
+          priority: asNum(ch.priority),
+          rate_multiplier: 1,
+          status: asNum(ch.status, 1) === 1 ? 'active' : 'disabled',
+          error_message: '',
+          last_used_at: asNum(ch.test_time) > 0 ? new Date(asNum(ch.test_time) * 1000).toISOString() : '',
+          expires_at: '',
+        }));
+      } catch {
+        // non-admin tokens return 401/403 on /api/channel; ignore quietly
+      }
+    }
+  }
+
+  if (clientKey) {
+    const normalizedClient = clientKey.startsWith('sk-') ? clientKey : `sk-${clientKey}`;
+    rawKeysById.set('__client__', normalizedClient);
+    keysMap.set('__client__', {
+      id: '__client__',
+      name: '已配置的默认 Client Key',
+      key_hint: maskSecret(normalizedClient),
+      has_key: true,
+      group_id: null,
+      group_name: 'default',
+      platform: '',
+      status: 'active',
+      quota: 0,
+      quota_used: 0,
+      current_concurrency: 0,
+      rate_limit_5h: 0,
+      rate_limit_1d: 0,
+      rate_limit_7d: 0,
+      usage_5h: 0,
+      usage_1d: 0,
+      usage_7d: 0,
+      expires_at: '',
+      source: 'client_config',
+    });
+  }
+
+  const apiKeys = Array.from(keysMap.values());
+  let probeKey = clientKey ? (clientKey.startsWith('sk-') ? clientKey : `sk-${clientKey}`) : '';
+  let probeGroupName = '';
+  if (!probeKey) {
+    const activeCandidate =
+      apiKeys.find((k) => k.has_key && k.status === 'active' && rawKeysById.has(k.id)) ||
+      apiKeys.find((k) => k.has_key && rawKeysById.has(k.id));
+    if (activeCandidate) {
+      probeKey = rawKeysById.get(activeCandidate.id) || '';
+      probeGroupName = activeCandidate.group_name;
+    }
+  }
+
+  let models: Sub2ApiDiscoveredModel[] = [];
+  let modelsSuccess = false;
+  if (probeKey) {
+    try {
+      const probed = await fetchSub2ApiModelsForKey(origin, probeKey, { groupName: probeGroupName });
+      models = probed.map((m) => {
+        const eps = pricingEndpoints.get(m.id);
+        if (eps && eps.includes('anthropic') && !eps.includes('openai')) {
+          const derived = deriveArtexTemplateFromSub2Api(origin, m.id, { platform: 'anthropic', groupName: probeGroupName });
+          return { ...m, suggested_format: derived.format, suggested_base_url: derived.base_url };
+        }
+        return m;
+      });
+      modelsSuccess = true;
+    } catch (err) {
+      warnings.push(err instanceof Error ? err.message : String(err));
+    }
+  } else if (pricingModels.length > 0) {
+    models = pricingModels.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  if (accounts.length > 0 || apiKeys.length > 0) {
+    dashboardStats = {
+      total_requests: 0,
+      today_requests: 0,
+      total_tokens: 0,
+      today_tokens: 0,
+      total_cost: 0,
+      today_cost: 0,
+      active_accounts: accounts.filter((a) => a.status === 'active').length,
+      total_accounts: accounts.length,
+      error_accounts: accounts.filter((a) => a.status !== 'active').length,
+      total_users: profile ? 1 : 0,
+      total_api_keys: apiKeys.length,
+      active_api_keys: apiKeys.filter((k) => k.status === 'active').length,
+    };
+  }
+
+  const mode: Sub2ApiOverview['mode'] = accessToken
+    ? 'admin_key'
+    : roleNum >= 10
+      ? 'jwt_admin'
+      : cookieSession
+        ? 'jwt_user'
+        : clientKey
+          ? 'client_key'
+          : 'none';
+
+  const authAttempted = Boolean(accessToken || hasLoginCreds || clientKey);
+  const anySuccess =
+    authSuccess ||
+    modelsSuccess ||
+    (!authAttempted && (Boolean(statusData) || groupsMap.size > 0 || pricingModels.length > 0));
+
+  return {
+    overview: {
+      connected: anySuccess,
+      gateway_type: 'new-api',
+      system_name: systemName,
+      base_url: origin,
+      mode,
+      version,
+      profile,
+      dashboard_stats: dashboardStats,
+      model_stats: [],
+      groups: Array.from(groupsMap.values()),
+      accounts,
+      api_keys: apiKeys,
+      subscriptions: [],
+      models,
+      warnings,
+      error: !anySuccess ? warnings[0] || '未能连接到 New API，请检查网关地址与凭据' : '',
+      fetched_at: new Date().toISOString(),
+    },
+    rawKeysById,
+  };
+}
+
 export async function fetchSub2ApiOverviewInternal(secrets: Sub2ApiSecrets): Promise<{
   overview: Sub2ApiOverview;
   rawKeysById: Map<string, string>;
 }> {
   const origin = normalizeSub2ApiOrigin(secrets.base_url);
+  const detected = await detectGatewayProtocol(origin, secrets.gateway_type || 'auto');
+  if (detected.kind === 'new-api') {
+    return fetchNewApiOverviewInternal(origin, secrets, detected.statusData);
+  }
+
   const warnings: string[] = [];
   const rawKeysById = new Map<string, string>();
 
@@ -655,6 +1127,8 @@ export async function fetchSub2ApiOverviewInternal(secrets: Sub2ApiSecrets): Pro
   return {
     overview: {
       connected: anySuccess,
+      gateway_type: 'sub2api',
+      system_name: 'Sub2API',
       base_url: origin,
       mode,
       version,
@@ -676,9 +1150,54 @@ export async function fetchSub2ApiOverviewInternal(secrets: Sub2ApiSecrets): Pro
 
 export async function createSub2ApiUserKey(
   secrets: Sub2ApiSecrets,
-  input: { name: string; group_id?: number | null },
+  input: { name: string; group_id?: number | null; group_name?: string },
 ): Promise<{ key: Sub2ApiApiKeyPublic; raw_key: string }> {
   const origin = normalizeSub2ApiOrigin(secrets.base_url);
+  const detected = await detectGatewayProtocol(origin, secrets.gateway_type || 'auto');
+
+  if (detected.kind === 'new-api') {
+    let authHeaders: Record<string, string> | null = null;
+    if (secrets.admin_api_key.trim()) {
+      authHeaders = {
+        Authorization: `Bearer ${secrets.admin_api_key.trim()}`,
+        'New-Api-User': secrets.user_id.trim() || '1',
+      };
+    } else if (secrets.email.trim() && secrets.password) {
+      const logged = await loginNewApi(origin, secrets.email, secrets.password);
+      authHeaders = logged.headers;
+    } else {
+      throw new Error('在 New API 新建令牌需要配置 Access Token（含 User ID）或用户名密码');
+    }
+
+    const tokenName = input.name.trim();
+    await newApiRawJson(`${origin}/api/token/`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: tokenName,
+        remain_quota: 0,
+        expired_time: -1,
+        unlimited_quota: true,
+        model_limits_enabled: false,
+        model_limits: '',
+        group: input.group_name?.trim() || 'default',
+      }),
+    });
+
+    const listRes = await newApiRawJson(`${origin}/api/token/?p=0&size=20`, { headers: authHeaders });
+    const d = asRecord(listRes.parsed)?.data;
+    const tokenItems = extractItems(asRecord(d)?.items ?? d);
+    const matching = tokenItems
+      .filter((r) => asStr(r.name) === tokenName)
+      .sort((a, b) => asNum(b.id) - asNum(a.id));
+    const chosen = matching[0] || tokenItems[0];
+    if (!chosen) {
+      throw new Error('New API 创建令牌成功，但未在列表中检索到对应记录');
+    }
+    const { publicKey, rawKey } = normalizeNewApiToken(chosen, 500000, 'user');
+    return { key: publicKey, raw_key: rawKey };
+  }
+
   if (!secrets.email.trim() || !secrets.password) {
     throw new Error('新建 Sub2API Key 需要配置账户邮箱与密码以获取用户 JWT');
   }

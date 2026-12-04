@@ -57,6 +57,7 @@ import type {
   FileDispatchBatchConfig,
   FileDispatchBatchStatus,
   FleetSettingsPatch,
+  GatewayProtocol,
   LLMTemplateInput,
   NodeInput,
   RemoteNodeTaskTemplate,
@@ -877,7 +878,12 @@ export function createApiApp(deps: RouterDeps): express.Express {
   app.put('/api/sub2api/config', (req, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
+      const rawGw = typeof body.gateway_type === 'string' ? body.gateway_type.trim() : undefined;
+      const gateway_type: GatewayProtocol | undefined =
+        rawGw === 'sub2api' || rawGw === 'new-api' || rawGw === 'auto' ? rawGw : undefined;
       const patch = {
+        gateway_type,
+        user_id: typeof body.user_id === 'string' ? body.user_id.trim() : undefined,
         base_url:
           typeof body.base_url === 'string'
             ? body.base_url.trim()
@@ -902,7 +908,15 @@ export function createApiApp(deps: RouterDeps): express.Express {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       const saved = db.getSub2ApiSecrets();
+      const rawGw = typeof body.gateway_type === 'string' ? body.gateway_type.trim() : '';
+      const gateway_type: GatewayProtocol =
+        rawGw === 'sub2api' || rawGw === 'new-api' || rawGw === 'auto' ? rawGw : saved.gateway_type;
       const secrets = {
+        gateway_type,
+        user_id:
+          typeof body.user_id === 'string' && body.user_id.trim()
+            ? body.user_id.trim()
+            : saved.user_id,
         base_url:
           typeof body.base_url === 'string' && body.base_url.trim()
             ? normalizeSub2ApiOrigin(body.base_url)
@@ -987,7 +1001,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   app.post('/api/sub2api/keys', async (req, res) => {
     try {
-      const body = (req.body || {}) as { name?: string; group_id?: number | null };
+      const body = (req.body || {}) as { name?: string; group_id?: number | null; group_name?: string };
       const name = typeof body.name === 'string' ? body.name.trim() : '';
       if (!name) {
         res.status(400).json({ error: '请输入 API Key 名称' });
@@ -995,12 +1009,13 @@ export function createApiApp(deps: RouterDeps): express.Express {
       }
       const secrets = db.getSub2ApiSecrets();
       if (!secrets.base_url) {
-        res.status(400).json({ error: '请先配置 Sub2API 网关地址' });
+        res.status(400).json({ error: '请先配置 Sub2API / New API 网关地址' });
         return;
       }
       const created = await createSub2ApiUserKey(secrets, {
         name,
         group_id: body.group_id !== undefined && body.group_id !== null ? Number(body.group_id) : null,
+        group_name: typeof body.group_name === 'string' ? body.group_name.trim() : undefined,
       });
       if (created.raw_key) {
         sub2apiKeyCache.set(created.key.id, created.raw_key);

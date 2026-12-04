@@ -1164,6 +1164,8 @@ export class FleetDB {
     const rows = this.db
       .prepare(
         `SELECT key, value FROM settings WHERE key IN (
+          'sub2api_gateway_type',
+          'sub2api_user_id',
           'sub2api_base_url',
           'sub2api_email',
           'sub2api_enabled',
@@ -1174,7 +1176,11 @@ export class FleetDB {
       )
       .all() as Array<{ key: string; value: string }>;
     const map = new Map(rows.map((r) => [r.key, r.value]));
+    const rawGw = map.get('sub2api_gateway_type') || 'auto';
+    const gatewayType = rawGw === 'sub2api' || rawGw === 'new-api' ? rawGw : 'auto';
     return {
+      gateway_type: gatewayType,
+      user_id: map.get('sub2api_user_id') || '',
       base_url: map.get('sub2api_base_url') || '',
       email: map.get('sub2api_email') || '',
       enabled: map.get('sub2api_enabled') !== 'false',
@@ -1187,6 +1193,8 @@ export class FleetDB {
   getSub2ApiConfig(): Sub2ApiConfigPublic {
     const secrets = this.getSub2ApiSecrets();
     return {
+      gateway_type: secrets.gateway_type,
+      user_id: secrets.user_id,
       base_url: secrets.base_url,
       email: secrets.email,
       enabled: secrets.enabled,
@@ -1206,10 +1214,17 @@ export class FleetDB {
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     );
 
+    const nextGw =
+      patch.gateway_type === 'sub2api' || patch.gateway_type === 'new-api' || patch.gateway_type === 'auto'
+        ? patch.gateway_type
+        : current.gateway_type;
+    const nextUserId = patch.user_id !== undefined ? patch.user_id.trim() : current.user_id;
     const nextBaseUrl = patch.base_url !== undefined ? patch.base_url.trim().replace(/\/+$/, '') : current.base_url;
     const nextEmail = patch.email !== undefined ? patch.email.trim() : current.email;
     const nextEnabled = patch.enabled !== undefined ? Boolean(patch.enabled) : current.enabled;
 
+    stmt.run('sub2api_gateway_type', nextGw, ts);
+    stmt.run('sub2api_user_id', nextUserId, ts);
     stmt.run('sub2api_base_url', nextBaseUrl, ts);
     stmt.run('sub2api_email', nextEmail, ts);
     stmt.run('sub2api_enabled', nextEnabled ? 'true' : 'false', ts);

@@ -519,3 +519,310 @@ test('Full Wei-Shaw/sub2api Admin + User JWT + /v1/models + Key Create + Import 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('QuantumNous/new-api dual-protocol auto-detection, Cookie/AccessToken auth, tokens, channels, pricing & key create', async () => {
+  const newApiTokens: Array<Record<string, unknown>> = [
+    {
+      id: 11,
+      name: 'prod-default-key',
+      key: 'rawnewapitokenabcdef123456',
+      status: 1,
+      remain_quota: 2500000,
+      used_quota: 500000,
+      unlimited_quota: false,
+      group: 'default',
+      expired_time: -1,
+    },
+  ];
+  let tokenSeq = 11;
+
+  const mockNewApi = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+
+    const json = (status: number, data: unknown, extraHeaders: Record<string, string> = {}) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', ...extraHeaders });
+      res.end(JSON.stringify(data));
+    };
+
+    if (req.method === 'GET' && url.pathname === '/api/status') {
+      json(200, {
+        success: true,
+        message: '',
+        data: { system_name: 'New API', version: 'v1.0.0-rc.52', quota_per_unit: 500000 },
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/pricing') {
+      json(200, {
+        success: true,
+        auto_groups: ['default', 'vip'],
+        group_ratio: { default: 1, vip: 0.8 },
+        usable_group: { default: '默认分组', vip: 'VIP 分组' },
+        data: [
+          { model_name: 'deepseek-v4.1-flash', owner_by: 'openai', supported_endpoint_types: ['openai'] },
+          { model_name: 'custom-claude-gateway', owner_by: '', supported_endpoint_types: ['anthropic'] },
+        ],
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/user/login') {
+      if (body.username === 'root' && body.password === 'root-pass-123') {
+        json(
+          200,
+          { success: true, message: '', data: { id: 1, username: 'root', role: 100, status: 1 } },
+          { 'Set-Cookie': 'session=newapi-sess-ok; Path=/; HttpOnly' },
+        );
+        return;
+      }
+      json(200, { success: false, message: '用户名或密码错误' });
+      return;
+    }
+
+    const cookieOk = String(req.headers.cookie || '').includes('session=newapi-sess-ok');
+    const tokenOk =
+      req.headers.authorization === 'Bearer sys-admin-tok' &&
+      req.headers['new-api-user'] === '1';
+
+    if (req.method === 'GET' && url.pathname === '/api/user/self') {
+      if (!cookieOk && !tokenOk) return json(401, { success: false, message: 'unauthorized' });
+      json(200, {
+        success: true,
+        data: { id: 1, username: 'root', email: 'root@local', role: 100, quota: 5000000, used_quota: 1000000, status: 1 },
+      });
+      return;
+    }
+
+    if (url.pathname === '/api/token/') {
+      if (!cookieOk && !tokenOk) return json(401, { success: false, message: 'unauthorized' });
+      if (req.method === 'GET') {
+        json(200, { success: true, data: { items: newApiTokens, total: newApiTokens.length } });
+        return;
+      }
+      if (req.method === 'POST') {
+        tokenSeq += 1;
+        newApiTokens.unshift({
+          id: tokenSeq,
+          name: String(body.name || 'created-tok'),
+          key: `createdtoken_${tokenSeq}_raw999`,
+          status: 1,
+          remain_quota: 0,
+          used_quota: 0,
+          unlimited_quota: true,
+          group: String(body.group || 'default'),
+          expired_time: -1,
+        });
+        json(200, { success: true, message: '' });
+        return;
+      }
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/channel/') {
+      if (!cookieOk && !tokenOk) return json(401, { success: false, message: 'unauthorized' });
+      json(200, {
+        success: true,
+        data: {
+          items: [
+            { id: 1, name: 'deepseek-upstream', type: 1, status: 1, priority: 10, test_time: 1796380000 },
+            { id: 2, name: 'claude-upstream', type: 14, status: 2, priority: 5, test_time: 0 },
+          ],
+          total: 2,
+        },
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/models') {
+      const auth = String(req.headers.authorization || '');
+      if (auth.includes('sk-rawnewapitokenabcdef123456') || auth.includes('sk-createdtoken_') || auth.includes('sk-direct-client-only')) {
+        json(200, {
+          object: 'list',
+          data: [
+            { id: 'deepseek-v4.1-flash', owned_by: 'openai', supported_endpoint_types: ['openai'] },
+            { id: 'custom-claude-gateway', owned_by: 'custom', supported_endpoint_types: ['anthropic'] },
+          ],
+        });
+        return;
+      }
+      json(401, { error: { message: 'invalid key' } });
+      return;
+    }
+
+    json(404, { success: false, message: `not found: ${url.pathname}` });
+  });
+
+  await new Promise<void>((resolve) => mockNewApi.listen(0, '127.0.0.1', resolve));
+  const naAddr = mockNewApi.address();
+  assert.ok(naAddr && typeof naAddr !== 'string');
+  const naUrl = `http://127.0.0.1:${naAddr.port}`;
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-p7-newapi-'));
+  const masterKey = crypto.randomBytes(32);
+  const db = new FleetDB(path.join(dir, 'fleet.db'), masterKey);
+  const config: FleetConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    fleetRoot: dir,
+    webDistDir: path.join(dir, 'nonexistent-dist'),
+    dataDir: dir,
+    backupsDir: path.join(dir, 'backups'),
+    attachmentsDir: path.join(dir, 'attachments'),
+    masterKey: '',
+    adminPassword: '',
+    defaultSkillsDir: '',
+    defaultImagePrefix: 'ghcr.io/qwqcool/artex',
+    defaultGitRepo: 'https://github.com/QWQcool/ARTEX.git',
+    defaultGitBranch: 'main',
+  };
+  const tunnels = new TunnelManager(db);
+  const proxySecret = crypto.createHmac('sha256', masterKey).update('test-p7-na').digest('hex');
+  const nodeProxies = new NodeProxyManager('127.0.0.1', proxySecret);
+  const artexClient = new ArtexClient(db, tunnels);
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+  const app = createApiApp({ config, db, masterKey, tunnels, nodeProxies, artexClient, orchestrator });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Save with gateway_type='auto' + username/password cookie login -> auto-detects New API
+    const saveRes = await fetch(`${baseUrl}/api/sub2api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({
+        gateway_type: 'auto',
+        user_id: '1',
+        base_url: `${naUrl}/v1`,
+        email: 'root',
+        password: 'root-pass-123',
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const saveJson = (await saveRes.json()) as { config: { gateway_type: string; base_url: string } };
+    assert.equal(saveJson.config.gateway_type, 'auto');
+    assert.equal(saveJson.config.base_url, naUrl);
+
+    const ovRes = await fetch(`${baseUrl}/api/sub2api/overview`, { headers: { 'X-Fleet-API': '1' } });
+    assert.equal(ovRes.status, 200);
+    const ovJson = (await ovRes.json()) as {
+      overview: {
+        connected: boolean;
+        gateway_type: string;
+        system_name: string;
+        mode: string;
+        version: string;
+        profile: { username: string; role: string; balance: number; total_recharged: number };
+        groups: Array<{ name: string; rate_multiplier: number }>;
+        accounts: Array<{ name: string; platform: string; status: string }>;
+        api_keys: Array<{ id: string; name: string; quota: number; quota_used: number; has_key: boolean }>;
+        models: Array<{ id: string; suggested_format: string; suggested_base_url: string }>;
+      };
+    };
+    assert.equal(ovJson.overview.connected, true);
+    assert.equal(ovJson.overview.gateway_type, 'new-api');
+    assert.equal(ovJson.overview.system_name, 'New API');
+    assert.equal(ovJson.overview.mode, 'jwt_admin');
+    assert.equal(ovJson.overview.version, '1.0.0-rc.52');
+    assert.equal(ovJson.overview.profile.balance, 10);
+    assert.equal(ovJson.overview.profile.total_recharged, 12);
+    assert.equal(ovJson.overview.groups.length, 2);
+    assert.equal(ovJson.overview.accounts.length, 2);
+    assert.equal(ovJson.overview.accounts[1].platform, 'anthropic');
+    assert.equal(ovJson.overview.accounts[1].status, 'disabled');
+    assert.equal(ovJson.overview.api_keys[0].quota, 5);
+    assert.equal(ovJson.overview.api_keys[0].quota_used, 1);
+
+    const dsModel = ovJson.overview.models.find((m) => m.id === 'deepseek-v4.1-flash');
+    const clModel = ovJson.overview.models.find((m) => m.id === 'custom-claude-gateway');
+    assert.equal(dsModel?.suggested_format, 'openai');
+    assert.equal(dsModel?.suggested_base_url, `${naUrl}/v1`);
+    assert.equal(clModel?.suggested_format, 'anthropic');
+    assert.equal(clModel?.suggested_base_url, naUrl);
+
+    // 2. Test Access Token mode via /api/sub2api/test + create token via /api/sub2api/keys
+    const testRes = await fetch(`${baseUrl}/api/sub2api/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({
+        gateway_type: 'new-api',
+        user_id: '1',
+        base_url: naUrl,
+        admin_api_key: 'sys-admin-tok',
+      }),
+    });
+    assert.equal(testRes.status, 200);
+    const testJson = (await testRes.json()) as { ok: boolean; overview: { mode: string; connected: boolean } };
+    assert.equal(testJson.ok, true);
+    assert.equal(testJson.overview.mode, 'admin_key');
+
+    const keyCreateRes = await fetch(`${baseUrl}/api/sub2api/keys`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({ name: 'fleet-newapi-tok', group_name: 'vip' }),
+    });
+    assert.equal(keyCreateRes.status, 201);
+    const keyCreateJson = (await keyCreateRes.json()) as {
+      key: { id: string; name: string; group_name: string; has_key: boolean };
+    };
+    assert.equal(keyCreateJson.key.name, 'fleet-newapi-tok');
+    assert.equal(keyCreateJson.key.group_name, 'vip');
+    assert.equal(keyCreateJson.key.has_key, true);
+
+    // 3. Import model with created New API key & verify sk- normalized secret persisted
+    const impRes = await fetch(`${baseUrl}/api/sub2api/import-templates`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({
+        items: [
+          {
+            model: 'deepseek-v4.1-flash',
+            format: 'openai',
+            group_name: 'vip',
+            api_key_id: keyCreateJson.key.id,
+          },
+        ],
+      }),
+    });
+    assert.equal(impRes.status, 200);
+    const impJson = (await impRes.json()) as { imported: Array<{ id: string; base_url: string }> };
+    assert.equal(impJson.imported[0].base_url, `${naUrl}/v1`);
+    assert.equal(db.getLLMTemplate(impJson.imported[0].id)?.api_key, 'sk-createdtoken_12_raw999');
+
+    // 4. Client-key-only mode works even with no email/admin_api_key
+    await fetch(`${baseUrl}/api/sub2api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({
+        gateway_type: 'new-api',
+        base_url: naUrl,
+        email: '',
+        password: '',
+        admin_api_key: '',
+        client_api_key: 'sk-direct-client-only',
+      }),
+    });
+    const clientOvRes = await fetch(`${baseUrl}/api/sub2api/overview`, { headers: { 'X-Fleet-API': '1' } });
+    const clientOvJson = (await clientOvRes.json()) as {
+      overview: { connected: boolean; mode: string; models: Array<{ id: string }> };
+    };
+    assert.equal(clientOvJson.overview.connected, true);
+    assert.equal(clientOvJson.overview.mode, 'client_key');
+    assert.equal(clientOvJson.overview.models.length, 2);
+  } finally {
+    nodeProxies.closeAll();
+    tunnels.closeAll();
+    server.close();
+    server.closeAllConnections?.();
+    mockNewApi.close();
+    mockNewApi.closeAllConnections?.();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
