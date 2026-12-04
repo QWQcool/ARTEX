@@ -262,8 +262,8 @@ export function extractScopesFromText(
       }
     }
 
-    // 3. Standalone IPv4 (skip 0.0.0.0)
-    const ipRe = /\b(\d{1,3}(?:\.\d{1,3}){3})\b/g;
+    // 3. Standalone IPv4 (skip 0.0.0.0 and CIDR prefixes like 10.20.30.0/24)
+    const ipRe = /\b(\d{1,3}(?:\.\d{1,3}){3})\b(?!\/\d)/g;
     while ((m = ipRe.exec(chunk)) !== null) {
       const ip = m[1];
       if (ip !== '0.0.0.0' && net.isIPv4(ip)) {

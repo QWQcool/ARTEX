@@ -133,6 +133,7 @@ test('extractScopesFromAttachmentBuffer parses .xlsx, .csv, falls back gracefull
   assert.ok(keys.includes('subdomain:inline-api.acme.org'));
   assert.ok(keys.includes('subdomain:admin.acme.com'));
   assert.ok(keys.includes('cidr:10.20.30.0/24'));
+  assert.ok(!keys.includes('ip:10.20.30.0'));
   assert.ok(keys.includes('ip:192.168.50.8'));
   assert.ok(!keys.some((k) => k.includes('schemas.openxmlformats.org')));
   assert.ok(!keys.some((k) => k.includes('ignored-file.xlsx')));
