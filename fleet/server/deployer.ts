@@ -682,6 +682,7 @@ export class FleetOrchestrator {
             os_info: res.os_info,
             docker_info: res.docker_info,
             status: res.derived_status,
+            ...(res.artex_version ? { artex_version: res.artex_version } : {}),
             artex_initialized: initialized,
             last_seen_at: nowIso(),
             last_error: '',

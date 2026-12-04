@@ -5,7 +5,25 @@ export interface PreflightResult {
   os_info: OsInfo;
   docker_info: DockerInfo;
   derived_status: NodeStatus;
+  artex_version: string;
   raw_output: string;
+}
+
+export function parseArtexHealthJson(raw: string): { ok: boolean; version: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, version: '' };
+  try {
+    const obj = JSON.parse(trimmed) as { ok?: unknown; service?: unknown; version?: unknown };
+    if (obj && obj.ok === true && obj.service === 'artex') {
+      return {
+        ok: true,
+        version: typeof obj.version === 'string' ? obj.version.trim() : '',
+      };
+    }
+    return { ok: false, version: '' };
+  } catch {
+    return { ok: false, version: '' };
+  }
 }
 
 function parseKvLines(output: string): Record<string, string> {
@@ -96,6 +114,13 @@ if [ -f "${node.deploy_dir}/docker-compose.yml" ]; then
   fi
 fi
 
+ARTEX_HEALTH_JSON=""
+if command -v curl >/dev/null 2>&1; then
+  ARTEX_HEALTH_JSON="$(curl -fsS -m 3 "http://127.0.0.1:${port}/api/health" 2>/dev/null | tr -d '\r\n' || true)"
+elif command -v wget >/dev/null 2>&1; then
+  ARTEX_HEALTH_JSON="$(wget -qO- -T 3 "http://127.0.0.1:${port}/api/health" 2>/dev/null | tr -d '\r\n' || true)"
+fi
+
 echo "OS_ID=$OS_ID"
 echo "OS_PRETTY=$OS_PRETTY"
 echo "ARCH=$ARCH"
@@ -114,6 +139,7 @@ echo "DOCKER_SOCK=$DOCKER_SOCK"
 echo "PORT_BUSY=$PORT_BUSY"
 echo "EXISTING_DEPLOY=$EXISTING_DEPLOY"
 echo "RUNNING_CONTAINERS=$RUNNING_CONTAINERS"
+echo "ARTEX_HEALTH_JSON=$ARTEX_HEALTH_JSON"
 `;
 
   const res = await conn.execChecked(probeScript, {
@@ -137,6 +163,7 @@ echo "RUNNING_CONTAINERS=$RUNNING_CONTAINERS"
 
   const existingDeploy = kv.EXISTING_DEPLOY === '1';
   const runningContainers = Number.parseInt(kv.RUNNING_CONTAINERS || '0', 10) || 0;
+  const health = parseArtexHealthJson(kv.ARTEX_HEALTH_JSON || '');
 
   const docker_info: DockerInfo = {
     installed: kv.DOCKER_INSTALLED === '1',
@@ -152,7 +179,9 @@ echo "RUNNING_CONTAINERS=$RUNNING_CONTAINERS"
   };
 
   let derived_status: NodeStatus = 'online';
-  if (existingDeploy) {
+  if (health.ok) {
+    derived_status = 'running';
+  } else if (existingDeploy) {
     derived_status = runningContainers > 0 ? 'running' : 'stopped';
   }
 
@@ -160,6 +189,7 @@ echo "RUNNING_CONTAINERS=$RUNNING_CONTAINERS"
     os_info,
     docker_info,
     derived_status,
+    artex_version: health.version,
     raw_output: res.stdout,
   };
 }

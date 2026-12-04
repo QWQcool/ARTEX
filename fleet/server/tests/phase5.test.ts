@@ -18,6 +18,7 @@ import {
   extractImportantHighlights,
   renderCredentialsExport,
 } from '../phase3.js';
+import { parseArtexHealthJson } from '../preflight.js';
 import type { ArchivedActivityRecord, SessionIndexRecord } from '../types.js';
 
 function makeSession(overrides: Partial<SessionIndexRecord> = {}): SessionIndexRecord {
@@ -352,4 +353,17 @@ test('FleetDB migrates Round 2 task_templates & session_index columns and filter
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('parseArtexHealthJson parses native ARTEX health payloads safely', () => {
+  assert.deepEqual(parseArtexHealthJson('{"ok":true,"service":"artex","version":"0.3.15"}'), {
+    ok: true,
+    version: '0.3.15',
+  });
+  assert.deepEqual(parseArtexHealthJson('{"ok":true,"service":"other","version":"1.0"}'), {
+    ok: false,
+    version: '',
+  });
+  assert.deepEqual(parseArtexHealthJson(''), { ok: false, version: '' });
+  assert.deepEqual(parseArtexHealthJson('not-json'), { ok: false, version: '' });
 });

@@ -267,6 +267,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
         os_info: pre.os_info,
         docker_info: pre.docker_info,
         status: pre.derived_status,
+        ...(pre.artex_version ? { artex_version: pre.artex_version } : {}),
         artex_initialized: initialized,
         last_seen_at: new Date().toISOString(),
         last_error: '',
