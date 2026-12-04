@@ -384,7 +384,7 @@ export const ConnectArtexPage: React.FC<ConnectArtexPageProps> = ({
                         setDirectUrl(e.target.value);
                         setProbeResult(null);
                       }}
-                      placeholder="http://1.2.3.4:8787 或 https://artex.example.com"
+                      placeholder="http://1.2.3.4:8787 或 http://192.3.8.154/随机后缀/"
                       className={`${INPUT_CLS} font-mono`}
                     />
                   </div>

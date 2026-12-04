@@ -96,6 +96,61 @@ export function normalizeSubpanelEntryPath(raw?: string): string {
   return sanitized === '/' ? '/function/tasks/' : sanitized;
 }
 
+/** Join an upstream base pathname (e.g. `/lxr17ohs7de2f0`) with a request URL without double-prefixing. */
+export function joinUpstreamPath(basePathname: string, reqUrl: string): string {
+  const cleanBase = (basePathname || '').replace(/\/+$/, '');
+  const cleanReq = reqUrl && reqUrl.startsWith('/') ? reqUrl : `/${reqUrl || ''}`;
+  if (!cleanBase || cleanBase === '/') return cleanReq;
+  if (
+    cleanReq === cleanBase ||
+    cleanReq.startsWith(`${cleanBase}/`) ||
+    cleanReq.startsWith(`${cleanBase}?`)
+  ) {
+    return cleanReq;
+  }
+  return `${cleanBase}${cleanReq}`;
+}
+
+/** Strip internal loopback origin and upstream base pathname from Location headers so redirects stay inside proxy. */
+export function rewriteUpstreamLocationHeader(location: string, upstreamUrl: URL): string {
+  let rewritten = location.replace(
+    /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(\/.*)$/i,
+    '$1',
+  );
+  if (rewritten === upstreamUrl.origin) {
+    rewritten = '/';
+  } else if (rewritten.startsWith(`${upstreamUrl.origin}/`)) {
+    rewritten = rewritten.slice(upstreamUrl.origin.length);
+  }
+  const cleanBase = (upstreamUrl.pathname || '').replace(/\/+$/, '');
+  if (cleanBase && cleanBase !== '/') {
+    if (rewritten === cleanBase) {
+      return '/';
+    }
+    if (rewritten.startsWith(`${cleanBase}/`)) {
+      return rewritten.slice(cleanBase.length);
+    }
+    if (rewritten.startsWith(`${cleanBase}?`)) {
+      return `/${rewritten.slice(cleanBase.length)}`;
+    }
+  }
+  return rewritten;
+}
+
+/** Rewrite upstream Set-Cookie Path=/<suffix> to Path=/ when proxied through Fleet's root origin. */
+export function rewriteUpstreamSetCookieHeaders(
+  setCookies: string | string[] | undefined,
+  basePathname: string,
+): string | string[] | undefined {
+  if (!setCookies) return setCookies;
+  const cleanBase = (basePathname || '').replace(/\/+$/, '');
+  if (!cleanBase || cleanBase === '/') return setCookies;
+  const escaped = cleanBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(;\\s*Path=)${escaped}\\/?(?=;|$)`, 'gi');
+  const rewriteOne = (cookie: string) => cookie.replace(re, '$1/');
+  return Array.isArray(setCookies) ? setCookies.map(rewriteOne) : rewriteOne(setCookies);
+}
+
 export function parseCookies(cookieHeader?: string): Record<string, string> {
   const out: Record<string, string> = {};
   if (!cookieHeader) return out;
@@ -322,6 +377,18 @@ export class NodeProxyManager {
     this.targets.delete(nodeId);
   }
 
+  getTargetBasePath(nodeId: string): string {
+    const entry = this.targets.get(nodeId);
+    if (!entry?.targetBaseUrl) return '';
+    try {
+      const u = new URL(entry.targetBaseUrl);
+      const p = (u.pathname || '').replace(/\/+$/, '');
+      return p === '/' ? '' : p;
+    } catch {
+      return '';
+    }
+  }
+
   signProxyCookieValue(nodeId: string): string {
     const encodedId = encodeURIComponent(nodeId);
     const sig = crypto.createHmac('sha256', this.cookieSecret).update(nodeId).digest('base64url');
@@ -500,9 +567,18 @@ export class NodeProxyManager {
     req.once('aborted', onAborted);
     res.once('close', onResClose);
 
-    const attempt = (baseUrl: string, retried: boolean): void => {
+    const attempt = (baseUrl: string, retried: boolean, rootFallback = false): void => {
       if (res.destroyed || res.writableEnded) return;
       const upstreamUrl = new URL(baseUrl);
+      const rawReqUrl = req.url || '/';
+      const upstreamBasePath = (upstreamUrl.pathname || '').replace(/\/+$/, '');
+      const rootFallbackUrl =
+        upstreamBasePath && rawReqUrl.startsWith(`${upstreamBasePath}/`)
+          ? rawReqUrl.slice(upstreamBasePath.length)
+          : rawReqUrl;
+      const effectivePath = rootFallback
+        ? rootFallbackUrl
+        : joinUpstreamPath(upstreamBasePath, rawReqUrl);
       const forwardHeaders: http.OutgoingHttpHeaders = {
         ...req.headers,
         host: upstreamUrl.host,
@@ -528,24 +604,51 @@ export class NodeProxyManager {
           hostname: upstreamUrl.hostname,
           port: upstreamUrl.port ? Number(upstreamUrl.port) : isHttps ? 443 : 80,
           method,
-          path: req.url || '/',
+          path: effectivePath,
           headers: forwardHeaders,
         },
         (proxyRes) => {
           const statusCode = proxyRes.statusCode || 502;
+          const reqPathOnly = rawReqUrl.split('?')[0] || '/';
+          const strippedPath =
+            upstreamBasePath && reqPathOnly.startsWith(`${upstreamBasePath}/`)
+              ? reqPathOnly.slice(upstreamBasePath.length)
+              : reqPathOnly;
+          const isStaticAsset =
+            strippedPath.startsWith('/_next/') || ARTEX_SUBPANEL_EXACT_FILES.has(strippedPath);
+
+          if (
+            statusCode === 404 &&
+            !rootFallback &&
+            upstreamBasePath !== '' &&
+            effectivePath !== rootFallbackUrl &&
+            (method === 'GET' || method === 'HEAD') &&
+            isStaticAsset
+          ) {
+            proxyRes.resume();
+            attempt(baseUrl, retried, true);
+            return;
+          }
+
           const cleanedHeaders = stripFramingHeaders(proxyRes.headers);
 
           if (typeof cleanedHeaders.location === 'string') {
-            cleanedHeaders.location = cleanedHeaders.location.replace(
-              /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(\/.*)$/i,
-              '$1',
+            cleanedHeaders.location = rewriteUpstreamLocationHeader(
+              cleanedHeaders.location,
+              upstreamUrl,
             );
           }
 
-          const reqPathOnly = (req.url || '/').split('?')[0] || '/';
+          if (cleanedHeaders['set-cookie'] !== undefined) {
+            cleanedHeaders['set-cookie'] = rewriteUpstreamSetCookieHeaders(
+              cleanedHeaders['set-cookie'],
+              upstreamBasePath,
+            );
+          }
+
           if (
             statusCode === 200 &&
-            reqPathOnly.startsWith('/_next/static/') &&
+            (reqPathOnly.startsWith('/_next/static/') || strippedPath.startsWith('/_next/static/')) &&
             !cleanedHeaders['cache-control']
           ) {
             cleanedHeaders['cache-control'] = 'public, max-age=31536000, immutable';
@@ -637,7 +740,8 @@ export class NodeProxyManager {
     const isHttps = upstreamUrl.protocol === 'https:';
     const port = upstreamUrl.port ? Number(upstreamUrl.port) : isHttps ? 443 : 80;
     const onUpstreamConnected = () => {
-      const headerLines = [`${req.method || 'GET'} ${req.url || '/'} HTTP/${req.httpVersion}`];
+      const upgradePath = joinUpstreamPath(upstreamUrl.pathname, req.url || '/');
+      const headerLines = [`${req.method || 'GET'} ${upgradePath} HTTP/${req.httpVersion}`];
       for (const [k, v] of Object.entries(req.headers)) {
         if (v === undefined) continue;
         const lower = k.toLowerCase();

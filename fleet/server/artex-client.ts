@@ -7,14 +7,60 @@ import type {
   NodePublic,
 } from './types.js';
 
-export async function probeDirectArtexUrl(
+export interface NormalizedArtexUrl {
+  ok: true;
+  url: string;
+  parsed: URL;
+  basePath: string;
+  host: string;
+  port: number;
+}
+
+/** Normalize direct ARTEX URLs while preserving reverse-proxy path prefixes such as /lxr17ohs7de2f0. */
+export function normalizeArtexBaseUrl(
   rawUrl: string,
-  password?: string,
-): Promise<DirectProbeResult> {
+): NormalizedArtexUrl | { ok: false; error: string } {
   let parsed: URL;
   try {
     parsed = new URL((rawUrl || '').trim());
   } catch {
+    return {
+      ok: false,
+      error: 'URL 格式无效，请输入完整 http:// 或 https:// 地址',
+    };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      error: '仅支持 http:// 或 https:// 协议',
+    };
+  }
+
+  let basePath = (parsed.pathname || '').replace(/\/+$/, '');
+  basePath = basePath
+    .replace(/\/(?:function|system|dashboard|chat|login|setup|api)(?:\/.*)?$/i, '')
+    .replace(/\/+$/, '');
+  if (basePath === '/') {
+    basePath = '';
+  }
+
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+  return {
+    ok: true,
+    url: `${parsed.origin}${basePath}`,
+    parsed,
+    basePath,
+    host: parsed.hostname,
+    port,
+  };
+}
+
+export async function probeDirectArtexUrl(
+  rawUrl: string,
+  password?: string,
+): Promise<DirectProbeResult> {
+  const norm = normalizeArtexBaseUrl(rawUrl);
+  if (!norm.ok) {
     return {
       ok: false,
       normalized_url: '',
@@ -24,25 +70,13 @@ export async function probeDirectArtexUrl(
       initialized: false,
       auth_ok: false,
       tasks_count: 0,
-      error: 'URL 格式无效，请输入完整 http:// 或 https:// 地址',
-    };
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return {
-      ok: false,
-      normalized_url: '',
-      host: parsed.hostname,
-      port: 0,
-      version: '',
-      initialized: false,
-      auth_ok: false,
-      tasks_count: 0,
-      error: '仅支持 http:// 或 https:// 协议',
+      error: norm.error,
     };
   }
 
-  const normalizedUrl = parsed.origin;
-  const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+  const normalizedUrl = norm.url;
+  const host = norm.host;
+  const port = norm.port;
 
   try {
     const hRes = await fetch(`${normalizedUrl}/api/health`, {
@@ -52,7 +86,7 @@ export async function probeDirectArtexUrl(
       return {
         ok: false,
         normalized_url: normalizedUrl,
-        host: parsed.hostname,
+        host,
         port,
         version: '',
         initialized: false,
@@ -66,7 +100,7 @@ export async function probeDirectArtexUrl(
       return {
         ok: false,
         normalized_url: normalizedUrl,
-        host: parsed.hostname,
+        host,
         port,
         version: '',
         initialized: false,
@@ -108,7 +142,7 @@ export async function probeDirectArtexUrl(
         return {
           ok: false,
           normalized_url: normalizedUrl,
-          host: parsed.hostname,
+          host,
           port,
           version,
           initialized,
@@ -152,7 +186,7 @@ export async function probeDirectArtexUrl(
     return {
       ok: true,
       normalized_url: normalizedUrl,
-      host: parsed.hostname,
+      host,
       port,
       version,
       initialized,
@@ -164,7 +198,7 @@ export async function probeDirectArtexUrl(
     return {
       ok: false,
       normalized_url: normalizedUrl,
-      host: parsed.hostname,
+      host,
       port,
       version: '',
       initialized: false,

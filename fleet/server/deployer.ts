@@ -18,11 +18,14 @@ import { SSHConnection, shellQuote } from './ssh.js';
 import {
   composeArgs,
   extractSetupToken,
+  generateNginxRandomSuffix,
   renderArtexEnv,
   renderBackupArchiveCommand,
   renderDockerInstallScript,
   renderImageComposeYaml,
+  renderNginxSetupScript,
   renderSelinuxOverlayYaml,
+  sanitizeNginxSuffix,
 } from './templates.js';
 import type { TunnelManager } from './tunnel.js';
 import type {
@@ -357,8 +360,21 @@ export class FleetOrchestrator {
     const nodes = this.resolveNodes(params.node_ids);
     if (nodes.length === 0) throw new Error('请至少选择一个有效服务器节点');
 
-    const safeParamsForStorage = { ...params, registry_password: params.registry_password ? '***' : '' };
-    const concurrency = Math.max(1, Math.min(10, params.concurrency ?? 3));
+    let effectiveParams: DeployParams = { ...params };
+    if (effectiveParams.password_mode === 'shared' && !(effectiveParams.shared_artex_password || '').trim()) {
+      effectiveParams = {
+        ...effectiveParams,
+        shared_artex_password: generateArtexPassword(),
+      };
+    }
+
+    const safeParamsForStorage = {
+      ...effectiveParams,
+      registry_password: effectiveParams.registry_password ? '***' : '',
+      git_token: effectiveParams.git_token ? '***' : '',
+      shared_artex_password: effectiveParams.shared_artex_password ? '***' : '',
+    };
+    const concurrency = Math.max(1, Math.min(10, effectiveParams.concurrency ?? 3));
 
     return this.db.getJob(
       this.createAndLaunch(
@@ -367,7 +383,7 @@ export class FleetOrchestrator {
         nodes,
         deployStepsTemplate,
         concurrency,
-        (jobId, node, steps) => this.runDeployNode(jobId, node, steps, params),
+        (jobId, node, steps) => this.runDeployNode(jobId, node, steps, effectiveParams),
       ).id,
     )!;
   }
@@ -765,6 +781,31 @@ export class FleetOrchestrator {
           postDetails.push(`Skills:${count} files`);
           this.log(jobId, node.id, `[post] 已同步 ${count} 个 Skills 文件到 ${deployDir}/skills`);
         }
+      }
+
+      if (params.expose_nginx_random_path) {
+        const nginxPort = Math.max(1, Math.min(65535, Math.floor(params.nginx_port ?? 80)));
+        const suffix = sanitizeNginxSuffix(params.nginx_path_prefix) || generateNginxRandomSuffix(14);
+        const tmpNginx = `/tmp/.fleet-nginx-${crypto.randomUUID()}.sh`;
+        await conn.writeFile(
+          tmpNginx,
+          renderNginxSetupScript({ suffix, artexPort, nginxPort }),
+          { mode: 0o755 },
+        );
+        try {
+          await conn.execChecked(`sh ${shellQuote(tmpNginx)}`, execOpts(180000));
+        } finally {
+          await conn.exec(`rm -f ${shellQuote(tmpNginx)}`).catch(() => undefined);
+        }
+        const hostForUrl = node.host.includes(':') && !node.host.startsWith('[') ? `[${node.host}]` : node.host;
+        const publicUrl =
+          nginxPort === 80
+            ? `http://${hostForUrl}/${suffix}/`
+            : `http://${hostForUrl}:${nginxPort}/${suffix}/`;
+        this.db.updateNodeRuntime(node.id, { artex_url: publicUrl });
+        postDetails.push(`Nginx:/${suffix}/`);
+        this.log(jobId, node.id, `[post] Nginx 随机后缀公网映射已就绪: ${publicUrl}`);
+        this.log(jobId, node.id, `[post] 登录用户名: ARTEX (管理员密码已加密存入 ArtexFleet Vault)`);
       }
 
       this.updateStep(

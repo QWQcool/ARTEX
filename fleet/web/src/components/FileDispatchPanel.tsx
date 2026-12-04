@@ -4,10 +4,12 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Download,
   FileSpreadsheet,
   Loader2,
   MessageSquare,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Settings2,
@@ -15,8 +17,9 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { apiFetch, apiUploadRawFile } from '../api';
+import { apiFetch, apiUploadRawFile, withTokenQuery } from '../api';
 import { formatBytes, STARTER_TASK_TEMPLATES } from '../taskTemplates';
+import { ConfirmModal } from './ConfirmModal';
 import { StatusBadge } from './StatusBadge';
 import {
   emptyTemplateDraft,
@@ -27,9 +30,11 @@ import {
 } from './TaskTemplateEditor';
 import { BTN_ACCENT, BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from './ui';
 import type {
+  AssetPoolSummary,
   AttachmentScopeParseResult,
   AutoSyncStatus,
   ClusterTaskCategoryItem,
+  FileBatchDedupSummary,
   FileDispatchBatchRecord,
   LLMTemplatePublic,
   NavTab,
@@ -121,7 +126,9 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
   // Dispatch rule switches
   const [parseScopeFromFile, setParseScopeFromFile] = useState(true);
   const [pausedAsIdle, setPausedAsIdle] = useState(false);
-  const [autoWatch, setAutoWatch] = useState(false);
+  const [autoWatch, setAutoWatch] = useState(true);
+  const [dedupTargets, setDedupTargets] = useState(true);
+  const queueCap = 10;
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
 
   // Uploaded files staged for 1:1 file -> node dispatch
@@ -129,16 +136,21 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
   const [uploading, setUploading] = useState(false);
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const appendFileInputRef = useRef<HTMLInputElement>(null);
+  const [appendTargetBatchId, setAppendTargetBatchId] = useState('');
 
   // Real-time node idle status
   const [nodeStatuses, setNodeStatuses] = useState<NodeIdleStatus[]>([]);
   const [probingIdle, setProbingIdle] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  // Persistent queue batches
+  // Persistent queue batches & Asset Pool dedup summary
   const [batches, setBatches] = useState<FileDispatchBatchRecord[]>([]);
   const [schedulerStatus, setSchedulerStatus] = useState<AutoSyncStatus | null>(null);
+  const [poolSummary, setPoolSummary] = useState<AssetPoolSummary | null>(null);
   const [busyBatchId, setBusyBatchId] = useState('');
+  const [clearPoolOpen, setClearPoolOpen] = useState(false);
+  const [clearingPool, setClearingPool] = useState(false);
 
   const categories = useMemo(() => {
     const s = new Set<string>();
@@ -174,11 +186,15 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
 
   const loadBatches = useCallback(async () => {
     try {
-      const res = await apiFetch<{ batches: FileDispatchBatchRecord[]; scheduler: AutoSyncStatus | null }>(
-        '/api/dispatch/file-batches?limit=30',
-      );
+      const [res, poolRes] = await Promise.all([
+        apiFetch<{ batches: FileDispatchBatchRecord[]; scheduler: AutoSyncStatus | null }>(
+          '/api/dispatch/file-batches?limit=30',
+        ),
+        apiFetch<AssetPoolSummary>('/api/dispatch/asset-pool?limit=30'),
+      ]);
       setBatches(res.batches || []);
       setSchedulerStatus(res.scheduler || null);
+      setPoolSummary(poolRes);
     } catch {
       // ignore initial load errors
     }
@@ -245,6 +261,7 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
               body: JSON.stringify({
                 attachment_ids: uploadedAtts.map((a) => a.id),
                 scope_mode: draft.scope_mode,
+                check_dedup: dedupTargets,
               }),
             },
           );
@@ -266,9 +283,13 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
     }
   };
 
-  // Re-inspect staged files when parseScopeFromFile or scope_mode changes
-  const reinspectStaged = async (mode = draft.scope_mode, enabled = parseScopeFromFile) => {
-    if (!enabled || stagedFiles.length === 0) return;
+  // Re-inspect staged files when parseScopeFromFile, scope_mode, or dedupTargets changes
+  const reinspectStaged = async (
+    mode = draft.scope_mode,
+    enabled = parseScopeFromFile,
+    dedup = dedupTargets,
+  ) => {
+    if ((!enabled && !dedup) || stagedFiles.length === 0) return;
     try {
       const res = await apiFetch<{ results: Record<string, AttachmentScopeParseResult> }>(
         '/api/dispatch/attachments/inspect',
@@ -277,6 +298,7 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
           body: JSON.stringify({
             attachment_ids: stagedFiles.map((s) => s.attachment.id),
             scope_mode: mode,
+            check_dedup: dedup,
           }),
         },
       );
@@ -288,6 +310,62 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
       );
     } catch {
       // ignore
+    }
+  };
+
+  const handleAppendBatchFiles = async (fileList: FileList | null) => {
+    const batchId = appendTargetBatchId;
+    if (!batchId || !fileList || fileList.length === 0) return;
+    setBusyBatchId(batchId);
+    try {
+      const uploadedIds: string[] = [];
+      for (const f of Array.from(fileList)) {
+        const res = await apiUploadRawFile<{ attachment: TemplateAttachmentRecord }>('/api/attachments/upload', f);
+        uploadedIds.push(res.attachment.id);
+      }
+      const res = await apiFetch<{
+        dispatched_now: number;
+        skipped_pending: number;
+        dedup_summary?: FileBatchDedupSummary;
+      }>(`/api/dispatch/file-batches/${encodeURIComponent(batchId)}/append`, {
+        method: 'POST',
+        body: JSON.stringify({
+          attachment_ids: uploadedIds,
+          dedup_targets: dedupTargets,
+          max_pending_queue: queueCap,
+          dispatch_immediately: true,
+        }),
+      });
+      await Promise.all([loadBatches(), onRefresh()]);
+      const dupMsg =
+        res.dedup_summary && res.dedup_summary.skipped_targets > 0
+          ? `（已去重 ${res.dedup_summary.skipped_targets} 条重复目标）`
+          : '';
+      notify(
+        'success',
+        `已追加到队列：立即分发 ${res.dispatched_now} 个，剩余待发 ${res.skipped_pending} 个${dupMsg}`,
+      );
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyBatchId('');
+      setAppendTargetBatchId('');
+      if (appendFileInputRef.current) appendFileInputRef.current.value = '';
+    }
+  };
+
+  const handleClearAssetPool = async () => {
+    setClearingPool(true);
+    try {
+      const res = await apiFetch<{ deleted: number }>('/api/dispatch/asset-pool', { method: 'DELETE' });
+      setClearPoolOpen(false);
+      await loadBatches();
+      await reinspectStaged(draft.scope_mode, parseScopeFromFile, dedupTargets);
+      notify('success', `已清空 ${res.deleted} 条历史去重记录`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setClearingPool(false);
     }
   };
 
@@ -316,6 +394,7 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
         dispatched_now: number;
         skipped_pending: number;
         node_statuses: NodeIdleStatus[];
+        dedup_summary?: FileBatchDedupSummary;
       }>('/api/dispatch/file-batches', {
         method: 'POST',
         body: JSON.stringify({
@@ -325,6 +404,8 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
           attachment_ids: stagedFiles.map((s) => s.attachment.id),
           paused_as_idle: pausedAsIdle,
           auto_watch: autoWatch,
+          dedup_targets: dedupTargets,
+          max_pending_queue: queueCap,
           dispatch_immediately: true,
           config: {
             name_template: draft.name_template || '{filename}',
@@ -359,13 +440,17 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
       setStagedFiles([]);
       await loadBatches();
       await onRefresh();
+      const dupNote =
+        res.dedup_summary && res.dedup_summary.skipped_targets > 0
+          ? `（已去重 ${res.dedup_summary.skipped_targets} 条历史重复目标）`
+          : '';
       notify(
         'success',
         `已向空闲节点分发 ${res.dispatched_now} 个文件${
           res.skipped_pending > 0
             ? `，剩余 ${res.skipped_pending} 个因无空闲节点已保留在待发队列`
             : '，全部文件已分发完成'
-        }`,
+        }${dupNote}`,
       );
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
@@ -519,7 +604,7 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
             </div>
 
             {/* Rule toggles requested by user */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 pt-1">
               <label className="flex items-start gap-2 rounded-lg border border-line bg-subtle/40 p-2.5 cursor-pointer hover:border-line-strong">
                 <input
                   type="checkbox"
@@ -528,12 +613,29 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
                   onChange={(e) => {
                     const checked = e.target.checked;
                     setParseScopeFromFile(checked);
-                    void reinspectStaged(draft.scope_mode, checked);
+                    void reinspectStaged(draft.scope_mode, checked, dedupTargets);
                   }}
                 />
                 <span>
                   <span className="font-medium text-ink block">自动解析 .xlsx 写入 Scope</span>
                   <span className="text-[11px] text-ink-muted">无法解析时自动上传原文件由 Agent 读取</span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2 rounded-lg border border-line bg-subtle/40 p-2.5 cursor-pointer hover:border-line-strong">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 shrink-0"
+                  checked={dedupTargets}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setDedupTargets(checked);
+                    void reinspectStaged(draft.scope_mode, parseScopeFromFile, checked);
+                  }}
+                />
+                <span>
+                  <span className="font-medium text-ink block">跨批次目标全局去重</span>
+                  <span className="text-[11px] text-ink-muted">队列保持 ≤{queueCap} 份并自动过滤重复目标</span>
                 </span>
               </label>
 
@@ -741,6 +843,18 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
                                     {item.inspect.sample_targets.slice(0, 3).join(', ')}
                                   </div>
                                 )}
+                                {dedupTargets && item.inspect.new_targets_count !== undefined && (
+                                  <div
+                                    className={`text-[10px] ${
+                                      (item.inspect.duplicate_targets_count ?? 0) > 0 ? 'text-amber-500' : 'text-sky-500'
+                                    }`}
+                                  >
+                                    新目标 {item.inspect.new_targets_count}
+                                    {(item.inspect.duplicate_targets_count ?? 0) > 0
+                                      ? ` / 跳过重复 ${item.inspect.duplicate_targets_count}`
+                                      : ''}
+                                  </div>
+                                )}
                               </div>
                             ) : (
                               <span className="text-amber-600 dark:text-amber-400">
@@ -895,25 +1009,56 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
         </div>
       </div>
 
+      <input
+        ref={appendFileInputRef}
+        type="file"
+        multiple
+        accept=".xlsx,.xlsm,.xls,.csv,.tsv,.txt,*"
+        className="hidden"
+        onChange={(e) => void handleAppendBatchFiles(e.target.files)}
+      />
+
       {/* Persistent File Dispatch Queue Board */}
       <div className="bg-surface border border-line rounded-xl p-5 space-y-4 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Clock className="w-4 h-4 text-brand-fg" />
             <span className="font-semibold text-sm text-ink">附件分发批次与自动补发队列 ({batches.length})</span>
+            <span className="px-2 py-0.5 rounded-full bg-subtle border border-line font-mono text-ink-secondary">
+              队列缓冲 {poolSummary?.pending_queue_files ?? 0} / {queueCap} 份
+            </span>
+            <span className="px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/30 font-mono text-sky-600 dark:text-sky-300">
+              去重库 {poolSummary?.total_targets ?? 0} 条
+            </span>
             {schedulerStatus && (schedulerStatus.auto_watch_batches ?? 0) > 0 && (
               <span className="px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-[11px]">
                 后台每 20s 自动巡检空闲节点 ({schedulerStatus.auto_watch_batches} 批次监听中)
               </span>
             )}
           </div>
-          <button
-            type="button"
-            onClick={() => void loadBatches()}
-            className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-          >
-            <RefreshCw className="w-3.5 h-3.5" /> 刷新队列
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <a
+              href={withTokenQuery('/api/dispatch/asset-pool/export?format=xlsx')}
+              className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-500" /> 导出已去重 .xlsx
+            </a>
+            <button
+              type="button"
+              onClick={() => setClearPoolOpen(true)}
+              disabled={(poolSummary?.total_targets ?? 0) === 0}
+              className={`px-2.5 py-1 inline-flex items-center gap-1 text-rose-500 ${BTN_SECONDARY}`}
+            >
+              <Trash2 className="w-3.5 h-3.5" /> 清空去重库
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadBatches()}
+              className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+            >
+              <RefreshCw className="w-3.5 h-3.5" /> 刷新队列
+            </button>
+          </div>
         </div>
 
         {batches.length === 0 ? (
@@ -958,6 +1103,17 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-3 shrink-0">
+                      <button
+                        type="button"
+                        disabled={busy || (poolSummary?.pending_queue_files ?? 0) >= queueCap}
+                        onClick={() => {
+                          setAppendTargetBatchId(b.id);
+                          appendFileInputRef.current?.click();
+                        }}
+                        className={`px-2.5 py-1 inline-flex items-center gap-1 whitespace-nowrap ${BTN_SECONDARY}`}
+                      >
+                        <Plus className="w-3 h-3" /> 追加文件
+                      </button>
                       {b.counts.pending > 0 && (
                         <>
                           <label className="inline-flex items-center gap-1 cursor-pointer text-ink-secondary">
@@ -1099,6 +1255,16 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
           </div>
         )}
       </div>
+
+      <ConfirmModal
+        open={clearPoolOpen}
+        onClose={() => setClearPoolOpen(false)}
+        onConfirm={() => void handleClearAssetPool()}
+        busy={clearingPool}
+        title="清空全局资产去重记录"
+        message={`确认清空已记录的 ${poolSummary?.total_targets ?? 0} 条历史资产指纹吗？清空后再次上传相同目标文件将不再被自动跳过。`}
+        confirmLabel="确认清空"
+      />
     </div>
   );
 };

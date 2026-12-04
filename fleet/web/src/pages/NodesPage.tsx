@@ -49,6 +49,7 @@ interface NodeFormState {
   deploy_mode: DeployMode;
   artex_bind_addr: string;
   artex_port: number;
+  artex_url: string;
   access_mode: AccessMode;
   artex_password: string;
 }
@@ -69,6 +70,7 @@ const EMPTY_FORM: NodeFormState = {
   deploy_mode: 'image',
   artex_bind_addr: '127.0.0.1',
   artex_port: 8787,
+  artex_url: '',
   access_mode: 'tunnel',
   artex_password: '',
 };
@@ -176,6 +178,7 @@ export const NodesPage: React.FC<NodesPageProps> = ({
       deploy_mode: n.deploy_mode,
       artex_bind_addr: n.artex_bind_addr,
       artex_port: n.artex_port,
+      artex_url: n.artex_url || '',
       access_mode: n.access_mode,
       artex_password: '',
     });
@@ -203,6 +206,9 @@ export const NodesPage: React.FC<NodesPageProps> = ({
         artex_port: Number(form.artex_port) || 8787,
         access_mode: form.access_mode,
       };
+      if (form.artex_url.trim() || editingId) {
+        payload.artex_url = form.artex_url.trim();
+      }
       if (form.ssh_password) payload.ssh_password = form.ssh_password;
       if (form.ssh_private_key) payload.ssh_private_key = form.ssh_private_key;
       if (form.ssh_passphrase) payload.ssh_passphrase = form.ssh_passphrase;
@@ -765,6 +771,18 @@ export const NodesPage: React.FC<NodesPageProps> = ({
                 <option value="direct">直连主机端口</option>
               </select>
             </div>
+          </div>
+
+          <div>
+            <label className="block text-xs text-ink-muted mb-1">
+              ARTEX 访问 URL（可选，支持 Nginx 子路径，如 http://IP/随机后缀/）
+            </label>
+            <input
+              value={form.artex_url}
+              onChange={(e) => setForm({ ...form, artex_url: e.target.value })}
+              placeholder="http://192.3.8.154/lxr17ohs7de2f0/"
+              className={`${INPUT_CLS} font-mono text-xs`}
+            />
           </div>
 
           <div>

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { probeDirectArtexUrl, type ArtexClient } from './artex-client.js';
+import { normalizeArtexBaseUrl, probeDirectArtexUrl, type ArtexClient } from './artex-client.js';
 import type { FleetConfig } from './config.js';
 import { normalizeHeartbeatSeconds, normalizeTargetGatePair, type FleetDB } from './db.js';
 import { hydrateLazyActivityDetails, runWithConcurrency, type FleetOrchestrator } from './deployer.js';
@@ -44,8 +44,10 @@ import {
   composeArgs,
   parseBulkNodesText,
   renderArtexEnv,
+  renderArtexNginxConfig,
   renderImageComposeYaml,
   renderSelinuxOverlayYaml,
+  sanitizeNginxSuffix,
 } from './templates.js';
 import type { TunnelManager } from './tunnel.js';
 import type {
@@ -54,6 +56,7 @@ import type {
   ClusterReportSummaryItem,
   ClusterTaskCategoryItem,
   DeployParams,
+  FileBatchDedupSummary,
   FileDispatchBatchConfig,
   FileDispatchBatchStatus,
   FleetSettingsPatch,
@@ -66,7 +69,13 @@ import type {
   TaskReportRecord,
   TaskTemplateInput,
 } from './types.js';
-import { extractScopesFromAttachmentBuffer } from './xlsx-scope.js';
+import {
+  buildDeduplicatedAssetFile,
+  buildSimpleXlsxBuffer,
+  extractCanonicalTargetsFromBuffer,
+  extractScopesFromAttachmentBuffer,
+  type CanonicalAssetTarget,
+} from './xlsx-scope.js';
 
 export function buildNodeLogsCommand(deployDir: string, cArgs: string, tail: number, service = ''): string {
   const safeTail = Math.max(10, Math.min(1000, Math.floor(Number(tail) || 150)));
@@ -217,19 +226,32 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
       const reqPath = req.path;
       const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
-      if (reqPath === '/' && secFetchDest === 'iframe') {
+      const targetBasePath = nodeProxies.getTargetBasePath(proxiedNodeId);
+      const matchesTargetPrefix =
+        Boolean(targetBasePath) &&
+        (reqPath === targetBasePath || reqPath.startsWith(`${targetBasePath}/`));
+      const effectiveReqPath = matchesTargetPrefix
+        ? reqPath.slice(targetBasePath.length) || '/'
+        : reqPath;
+
+      if (effectiveReqPath === '/' && secFetchDest === 'iframe') {
         res.redirect(302, '/function/tasks/');
         return;
       }
 
-      if (isArtexSubpanelPath(reqPath, secFetchDest)) {
+      if (matchesTargetPrefix && effectiveReqPath === '/') {
         void nodeProxies.proxyHttpRequest(req, res, proxiedNodeId);
         return;
       }
 
-      if (reqPath.startsWith('/api/')) {
+      if (isArtexSubpanelPath(effectiveReqPath, secFetchDest)) {
+        void nodeProxies.proxyHttpRequest(req, res, proxiedNodeId);
+        return;
+      }
+
+      if (effectiveReqPath.startsWith('/api/')) {
         const isExplicitFleet = req.headers['x-fleet-api'] === '1';
-        const isExclusive = isFleetExclusiveApiPath(reqPath);
+        const isExclusive = isFleetExclusiveApiPath(effectiveReqPath);
         const authHeader = req.headers.authorization || '';
         const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
         const hasFleetPanelToken = bearer !== '' && verifyPanelToken(bearer, panelSecret);
@@ -329,22 +351,14 @@ export function createApiApp(deps: RouterDeps): express.Express {
     let derivedUrl = '';
 
     if (rawArtexUrl) {
-      let parsed: URL;
-      try {
-        parsed = new URL(rawArtexUrl);
-      } catch {
-        res.status(400).json({ error: 'ARTEX URL 格式无效，需包含 http:// 或 https://' });
+      const norm = normalizeArtexBaseUrl(rawArtexUrl);
+      if (!norm.ok) {
+        res.status(400).json({ error: norm.error });
         return;
       }
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        res.status(400).json({ error: 'ARTEX URL 仅支持 http:// 或 https://' });
-        return;
-      }
-      derivedUrl = parsed.origin;
-      if (!derivedHost) derivedHost = parsed.hostname;
-      if (derivedPort === undefined) {
-        derivedPort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
-      }
+      derivedUrl = norm.url;
+      if (!derivedHost) derivedHost = norm.host;
+      if (derivedPort === undefined) derivedPort = norm.port;
     }
 
     if (!derivedHost) {
@@ -407,7 +421,16 @@ export function createApiApp(deps: RouterDeps): express.Express {
   });
 
   app.put('/api/nodes/:id', (req, res) => {
-    const updated = db.updateNode(req.params.id, req.body as Partial<NodeInput>);
+    const patch = { ...(req.body as Partial<NodeInput>) };
+    if (typeof patch.artex_url === 'string' && patch.artex_url.trim() !== '') {
+      const norm = normalizeArtexBaseUrl(patch.artex_url);
+      if (!norm.ok) {
+        res.status(400).json({ error: norm.error });
+        return;
+      }
+      patch.artex_url = norm.url;
+    }
+    const updated = db.updateNode(req.params.id, patch);
     if (!updated) {
       res.status(404).json({ error: '节点不存在' });
       return;
@@ -662,10 +685,19 @@ export function createApiApp(deps: RouterDeps): express.Express {
         ? renderImageComposeYaml({ imagePrefix, imageTag })
         : `# 源码模式将克隆 ${body.git_repo || config.defaultGitRepo} (${body.git_branch || config.defaultGitBranch})\n# 并使用仓库内置的 docker-compose.yml 本地构建 4 个镜像`;
 
+    const nginxPreview = body.expose_nginx_random_path
+      ? renderArtexNginxConfig({
+          suffix: sanitizeNginxSuffix(body.nginx_path_prefix) || 'a1b2c3d4e5f6g7',
+          artexPort: body.artex_port ?? 8787,
+          nginxPort: body.nginx_port ?? 80,
+        })
+      : '';
+
     res.json({
       env_preview: envPreview,
       compose_preview: composePreview,
       selinux_overlay: renderSelinuxOverlayYaml(),
+      nginx_preview: nginxPreview,
     });
   });
 
@@ -674,10 +706,12 @@ export function createApiApp(deps: RouterDeps): express.Express {
       const params = req.body as DeployParams;
       if (params.password_mode === 'shared') {
         const pw = params.shared_artex_password || '';
-        const bytes = Buffer.byteLength(pw, 'utf8');
-        if (pw.length < 12 || bytes > 72) {
-          res.status(400).json({ error: 'ARTEX 管理员密码长度必须在 12 到 72 字节之间' });
-          return;
+        if (pw !== '') {
+          const bytes = Buffer.byteLength(pw, 'utf8');
+          if (pw.length < 12 || bytes > 72) {
+            res.status(400).json({ error: 'ARTEX 管理员密码长度必须在 12 到 72 字节之间' });
+            return;
+          }
         }
       }
       const job = orchestrator.startDeployJob(params);
@@ -1267,12 +1301,180 @@ export function createApiApp(deps: RouterDeps): express.Express {
   });
 
   // ── Idle-Only 1:1 File Dispatch Queue & .xlsx Scope Parsing ───────────────
+  const prepareFileBatchItemsWithDedup = (opts: {
+    attIds: string[];
+    scopeMode: ScopeKindMode;
+    parseScopeFromFile: boolean;
+    dedupTargets: boolean;
+    maxPendingQueue?: number;
+  }) => {
+    const itemsInput: Array<{
+      attachment_id: string;
+      file_name: string;
+      size_bytes: number;
+      parsed_scopes_count: number;
+      parsed_scope_note: string;
+      freshTargets: CanonicalAssetTarget[];
+    }> = [];
+    const dedupSummary: FileBatchDedupSummary = {
+      checked: opts.dedupTargets,
+      original_targets: 0,
+      new_targets: 0,
+      skipped_targets: 0,
+      skipped_files: [],
+    };
+    const batchSeenKeys = new Set<string>();
+
+    for (const attId of opts.attIds) {
+      const att = db.getAttachment(attId);
+      if (!att) continue;
+      const resolved = resolveAttachmentPath(att.stored_path);
+      const buf = resolved && fs.existsSync(resolved) ? fs.readFileSync(resolved) : null;
+
+      if (opts.dedupTargets && buf) {
+        const canonicalRes = extractCanonicalTargetsFromBuffer(att.original_name, buf, opts.scopeMode);
+        if (canonicalRes.parsed && canonicalRes.targets.length > 0) {
+          dedupSummary.original_targets += canonicalRes.targets.length;
+          const existingSet = db.findExistingAssetTargets(canonicalRes.targets.map((t) => t.key));
+          const fresh: CanonicalAssetTarget[] = [];
+          let dupCount = 0;
+          for (const t of canonicalRes.targets) {
+            if (existingSet.has(t.key) || batchSeenKeys.has(t.key)) {
+              dupCount++;
+            } else {
+              batchSeenKeys.add(t.key);
+              fresh.push(t);
+            }
+          }
+          dedupSummary.new_targets += fresh.length;
+          dedupSummary.skipped_targets += dupCount;
+
+          if (fresh.length === 0) {
+            dedupSummary.skipped_files.push(att.original_name);
+            continue;
+          }
+
+          if (dupCount > 0) {
+            const generated = buildDeduplicatedAssetFile(att.original_name, fresh);
+            const newId = crypto.randomUUID();
+            const dir = path.join(config.attachmentsDir, newId);
+            fs.mkdirSync(dir, { recursive: true });
+            const targetPath = path.join(dir, sanitizeFilename(generated.fileName));
+            fs.writeFileSync(targetPath, generated.buffer);
+            const sha256 = crypto.createHash('sha256').update(generated.buffer).digest('hex');
+            const dedupAtt = db.addAttachment({
+              id: newId,
+              template_id: att.template_id,
+              original_name: generated.fileName,
+              stored_path: targetPath,
+              mime_type: generated.mimeType,
+              size_bytes: generated.buffer.length,
+              sha256,
+            });
+            itemsInput.push({
+              attachment_id: dedupAtt.id,
+              file_name: dedupAtt.original_name,
+              size_bytes: dedupAtt.size_bytes,
+              parsed_scopes_count: opts.parseScopeFromFile ? fresh.length : 0,
+              parsed_scope_note: `已去重：保留 ${fresh.length} 条新目标（过滤 ${dupCount} 条重复）`,
+              freshTargets: fresh,
+            });
+            continue;
+          }
+
+          itemsInput.push({
+            attachment_id: att.id,
+            file_name: att.original_name,
+            size_bytes: att.size_bytes,
+            parsed_scopes_count: opts.parseScopeFromFile ? canonicalRes.scopes.length : 0,
+            parsed_scope_note: opts.parseScopeFromFile
+              ? canonicalRes.note
+              : '直接交由 Agent 读取原文件',
+            freshTargets: fresh,
+          });
+          continue;
+        }
+      }
+
+      let scopeCount = 0;
+      let scopeNote = '';
+      if (opts.parseScopeFromFile && buf) {
+        const parsed = extractScopesFromAttachmentBuffer(att.original_name, buf, opts.scopeMode);
+        scopeCount = parsed.scopes.length;
+        scopeNote = parsed.note;
+      } else if (!opts.parseScopeFromFile) {
+        scopeNote = '直接交由 Agent 读取原文件';
+      }
+      itemsInput.push({
+        attachment_id: att.id,
+        file_name: att.original_name,
+        size_bytes: att.size_bytes,
+        parsed_scopes_count: scopeCount,
+        parsed_scope_note: scopeNote,
+        freshTargets: [],
+      });
+    }
+
+    const cap = opts.maxPendingQueue ? Math.floor(opts.maxPendingQueue) : 0;
+    if (cap > 0 && itemsInput.length > 0) {
+      const currentPending = db.countPendingFileDispatchItems();
+      if (currentPending + itemsInput.length > cap) {
+        const remainingSlots = Math.max(0, cap - currentPending);
+        throw new Error(
+          `待发缓冲队列上限为 ${cap} 份（当前排队 ${currentPending} 份，还可入队 ${remainingSlots} 份）`,
+        );
+      }
+    }
+
+    return { itemsInput, dedupSummary };
+  };
+
+  const commitRecordedTargetsForBatch = (
+    batchItems: Array<{ id: string; attachment_id: string; file_name: string }>,
+    batchId: string,
+    prepared: Array<{ attachment_id: string; freshTargets: CanonicalAssetTarget[] }>,
+  ): void => {
+    const byAttId = new Map<string, CanonicalAssetTarget[]>();
+    for (const p of prepared) {
+      if (p.freshTargets.length > 0) {
+        byAttId.set(p.attachment_id, p.freshTargets);
+      }
+    }
+    const entries: Array<{
+      target_key: string;
+      display_value: string;
+      scope_kind: string;
+      source_file: string;
+      batch_id: string;
+      item_id: string;
+    }> = [];
+    for (const bi of batchItems) {
+      const targets = byAttId.get(bi.attachment_id);
+      if (!targets) continue;
+      for (const t of targets) {
+        entries.push({
+          target_key: t.key,
+          display_value: t.display,
+          scope_kind: t.scope_kind,
+          source_file: bi.file_name,
+          batch_id: batchId,
+          item_id: bi.id,
+        });
+      }
+    }
+    if (entries.length > 0) {
+      db.recordAssetTargets(entries);
+    }
+  };
+
   app.post('/api/dispatch/attachments/inspect', (req, res) => {
     try {
       const attachmentIds = Array.isArray(req.body?.attachment_ids)
         ? (req.body.attachment_ids as string[])
         : [];
       const scopeMode = (typeof req.body?.scope_mode === 'string' ? req.body.scope_mode : 'auto') as ScopeKindMode;
+      const checkDedup = Boolean(req.body?.check_dedup);
+      const batchSeen = new Set<string>();
       const results: Record<string, unknown> = {};
       for (const id of attachmentIds) {
         const att = db.getAttachment(id);
@@ -1290,7 +1492,30 @@ export function createApiApp(deps: RouterDeps): express.Express {
           continue;
         }
         const buf = fs.readFileSync(resolved);
-        results[id] = extractScopesFromAttachmentBuffer(att.original_name, buf, scopeMode);
+        const baseRes = extractScopesFromAttachmentBuffer(att.original_name, buf, scopeMode);
+        if (checkDedup) {
+          const canon = extractCanonicalTargetsFromBuffer(att.original_name, buf, scopeMode);
+          if (canon.parsed && canon.targets.length > 0) {
+            const existingSet = db.findExistingAssetTargets(canon.targets.map((t) => t.key));
+            let newCount = 0;
+            let dupCount = 0;
+            const dupSamples: string[] = [];
+            for (const t of canon.targets) {
+              if (existingSet.has(t.key) || batchSeen.has(t.key)) {
+                dupCount++;
+                if (dupSamples.length < 5) dupSamples.push(t.display);
+              } else {
+                batchSeen.add(t.key);
+                newCount++;
+              }
+            }
+            baseRes.total_targets = canon.targets.length;
+            baseRes.new_targets_count = newCount;
+            baseRes.duplicate_targets_count = dupCount;
+            baseRes.duplicate_samples = dupSamples;
+          }
+        }
+        results[id] = baseRes;
       }
       res.json({ results });
     } catch (err) {
@@ -1330,6 +1555,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
         paused_as_idle?: boolean;
         auto_watch?: boolean;
         dispatch_immediately?: boolean;
+        dedup_targets?: boolean;
+        max_pending_queue?: number;
       };
       const attIds = Array.isArray(body.attachment_ids)
         ? body.attachment_ids.filter((id) => typeof id === 'string' && id.trim() !== '')
@@ -1375,43 +1602,28 @@ export function createApiApp(deps: RouterDeps): express.Express {
         tag_filter: (rawCfg.tag_filter || '').trim(),
       };
 
-      const itemsInput: Array<{
-        attachment_id: string;
-        file_name: string;
-        size_bytes: number;
-        parsed_scopes_count: number;
-        parsed_scope_note: string;
-      }> = [];
+      const dedupTargets = Boolean(body.dedup_targets);
+      const maxPendingQueue =
+        typeof body.max_pending_queue === 'number' && body.max_pending_queue > 0
+          ? Math.floor(body.max_pending_queue)
+          : 0;
 
-      for (const attId of attIds) {
-        const att = db.getAttachment(attId);
-        if (!att) continue;
-        let scopeCount = 0;
-        let scopeNote = '';
-        if (configBatch.parse_scope_from_file) {
-          const resolved = resolveAttachmentPath(att.stored_path);
-          if (resolved && fs.existsSync(resolved)) {
-            const parsed = extractScopesFromAttachmentBuffer(
-              att.original_name,
-              fs.readFileSync(resolved),
-              configBatch.scope_mode,
-            );
-            scopeCount = parsed.scopes.length;
-            scopeNote = parsed.note;
-          }
-        } else {
-          scopeNote = '直接交由 Agent 读取原文件';
-        }
-        itemsInput.push({
-          attachment_id: att.id,
-          file_name: att.original_name,
-          size_bytes: att.size_bytes,
-          parsed_scopes_count: scopeCount,
-          parsed_scope_note: scopeNote,
-        });
-      }
+      const { itemsInput, dedupSummary } = prepareFileBatchItemsWithDedup({
+        attIds,
+        scopeMode: configBatch.scope_mode,
+        parseScopeFromFile: configBatch.parse_scope_from_file,
+        dedupTargets,
+        maxPendingQueue,
+      });
 
       if (itemsInput.length === 0) {
+        if (dedupTargets && dedupSummary.skipped_files.length > 0) {
+          res.status(400).json({
+            error: '所选附件中的目标已全部历史去重跳过，无新增可派发目标',
+            dedup_summary: dedupSummary,
+          });
+          return;
+        }
         res.status(400).json({ error: '未找到有效的已上传附件记录' });
         return;
       }
@@ -1426,11 +1638,17 @@ export function createApiApp(deps: RouterDeps): express.Express {
         items: itemsInput,
       });
 
+      if (dedupTargets) {
+        commitRecordedTargetsForBatch(batch.items, batch.id, itemsInput);
+      }
+
       db.addLog({
         level: 'info',
         category: 'dispatch',
         title: `创建 1:1 附件分发批次「${batch.label}」(${itemsInput.length} 个文件)`,
-        detail: `auto_watch=${batch.auto_watch ? '开' : '关'} · paused_as_idle=${batch.paused_as_idle ? '开' : '关'}`,
+        detail: `auto_watch=${batch.auto_watch ? '开' : '关'} · paused_as_idle=${batch.paused_as_idle ? '开' : '关'}${
+          dedupTargets ? ` · dedup=开(新:${dedupSummary.new_targets}/跳过:${dedupSummary.skipped_targets})` : ''
+        }`,
       });
 
       if (body.dispatch_immediately === false) {
@@ -1439,15 +1657,143 @@ export function createApiApp(deps: RouterDeps): express.Express {
           dispatched_now: 0,
           skipped_pending: batch.counts.pending,
           node_statuses: [],
+          dedup_summary: dedupSummary,
         });
         return;
       }
 
       const result = await orchestrator.processFileDispatchBatch(batch.id);
-      res.status(201).json(result);
+      res.status(201).json({ ...result, dedup_summary: dedupSummary });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  app.post('/api/dispatch/file-batches/:id/append', async (req, res) => {
+    try {
+      const existingBatch = db.getFileDispatchBatch(req.params.id);
+      if (!existingBatch) {
+        res.status(404).json({ error: '文件分发批次不存在' });
+        return;
+      }
+      const body = (req.body || {}) as {
+        attachment_ids?: string[];
+        dedup_targets?: boolean;
+        max_pending_queue?: number;
+        dispatch_immediately?: boolean;
+      };
+      const attIds = Array.isArray(body.attachment_ids)
+        ? body.attachment_ids.filter((id) => typeof id === 'string' && id.trim() !== '')
+        : [];
+      if (attIds.length === 0) {
+        res.status(400).json({ error: '请至少上传一个清单附件以追加到队列' });
+        return;
+      }
+
+      const dedupTargets = body.dedup_targets !== undefined ? Boolean(body.dedup_targets) : true;
+      const maxPendingQueue =
+        typeof body.max_pending_queue === 'number' && body.max_pending_queue > 0
+          ? Math.floor(body.max_pending_queue)
+          : 0;
+
+      const { itemsInput, dedupSummary } = prepareFileBatchItemsWithDedup({
+        attIds,
+        scopeMode: existingBatch.config.scope_mode,
+        parseScopeFromFile: existingBatch.config.parse_scope_from_file,
+        dedupTargets,
+        maxPendingQueue,
+      });
+
+      if (itemsInput.length === 0) {
+        if (dedupTargets && dedupSummary.skipped_files.length > 0) {
+          res.status(400).json({
+            error: '追加附件中的目标已全部历史去重跳过，无新增可入队目标',
+            dedup_summary: dedupSummary,
+          });
+          return;
+        }
+        res.status(400).json({ error: '未找到有效的已上传附件记录' });
+        return;
+      }
+
+      const beforeIds = new Set(existingBatch.items.map((i) => i.id));
+      const updatedBatch = db.appendFileDispatchItems(existingBatch.id, itemsInput)!;
+      if (dedupTargets) {
+        const addedItems = updatedBatch.items.filter((i) => !beforeIds.has(i.id));
+        commitRecordedTargetsForBatch(addedItems, updatedBatch.id, itemsInput);
+      }
+
+      db.addLog({
+        level: 'info',
+        category: 'dispatch',
+        title: `向队列「${updatedBatch.label || updatedBatch.id.slice(0, 8)}」追加 ${itemsInput.length} 个文件`,
+        detail: dedupTargets
+          ? `新目标 ${dedupSummary.new_targets} 条 · 去重跳过 ${dedupSummary.skipped_targets} 条`
+          : '',
+      });
+
+      if (body.dispatch_immediately === false) {
+        res.json({
+          batch: updatedBatch,
+          dispatched_now: 0,
+          skipped_pending: updatedBatch.counts.pending,
+          node_statuses: [],
+          dedup_summary: dedupSummary,
+        });
+        return;
+      }
+
+      const result = await orchestrator.processFileDispatchBatch(updatedBatch.id);
+      res.json({ ...result, dedup_summary: dedupSummary });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/dispatch/asset-pool', (req, res) => {
+    const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
+    res.json(db.getAssetPoolSummary(limit));
+  });
+
+  app.delete('/api/dispatch/asset-pool', (req, res) => {
+    const batchId = typeof req.query.batch_id === 'string' ? req.query.batch_id : undefined;
+    const deleted = db.clearAssetTargets(batchId);
+    db.addLog({
+      level: 'info',
+      category: 'dispatch',
+      title: batchId ? `清理批次 ${batchId.slice(0, 8)} 资产去重记录` : '清空全局资产去重记录',
+      detail: `已清理 ${deleted} 条目标指纹`,
+    });
+    res.json({ ok: true, deleted });
+  });
+
+  app.get('/api/dispatch/asset-pool/export', (req, res) => {
+    const format = String(req.query.format || 'xlsx').toLowerCase() === 'csv' ? 'csv' : 'xlsx';
+    const items = db.listAllAssetTargets(10000);
+    const headers = ['target', 'scope_kind', 'source_file', 'batch_id', 'first_seen_at'];
+    const rows = items.map((it) => [
+      it.display_value,
+      it.scope_kind,
+      it.source_file,
+      it.batch_id,
+      it.first_seen_at,
+    ]);
+
+    if (format === 'csv') {
+      const lines = [headers.join(','), ...rows.map((r) => r.map(csvEscape).join(','))];
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="artex-authorized-assets-pool.csv"');
+      res.send(lines.join('\n') + '\n');
+      return;
+    }
+
+    const buf = buildSimpleXlsxBuffer('AuthorizedAssets', headers, rows);
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    res.setHeader('Content-Disposition', 'attachment; filename="artex-authorized-assets-pool.xlsx"');
+    res.send(buf);
   });
 
   app.post('/api/dispatch/file-batches/:id/dispatch-now', async (req, res) => {

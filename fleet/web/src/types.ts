@@ -781,6 +781,36 @@ export interface AttachmentScopeParseResult {
   sample_targets: string[];
   fallback_to_agent: boolean;
   note: string;
+  total_targets?: number;
+  new_targets_count?: number;
+  duplicate_targets_count?: number;
+  duplicate_samples?: string[];
+}
+
+export interface DispatchedAssetTargetRecord {
+  target_key: string;
+  display_value: string;
+  scope_kind: string;
+  source_file: string;
+  batch_id: string;
+  item_id: string;
+  first_seen_at: string;
+}
+
+export interface AssetPoolSummary {
+  total_targets: number;
+  pending_queue_files: number;
+  active_batches: number;
+  default_queue_cap: number;
+  recent_targets: DispatchedAssetTargetRecord[];
+}
+
+export interface FileBatchDedupSummary {
+  checked: boolean;
+  original_targets: number;
+  new_targets: number;
+  skipped_targets: number;
+  skipped_files: string[];
 }
 
 export interface NodeIdleStatus {

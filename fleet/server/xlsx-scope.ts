@@ -221,11 +221,23 @@ export function extractTextTokensFromXlsx(buf: Buffer): string[] {
   return tokens;
 }
 
-export function extractScopesFromText(
-  texts: string[],
-  scopeMode: ScopeKindMode = 'auto',
-): { scopes: AttachmentScopeItem[]; sampleTargets: string[]; rawCount: number } {
-  const effectiveMode: ScopeKindMode = scopeMode === 'none' ? 'auto' : scopeMode;
+export interface CanonicalAssetTarget {
+  key: string;
+  display: string;
+  scope_kind: 'cidr' | 'ip' | 'subdomain' | 'root_domain';
+  scope_value: string;
+}
+
+export interface CanonicalExtractResult {
+  parsed: boolean;
+  targets: CanonicalAssetTarget[];
+  scopes: AttachmentScopeItem[];
+  rawCount: number;
+  note: string;
+}
+
+/** Extract unique raw URL / CIDR / IPv4 / domain candidates from text lines without normalization. */
+function extractRawTargetCandidates(texts: string[]): string[] {
   const rawTargets: string[] = [];
   const rawSeen = new Set<string>();
 
@@ -239,7 +251,7 @@ export function extractScopesFromText(
   for (const chunk of texts) {
     if (!chunk) continue;
 
-    // 1. URLs
+    // 1. URLs (strip matched URLs afterwards so embedded hostnames/IPs are not double-counted)
     const urlRe = /\bhttps?:\/\/[^\s"'<>()[\]，；。！？、]+/gi;
     let m: RegExpExecArray | null;
     while ((m = urlRe.exec(chunk)) !== null) {
@@ -251,20 +263,22 @@ export function extractScopesFromText(
       }
       pushCandidate(m[0]);
     }
+    const withoutUrls = chunk.replace(urlRe, ' ');
 
     // 2. IPv4 CIDRs
     const cidrRe = /\b(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})\b/g;
-    while ((m = cidrRe.exec(chunk)) !== null) {
+    while ((m = cidrRe.exec(withoutUrls)) !== null) {
       const ip = m[1];
       const prefix = Number.parseInt(m[2], 10);
       if (net.isIPv4(ip) && prefix >= 0 && prefix <= 32) {
         pushCandidate(`${ip}/${prefix}`);
       }
     }
+    const withoutCidrs = withoutUrls.replace(cidrRe, ' ');
 
-    // 3. Standalone IPv4 (skip 0.0.0.0 and CIDR prefixes like 10.20.30.0/24)
+    // 3. Standalone IPv4 (skip 0.0.0.0)
     const ipRe = /\b(\d{1,3}(?:\.\d{1,3}){3})\b(?!\/\d)/g;
-    while ((m = ipRe.exec(chunk)) !== null) {
+    while ((m = ipRe.exec(withoutCidrs)) !== null) {
       const ip = m[1];
       if (ip !== '0.0.0.0' && net.isIPv4(ip)) {
         pushCandidate(ip);
@@ -273,7 +287,7 @@ export function extractScopesFromText(
 
     // 4. Domains (filter out common file extensions & XML namespaces)
     const domainRe = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,15}\b/gi;
-    while ((m = domainRe.exec(chunk)) !== null) {
+    while ((m = domainRe.exec(withoutCidrs)) !== null) {
       const dom = m[0].toLowerCase();
       if (IGNORED_XML_HOSTS.has(dom)) continue;
       const tld = dom.slice(dom.lastIndexOf('.') + 1);
@@ -281,6 +295,16 @@ export function extractScopesFromText(
       pushCandidate(dom);
     }
   }
+
+  return rawTargets;
+}
+
+export function extractScopesFromText(
+  texts: string[],
+  scopeMode: ScopeKindMode = 'auto',
+): { scopes: AttachmentScopeItem[]; sampleTargets: string[]; rawCount: number } {
+  const effectiveMode: ScopeKindMode = scopeMode === 'none' ? 'auto' : scopeMode;
+  const rawTargets = extractRawTargetCandidates(texts);
 
   const scopeMap = new Map<string, AttachmentScopeItem>();
   for (const raw of rawTargets) {
@@ -297,6 +321,319 @@ export function extractScopesFromText(
     scopes: Array.from(scopeMap.values()),
     sampleTargets: rawTargets.slice(0, 8),
     rawCount: rawTargets.length,
+  };
+}
+
+export function canonicalizeAssetTarget(
+  raw: string,
+  scopeMode: ScopeKindMode = 'auto',
+): CanonicalAssetTarget | null {
+  const cleaned = (raw || '').replace(/[.,;:!?)\]}'"`，；。！？、]+$/g, '').trim();
+  if (!cleaned) return null;
+
+  const effectiveMode: ScopeKindMode = scopeMode === 'none' ? 'auto' : scopeMode;
+  const scope = inferTaskScope(cleaned, effectiveMode);
+  if (!scope) return null;
+
+  if (/^https?:\/\//i.test(cleaned)) {
+    try {
+      const u = new URL(cleaned);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        const host = u.hostname.toLowerCase();
+        const isDefaultPort =
+          (u.protocol === 'http:' && u.port === '80') ||
+          (u.protocol === 'https:' && u.port === '443');
+        const portPart = u.port && !isDefaultPort ? `:${u.port}` : '';
+        const pathname = u.pathname === '/' ? '' : u.pathname.replace(/\/+$/, '');
+        const normUrl = `${u.protocol.toLowerCase()}//${host}${portPart}${pathname}${u.search || ''}`;
+        return {
+          key: `url:${normUrl}`,
+          display: cleaned,
+          scope_kind: scope.kind,
+          scope_value: scope.value,
+        };
+      }
+    } catch {
+      // fall back to scope-based key
+    }
+  }
+
+  const normalizedKey =
+    scope.kind === 'cidr'
+      ? `cidr:${scope.value}`
+      : scope.kind === 'ip'
+        ? `ip:${scope.value}`
+        : `domain:${scope.value.toLowerCase()}`;
+
+  return {
+    key: normalizedKey,
+    display: cleaned,
+    scope_kind: scope.kind,
+    scope_value: scope.value,
+  };
+}
+
+export function extractCanonicalTargetsFromBuffer(
+  fileName: string,
+  buf: Buffer,
+  scopeMode: ScopeKindMode = 'auto',
+): CanonicalExtractResult {
+  const lower = fileName.trim().toLowerCase();
+  const isZipMagic =
+    buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
+  const isXlsx = lower.endsWith('.xlsx') || lower.endsWith('.xlsm');
+  const isTextTable =
+    lower.endsWith('.csv') ||
+    lower.endsWith('.tsv') ||
+    lower.endsWith('.txt') ||
+    lower.endsWith('.json') ||
+    lower.endsWith('.md') ||
+    lower.endsWith('.log');
+
+  if (!isXlsx && !isTextTable && !isZipMagic) {
+    return {
+      parsed: false,
+      targets: [],
+      scopes: [],
+      rawCount: 0,
+      note: '非 .xlsx/.csv 文本清单格式，将上传原文件交由 Agent 自行读取',
+    };
+  }
+
+  try {
+    const texts =
+      isXlsx || isZipMagic ? extractTextTokensFromXlsx(buf) : buf.toString('utf8').split(/\r?\n/);
+    const rawTargets = extractRawTargetCandidates(texts);
+    const seenKeys = new Set<string>();
+    const targets: CanonicalAssetTarget[] = [];
+    const scopeMap = new Map<string, AttachmentScopeItem>();
+
+    for (const raw of rawTargets) {
+      const canonical = canonicalizeAssetTarget(raw, scopeMode);
+      if (!canonical) continue;
+      if (!seenKeys.has(canonical.key)) {
+        seenKeys.add(canonical.key);
+        targets.push(canonical);
+      }
+      const sKey = `${canonical.scope_kind}:${canonical.scope_value}`;
+      if (!scopeMap.has(sKey) && scopeMap.size < 300) {
+        scopeMap.set(sKey, { kind: canonical.scope_kind, value: canonical.scope_value });
+      }
+    }
+
+    return {
+      parsed: true,
+      targets,
+      scopes: Array.from(scopeMap.values()),
+      rawCount: rawTargets.length,
+      note:
+        targets.length > 0
+          ? `已解析 ${targets.length} 条去重目标（${scopeMap.size} 条 Scope）`
+          : '未在文件中识别出有效域名/IP/CIDR，将上传原文件交由 Agent 自行读取',
+    };
+  } catch {
+    return {
+      parsed: false,
+      targets: [],
+      scopes: [],
+      rawCount: 0,
+      note: '表格解析失败（可能已加密或格式特殊），将上传原文件交由 Agent 自行读取',
+    };
+  }
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildStoreZipBuffer(entries: Array<{ name: string; data: Buffer }>): Buffer {
+  const localParts: Buffer[] = [];
+  const cdParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const dataBuf = entry.data;
+    const crc = crc32(dataBuf);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(0, 8); // Store
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(dataBuf.length, 18);
+    localHeader.writeUInt32LE(dataBuf.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, dataBuf);
+
+    const cdHeader = Buffer.alloc(46);
+    cdHeader.writeUInt32LE(0x02014b50, 0);
+    cdHeader.writeUInt16LE(20, 4);
+    cdHeader.writeUInt16LE(20, 6);
+    cdHeader.writeUInt16LE(0x0800, 8);
+    cdHeader.writeUInt16LE(0, 10);
+    cdHeader.writeUInt16LE(0, 12);
+    cdHeader.writeUInt16LE(0, 14);
+    cdHeader.writeUInt32LE(crc, 16);
+    cdHeader.writeUInt32LE(dataBuf.length, 20);
+    cdHeader.writeUInt32LE(dataBuf.length, 24);
+    cdHeader.writeUInt16LE(nameBuf.length, 28);
+    cdHeader.writeUInt16LE(0, 30);
+    cdHeader.writeUInt16LE(0, 32);
+    cdHeader.writeUInt16LE(0, 34);
+    cdHeader.writeUInt16LE(0, 36);
+    cdHeader.writeUInt32LE(0, 38);
+    cdHeader.writeUInt32LE(offset, 42);
+
+    cdParts.push(cdHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + dataBuf.length;
+  }
+
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+function escapeXmlValue(input: string): string {
+  return String(input || '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function colIndexToLetter(idx: number): string {
+  let n = idx + 1;
+  let out = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+/** Build a zero-dependency valid OpenXML .xlsx spreadsheet readable by Excel, LibreOffice & extractTextTokensFromXlsx. */
+export function buildSimpleXlsxBuffer(
+  sheetName: string,
+  headers: string[],
+  rows: string[][],
+): Buffer {
+  const safeSheet = escapeXmlValue(sheetName.replace(/[\\/?*[\]:]/g, '').slice(0, 31) || 'Assets');
+  const allRows = [headers, ...rows];
+  const rowXmlParts = allRows.map((row, rIdx) => {
+    const rowNum = rIdx + 1;
+    const cellsXml = row
+      .map((val, cIdx) => {
+        const ref = `${colIndexToLetter(cIdx)}${rowNum}`;
+        const safeText = escapeXmlValue(val ?? '');
+        return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${safeText}</t></is></c>`;
+      })
+      .join('');
+    return `<row r="${rowNum}">${cellsXml}</row>`;
+  });
+
+  const contentTypesXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Default Extension="xml" ContentType="application/xml"/>' +
+    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+    '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+    '</Types>';
+
+  const rootRelsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+    '</Relationships>';
+
+  const workbookXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+    `<sheets><sheet name="${safeSheet}" sheetId="1" r:id="rId1"/></sheets>` +
+    '</workbook>';
+
+  const workbookRelsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+    '</Relationships>';
+
+  const sheetXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    `<sheetData>${rowXmlParts.join('')}</sheetData>` +
+    '</worksheet>';
+
+  return buildStoreZipBuffer([
+    { name: '[Content_Types].xml', data: Buffer.from(contentTypesXml, 'utf8') },
+    { name: '_rels/.rels', data: Buffer.from(rootRelsXml, 'utf8') },
+    { name: 'xl/workbook.xml', data: Buffer.from(workbookXml, 'utf8') },
+    { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(workbookRelsXml, 'utf8') },
+    { name: 'xl/worksheets/sheet1.xml', data: Buffer.from(sheetXml, 'utf8') },
+  ]);
+}
+
+export function buildDeduplicatedAssetFile(
+  originalName: string,
+  targets: CanonicalAssetTarget[],
+): { fileName: string; buffer: Buffer; mimeType: string } {
+  const cleanName = originalName.trim() || 'assets.xlsx';
+  const lower = cleanName.toLowerCase();
+  const base = cleanName.replace(/\.[^.]+$/, '') || 'assets';
+  const rows = targets.map((t) => [t.display, t.scope_kind]);
+
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm')) {
+    return {
+      fileName: `${base}_dedup.xlsx`,
+      buffer: buildSimpleXlsxBuffer('Assets', ['target', 'scope_kind'], rows),
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    };
+  }
+
+  const csvCell = (val: string) => (/[",\n\r]/.test(val) ? `"${val.replace(/"/g, '""')}"` : val);
+  const csvLines = [
+    'target,scope_kind',
+    ...rows.map((r) => r.map(csvCell).join(',')),
+  ];
+  return {
+    fileName: `${base}_dedup.csv`,
+    buffer: Buffer.from(csvLines.join('\n') + '\n', 'utf8'),
+    mimeType: 'text/csv; charset=utf-8',
   };
 }
 

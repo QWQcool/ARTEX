@@ -1,11 +1,52 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Eye, Loader2, Play, RotateCcw, Terminal, XCircle } from 'lucide-react';
+import {
+  CheckCircle2,
+  Dices,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  Loader2,
+  Play,
+  Plus,
+  RotateCcw,
+  Server,
+  Terminal,
+  XCircle,
+} from 'lucide-react';
 import { apiFetch, openJobStream } from '../api';
 import { CopyButton } from '../components/CopyButton';
 import { Modal } from '../components/Modal';
 import { StatusBadge } from '../components/StatusBadge';
-import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from '../components/ui';
+import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS, TEXTAREA_CLS } from '../components/ui';
 import type { DeployMode, FleetSettings, HealthInfo, JobRecord, LLMTemplatePublic, NavTab, NodePublic } from '../types';
+
+function generateStrongSharedPassword(length = 20): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%*-_+=';
+  const all = upper + lower + digits + symbols;
+  const pickChar = (charset: string) => {
+    if (typeof globalThis.crypto?.getRandomValues === 'function') {
+      const buf = new Uint32Array(1);
+      globalThis.crypto.getRandomValues(buf);
+      return charset[buf[0] % charset.length];
+    }
+    return charset[Math.floor(Math.random() * charset.length)];
+  };
+  const chars = [pickChar(upper), pickChar(lower), pickChar(digits), pickChar(symbols)];
+  for (let i = chars.length; i < length; i++) {
+    chars.push(pickChar(all));
+  }
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j =
+      typeof globalThis.crypto?.getRandomValues === 'function'
+        ? globalThis.crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1)
+        : Math.floor(Math.random() * (i + 1));
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
+}
 
 interface DeployPageProps {
   nodes: NodePublic[];
@@ -50,11 +91,28 @@ export const DeployPage: React.FC<DeployPageProps> = ({
   const [artexPort, setArtexPort] = useState(8787);
   const [autoInstallDocker, setAutoInstallDocker] = useState(true);
   const [concurrency, setConcurrency] = useState(3);
-  const [passwordMode, setPasswordMode] = useState<'auto' | 'shared'>('auto');
-  const [sharedPassword, setSharedPassword] = useState('');
+  const [passwordMode, setPasswordMode] = useState<'auto' | 'shared'>('shared');
+  const [sharedPassword, setSharedPassword] = useState(() => generateStrongSharedPassword(20));
+  const [showSharedPw, setShowSharedPw] = useState(false);
+  const [exposeNginxRandomPath, setExposeNginxRandomPath] = useState(true);
+  const [nginxPort, setNginxPort] = useState(80);
+  const [nginxPathPrefix, setNginxPathPrefix] = useState('');
   const [llmTemplateIds, setLlmTemplateIds] = useState<string[]>([]);
   const [syncSkills, setSyncSkills] = useState(false);
   const [skillsDir, setSkillsDir] = useState(defaults?.skills_dir || '');
+
+  // Undeployed node filtering & inline SSH server onboarding (Item #5)
+  const [showDeployedNodes, setShowDeployedNodes] = useState(false);
+  const [addServerOpen, setAddServerOpen] = useState(false);
+  const [addServerTab, setAddServerTab] = useState<'single' | 'bulk'>('single');
+  const [newHost, setNewHost] = useState('');
+  const [newSshPort, setNewSshPort] = useState(22);
+  const [newSshUser, setNewSshUser] = useState('root');
+  const [newSshPassword, setNewSshPassword] = useState('');
+  const [newNodeName, setNewNodeName] = useState('');
+  const [addingServer, setAddingServer] = useState(false);
+  const [bulkSshText, setBulkSshText] = useState('');
+  const [bulkImportErrors, setBulkImportErrors] = useState<Array<{ line: number; raw: string; error: string }>>([]);
 
   const [submitting, setSubmitting] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -62,6 +120,7 @@ export const DeployPage: React.FC<DeployPageProps> = ({
     env_preview: string;
     compose_preview: string;
     selinux_overlay: string;
+    nginx_preview?: string;
   } | null>(null);
 
   // Live Job Monitor State
@@ -71,11 +130,27 @@ export const DeployPage: React.FC<DeployPageProps> = ({
   const [autoScroll, setAutoScroll] = useState(true);
   const logRef = useRef<HTMLPreElement | null>(null);
 
+  const undeployedNodes = useMemo(
+    () => nodes.filter((n) => !n.artex_initialized && n.status !== 'running'),
+    [nodes],
+  );
+  const deployedNodes = useMemo(
+    () => nodes.filter((n) => n.artex_initialized || n.status === 'running'),
+    [nodes],
+  );
+  const visibleNodes = showDeployedNodes ? nodes : undeployedNodes;
+
   useEffect(() => {
     if (preselectedNodeIds.length > 0) {
       setSelectedIds(preselectedNodeIds);
+      const hasPreselectedDeployed = nodes.some(
+        (n) => preselectedNodeIds.includes(n.id) && (n.artex_initialized || n.status === 'running'),
+      );
+      if (hasPreselectedDeployed) {
+        setShowDeployedNodes(true);
+      }
     }
-  }, [preselectedNodeIds]);
+  }, [preselectedNodeIds, nodes]);
 
   useEffect(() => {
     let active = true;
@@ -172,11 +247,89 @@ export const DeployPage: React.FC<DeployPageProps> = ({
     concurrency,
     password_mode: passwordMode,
     shared_artex_password: sharedPassword,
+    expose_nginx_random_path: exposeNginxRandomPath,
+    nginx_port: Number(nginxPort) || 80,
+    nginx_path_prefix: nginxPathPrefix.trim() || undefined,
     llm_template_id: llmTemplateIds[0] || undefined,
     llm_template_ids: llmTemplateIds.length > 0 ? llmTemplateIds : undefined,
     sync_skills: syncSkills,
     skills_dir: skillsDir,
   });
+
+  const handleQuickAddSingle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const host = newHost.trim();
+    if (!host) {
+      notify('error', '请输入服务器 IP 或域名');
+      return;
+    }
+    const sshUser = newSshUser.trim() || 'root';
+    setAddingServer(true);
+    try {
+      const res = await apiFetch<{ node: NodePublic }>('/api/nodes', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newNodeName.trim() || host,
+          host,
+          ssh_port: Number(newSshPort) || 22,
+          ssh_user: sshUser,
+          auth_type: 'password',
+          ssh_password: newSshPassword,
+          use_sudo: sshUser !== 'root',
+          sudo_password: sshUser !== 'root' ? newSshPassword : '',
+          deploy_dir: deployDir.trim() || '/opt/artex',
+          deploy_mode: deployMode,
+          artex_bind_addr: bindAddr,
+          artex_port: Number(artexPort) || 8787,
+          access_mode: 'tunnel',
+        }),
+      });
+      await onRefresh();
+      setSelectedIds((prev) => (prev.includes(res.node.id) ? prev : [...prev, res.node.id]));
+      setNewHost('');
+      setNewSshPassword('');
+      setNewNodeName('');
+      notify('success', `已添加待部署服务器「${res.node.name}」并自动勾选`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setAddingServer(false);
+    }
+  };
+
+  const handleQuickBulkImport = async () => {
+    if (!bulkSshText.trim()) {
+      notify('error', '请输入服务器列表（每行一台）');
+      return;
+    }
+    setAddingServer(true);
+    try {
+      const res = await apiFetch<{
+        created: NodePublic[];
+        errors: Array<{ line: number; raw: string; error: string }>;
+      }>('/api/nodes/bulk-import', {
+        method: 'POST',
+        body: JSON.stringify({ text: bulkSshText }),
+      });
+      setBulkImportErrors(res.errors || []);
+      const createdIds = (res.created || []).map((n) => n.id);
+      if (createdIds.length > 0) {
+        await onRefresh();
+        setSelectedIds((prev) => Array.from(new Set([...prev, ...createdIds])));
+        if ((res.errors || []).length === 0) {
+          setBulkSshText('');
+          setAddServerOpen(false);
+        }
+        notify('success', `已导入 ${createdIds.length} 台待部署服务器并自动勾选`);
+      } else {
+        notify('error', '未导入任何有效服务器，请检查格式');
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setAddingServer(false);
+    }
+  };
 
   const handlePreview = async () => {
     try {
@@ -228,24 +381,37 @@ export const DeployPage: React.FC<DeployPageProps> = ({
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
-        {/* Left: Target Node Selection */}
-        <div className="xl:col-span-4 bg-surface border border-line rounded-xl p-5 flex flex-col">
-          <div className="flex items-center justify-between mb-3">
-            <h3 className="text-sm font-semibold text-ink">1. 选择目标服务器 ({selectedIds.length})</h3>
-            <div className="flex gap-2.5 text-xs">
+        {/* Left: Target Node Selection (Defaults to Undeployed + Direct SSH Input) */}
+        <div className="xl:col-span-4 bg-surface border border-line rounded-xl p-5 flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-ink">
+              1. 选择待部署服务器 ({selectedIds.length})
+            </h3>
+            <button
+              type="button"
+              onClick={() => setAddServerOpen((v) => !v)}
+              className={`px-2.5 py-1 text-xs inline-flex items-center gap-1 ${BTN_PRIMARY}`}
+            >
+              <Plus className="w-3.5 h-3.5" /> {addServerOpen ? '收起录入' : '录入未安装服务器'}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showDeployedNodes}
+                onChange={(e) => setShowDeployedNodes(e.target.checked)}
+              />
+              <span>显示已部署 ({deployedNodes.length})</span>
+            </label>
+            <div className="flex gap-2.5">
               <button
                 type="button"
-                onClick={() => setSelectedIds(nodes.map((n) => n.id))}
+                onClick={() => setSelectedIds(undeployedNodes.map((n) => n.id))}
                 className="text-brand-fg hover:underline"
               >
-                全选
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedIds(nodes.filter((n) => !n.artex_initialized).map((n) => n.id))}
-                className="text-sky-500 hover:underline"
-              >
-                仅未部署
+                全选待部署 ({undeployedNodes.length})
               </button>
               <button
                 type="button"
@@ -257,13 +423,134 @@ export const DeployPage: React.FC<DeployPageProps> = ({
             </div>
           </div>
 
+          {(addServerOpen || (undeployedNodes.length === 0 && !showDeployedNodes)) && (
+            <div className="border border-brand/30 bg-subtle/50 rounded-lg p-3 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-ink inline-flex items-center gap-1.5">
+                  <Server className="w-3.5 h-3.5 text-brand-fg" /> 直接添加未安装服务器
+                </span>
+                <div className="inline-flex rounded-md bg-canvas border border-line p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setAddServerTab('single')}
+                    className={`px-2 py-0.5 rounded text-[11px] ${
+                      addServerTab === 'single' ? 'bg-brand text-white' : 'text-ink-muted'
+                    }`}
+                  >
+                    单台录入
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAddServerTab('bulk')}
+                    className={`px-2 py-0.5 rounded text-[11px] ${
+                      addServerTab === 'bulk' ? 'bg-brand text-white' : 'text-ink-muted'
+                    }`}
+                  >
+                    批量粘贴 SSH
+                  </button>
+                </div>
+              </div>
+
+              {addServerTab === 'single' ? (
+                <form onSubmit={handleQuickAddSingle} className="space-y-2">
+                  <div className="grid grid-cols-3 gap-2">
+                    <input
+                      required
+                      value={newHost}
+                      onChange={(e) => setNewHost(e.target.value)}
+                      placeholder="IP 或域名 *"
+                      className={`col-span-2 ${INPUT_CLS} h-8 text-xs font-mono`}
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={newSshPort}
+                      onChange={(e) => setNewSshPort(Number(e.target.value))}
+                      placeholder="端口 22"
+                      className={`${INPUT_CLS} h-8 text-xs font-mono`}
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      value={newSshUser}
+                      onChange={(e) => setNewSshUser(e.target.value)}
+                      placeholder="用户名 (root)"
+                      className={`${INPUT_CLS} h-8 text-xs font-mono`}
+                    />
+                    <input
+                      type="password"
+                      value={newSshPassword}
+                      onChange={(e) => setNewSshPassword(e.target.value)}
+                      placeholder="SSH 密码 *"
+                      className={`${INPUT_CLS} h-8 text-xs`}
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      value={newNodeName}
+                      onChange={(e) => setNewNodeName(e.target.value)}
+                      placeholder="节点别名（可选）"
+                      className={`flex-1 ${INPUT_CLS} h-8 text-xs`}
+                    />
+                    <button
+                      type="submit"
+                      disabled={addingServer}
+                      className={`px-3 h-8 shrink-0 text-xs ${BTN_PRIMARY}`}
+                    >
+                      {addingServer ? '添加中...' : '添加并勾选'}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="space-y-2">
+                  <textarea
+                    rows={4}
+                    value={bulkSshText}
+                    onChange={(e) => setBulkSshText(e.target.value)}
+                    placeholder={'每行一台，支持冒号/空格/CSV 分隔：\n192.168.1.10:22:root:YourSshPass\n192.168.1.11 22 root YourSshPass'}
+                    className={`${TEXTAREA_CLS} font-mono text-[11px]`}
+                  />
+                  {bulkImportErrors.length > 0 && (
+                    <div className="text-[11px] text-rose-500 space-y-0.5 max-h-20 overflow-y-auto">
+                      {bulkImportErrors.map((er) => (
+                        <div key={`${er.line}:${er.raw}`}>
+                          第 {er.line} 行：{er.error}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={addingServer}
+                      onClick={() => void handleQuickBulkImport()}
+                      className={`px-3 py-1.5 text-xs ${BTN_PRIMARY}`}
+                    >
+                      {addingServer ? '导入中...' : '批量导入并勾选'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="space-y-2 flex-1 max-h-[380px] overflow-y-auto pr-1">
-            {nodes.length === 0 ? (
-              <div className="py-12 text-center text-xs text-ink-muted border border-dashed border-line rounded-lg">
-                请先在「服务器管理」添加服务器
+            {visibleNodes.length === 0 ? (
+              <div className="py-8 text-center text-xs text-ink-muted border border-dashed border-line rounded-lg space-y-1">
+                <div>{nodes.length === 0 ? '尚未录入服务器，请在上方直接添加 SSH 机器' : '当前无未部署服务器'}</div>
+                {deployedNodes.length > 0 && !showDeployedNodes && (
+                  <button
+                    type="button"
+                    onClick={() => setShowDeployedNodes(true)}
+                    className="text-brand-fg hover:underline"
+                  >
+                    查看 {deployedNodes.length} 台已部署节点（重装/覆盖）
+                  </button>
+                )}
               </div>
             ) : (
-              nodes.map((n) => {
+              visibleNodes.map((n) => {
                 const checked = selectedIds.includes(n.id);
                 return (
                   <label
@@ -283,7 +570,7 @@ export const DeployPage: React.FC<DeployPageProps> = ({
                       <div className="min-w-0">
                         <div className="text-sm text-ink font-medium truncate">{n.name}</div>
                         <div className="text-xs text-ink-muted font-mono truncate">
-                          {n.host}:{n.ssh_port}
+                          {n.ssh_user}@{n.host}:{n.ssh_port}
                         </div>
                       </div>
                     </div>
@@ -443,23 +730,51 @@ export const DeployPage: React.FC<DeployPageProps> = ({
               <label className="block text-ink-muted mb-1">Setup 初始化密码策略</label>
               <select
                 value={passwordMode}
-                onChange={(e) => setPasswordMode(e.target.value as 'auto' | 'shared')}
+                onChange={(e) => {
+                  const nextMode = e.target.value as 'auto' | 'shared';
+                  setPasswordMode(nextMode);
+                  if (nextMode === 'shared' && !sharedPassword) {
+                    setSharedPassword(generateStrongSharedPassword(20));
+                  }
+                }}
                 className={`${SELECT_CLS} text-xs`}
               >
-                <option value="auto">每台自动生成强随机密码 (20位)</option>
-                <option value="shared">统一指定密码 (需 12~72 字节)</option>
+                <option value="shared">全批统一密码（推荐，支持一键生成强随机密码）</option>
+                <option value="auto">每台独立随机密码 (20位)</option>
               </select>
             </div>
             {passwordMode === 'shared' ? (
               <div>
-                <label className="block text-ink-muted mb-1">统一 ARTEX 密码 (≥12 位)</label>
-                <input
-                  type="password"
-                  value={sharedPassword}
-                  onChange={(e) => setSharedPassword(e.target.value)}
-                  placeholder="至少 12 个字符"
-                  className={`${INPUT_CLS} text-xs`}
-                />
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-ink-muted">统一 ARTEX 密码 (≥12 位)</label>
+                  <button
+                    type="button"
+                    onClick={() => setSharedPassword(generateStrongSharedPassword(20))}
+                    className="text-brand-fg hover:underline inline-flex items-center gap-1"
+                  >
+                    <Dices className="w-3 h-3" /> 随机生成
+                  </button>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1">
+                    <input
+                      type={showSharedPw ? 'text' : 'password'}
+                      value={sharedPassword}
+                      onChange={(e) => setSharedPassword(e.target.value)}
+                      placeholder="留空则本批次自动生成统一 20 位强密码"
+                      className={`${INPUT_CLS} font-mono text-xs pr-8`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowSharedPw((v) => !v)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                      title={showSharedPw ? '隐藏密码' : '显示密码'}
+                    >
+                      {showSharedPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                  {sharedPassword && <CopyButton text={sharedPassword} label="复制" />}
+                </div>
               </div>
             ) : (
               <div className="flex flex-col justify-center gap-2 pt-4">
@@ -503,6 +818,44 @@ export const DeployPage: React.FC<DeployPageProps> = ({
               </label>
             </div>
           )}
+
+          {/* Random URL Suffix Public Nginx Mapping */}
+          <div className="pt-2 border-t border-line space-y-2.5 text-xs">
+            <label className="flex items-center gap-2 text-ink font-medium cursor-pointer">
+              <input
+                type="checkbox"
+                checked={exposeNginxRandomPath}
+                onChange={(e) => setExposeNginxRandomPath(e.target.checked)}
+              />
+              生成随机路径后缀并配置 Nginx 公网映射（如 http://IP/随机14位后缀/）
+            </label>
+            {exposeNginxRandomPath && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pl-5">
+                <div>
+                  <label className="block text-ink-muted mb-1">Nginx 公网监听端口</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={nginxPort}
+                    onChange={(e) => setNginxPort(Number(e.target.value))}
+                    className={`${INPUT_CLS} font-mono text-xs`}
+                  />
+                </div>
+                <div className="md:col-span-2">
+                  <label className="block text-ink-muted mb-1">
+                    自定义路径后缀（留空则每台自动生成 14 位随机后缀）
+                  </label>
+                  <input
+                    value={nginxPathPrefix}
+                    onChange={(e) => setNginxPathPrefix(e.target.value)}
+                    placeholder="留空自动生成随机后缀，如 lxr17ohs7de2f0"
+                    className={`${INPUT_CLS} font-mono text-xs`}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* Dedicated Multi-Select LLM Deployment Section */}
           <div className="pt-2 border-t border-line space-y-2 text-xs">
@@ -610,7 +963,57 @@ export const DeployPage: React.FC<DeployPageProps> = ({
               : '尚未发起任何部署任务，请在上方勾选服务器并点击「开始批量部署」。'}
           </div>
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="space-y-4">
+            {liveJob.kind === 'deploy' && (liveJob.nodes || []).some((n) => n.status === 'success') && (
+              <div className="border border-emerald-500/30 bg-emerald-500/5 rounded-lg p-3.5 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                    部署凭据与入口汇总（登录用户名：ARTEX）
+                  </span>
+                  {passwordMode === 'shared' && sharedPassword && (
+                    <div className="flex items-center gap-2">
+                      <span className="text-ink-muted">统一密码：</span>
+                      <code className="font-mono text-emerald-600 dark:text-emerald-300">
+                        {showSharedPw ? sharedPassword : '••••••••••••••••'}
+                      </code>
+                      <CopyButton text={sharedPassword} label="复制统一密码" />
+                    </div>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {(liveJob.nodes || [])
+                    .filter((jn) => jn.status === 'success')
+                    .map((jn) => {
+                      const liveNode = nodes.find((n) => n.id === jn.node_id);
+                      const entryUrl = liveNode?.artex_url || '';
+                      return (
+                        <div
+                          key={jn.node_id}
+                          className="flex items-center justify-between gap-2 bg-surface border border-line rounded-md px-3 py-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-medium text-ink truncate">{jn.node_name}</div>
+                            {entryUrl ? (
+                              <a
+                                href={entryUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="font-mono text-brand-fg hover:underline inline-flex items-center gap-1 truncate max-w-[260px]"
+                              >
+                                {entryUrl} <ExternalLink className="w-3 h-3 shrink-0" />
+                              </a>
+                            ) : (
+                              <span className="text-ink-muted">可通过 ArtexFleet 内嵌控制台或 SSH 隧道访问</span>
+                            )}
+                          </div>
+                          {entryUrl && <CopyButton text={entryUrl} label="复制 URL" />}
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             <div className="lg:col-span-5 space-y-2.5 max-h-[460px] overflow-y-auto pr-1">
               {(liveJob.nodes || []).map((jn) => {
                 const isFocused = focusedNode?.node_id === jn.node_id;
@@ -702,6 +1105,7 @@ export const DeployPage: React.FC<DeployPageProps> = ({
                 {visibleLog || '等待日志输出...'}
               </pre>
             </div>
+            </div>
           </div>
         )}
       </div>
@@ -734,6 +1138,19 @@ export const DeployPage: React.FC<DeployPageProps> = ({
                 {previewData.compose_preview}
               </pre>
             </div>
+            {previewData.nginx_preview && (
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <h4 className="text-xs font-semibold text-ink-secondary">
+                    artex-fleet.conf (Nginx 随机后缀公网反代预览)
+                  </h4>
+                  <CopyButton text={previewData.nginx_preview} label="复制 Nginx 配置" />
+                </div>
+                <pre className="bg-terminal border border-line rounded-lg p-3 text-xs font-mono text-amber-300 overflow-x-auto max-h-56">
+                  {previewData.nginx_preview}
+                </pre>
+              </div>
+            )}
           </div>
         )}
       </Modal>

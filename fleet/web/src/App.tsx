@@ -995,6 +995,29 @@ export const App: React.FC = () => {
               </div>
             </div>
 
+            {consoleModal.node.artex_url &&
+              consoleModal.node.artex_url.replace(/\/+$/, '') !== consoleModal.url.replace(/\/+$/, '') && (
+                <div className="bg-subtle border border-line rounded-lg p-3.5 space-y-2">
+                  <div className="text-xs text-ink-muted">公网随机后缀访问地址 (Nginx)</div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <code className="text-sky-600 dark:text-sky-300 font-mono text-xs break-all">
+                      {consoleModal.node.artex_url}
+                    </code>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <CopyButton text={consoleModal.node.artex_url} label="复制地址" />
+                      <a
+                        href={consoleModal.node.artex_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className={`px-2.5 py-1 text-xs inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" /> 打开
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              )}
+
             <div className="bg-subtle border border-line rounded-lg p-3.5 space-y-2">
               <div className="text-xs text-ink-muted flex items-center gap-1.5">
                 <KeyRound className="w-3.5 h-3.5 text-emerald-500" /> ARTEX 登录凭据（用户名固定为 ARTEX）

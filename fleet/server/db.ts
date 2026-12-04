@@ -7,10 +7,12 @@ import type {
   AccessMode,
   ArchivedActivityRecord,
   AssetInterceptRuleInput,
+  AssetPoolSummary,
   AuthType,
   BackupRecord,
   DeployMode,
   DispatchRecord,
+  DispatchedAssetTargetRecord,
   DockerInfo,
   FileDispatchBatchConfig,
   FileDispatchBatchRecord,
@@ -405,6 +407,19 @@ export class FleetDB {
 
       CREATE INDEX IF NOT EXISTS idx_fleet_logs_cat_lvl ON fleet_logs(category, level);
       CREATE INDEX IF NOT EXISTS idx_fleet_logs_node ON fleet_logs(node_id);
+
+      CREATE TABLE IF NOT EXISTS dispatched_asset_targets (
+        target_key TEXT PRIMARY KEY,
+        display_value TEXT NOT NULL DEFAULT '',
+        scope_kind TEXT NOT NULL DEFAULT '',
+        source_file TEXT NOT NULL DEFAULT '',
+        batch_id TEXT NOT NULL DEFAULT '',
+        item_id TEXT NOT NULL DEFAULT '',
+        first_seen_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_dispatched_asset_targets_batch ON dispatched_asset_targets(batch_id);
+      CREATE INDEX IF NOT EXISTS idx_dispatched_asset_targets_seen ON dispatched_asset_targets(first_seen_at DESC);
     `);
 
     // Recover any interrupted 'dispatching' file items back to 'pending' on startup
@@ -638,6 +653,7 @@ export class FleetDB {
       deploy_mode?: DeployMode;
       artex_bind_addr?: string;
       artex_port?: number;
+      artex_url?: string;
       last_seen_at?: string;
       last_error?: string;
     },
@@ -652,7 +668,7 @@ export class FleetDB {
           artex_version = ?, artex_initialized = ?,
           artex_password_enc = ?, artex_jwt_enc = ?,
           postgres_password_enc = ?, runner_token_enc = ?,
-          deploy_dir = ?, deploy_mode = ?, artex_bind_addr = ?, artex_port = ?,
+          deploy_dir = ?, deploy_mode = ?, artex_bind_addr = ?, artex_port = ?, artex_url = ?,
           last_seen_at = ?, last_error = ?, updated_at = ?
         WHERE id = ?`,
       )
@@ -670,6 +686,9 @@ export class FleetDB {
         patch.deploy_mode ?? String(existing.deploy_mode),
         patch.artex_bind_addr ?? String(existing.artex_bind_addr),
         patch.artex_port ?? Number(existing.artex_port),
+        patch.artex_url !== undefined
+          ? patch.artex_url.trim().replace(/\/+$/, '')
+          : String(existing.artex_url || ''),
         patch.last_seen_at ?? String(existing.last_seen_at),
         patch.last_error !== undefined ? patch.last_error : String(existing.last_error),
         ts,
@@ -2218,6 +2237,178 @@ export class FleetDB {
 
   clearLogs(): number {
     const info = this.db.prepare('DELETE FROM fleet_logs').run();
+    return Number(info.changes);
+  }
+
+  // ── Authorized Asset Rolling Queue & Cross-Batch Deduplication ──────────
+
+  appendFileDispatchItems(
+    batchId: string,
+    items: Array<{
+      attachment_id: string;
+      file_name: string;
+      size_bytes: number;
+      parsed_scopes_count?: number;
+      parsed_scope_note?: string;
+    }>,
+  ): FileDispatchBatchRecord | null {
+    const existing = this.db.prepare('SELECT id FROM file_dispatch_batches WHERE id = ?').get(batchId) as
+      | Row
+      | undefined;
+    if (!existing) return null;
+    if (items.length === 0) return this.getFileDispatchBatch(batchId);
+
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM file_dispatch_items WHERE batch_id = ?')
+      .get(batchId) as { max_seq?: number };
+    let nextSeq = Number(maxRow?.max_seq || 0);
+    const ts = nowIso();
+
+    const itemStmt = this.db.prepare(
+      `INSERT INTO file_dispatch_items (
+        id, batch_id, seq, attachment_id, file_name, size_bytes,
+        status, parsed_scopes_count, parsed_scope_note,
+        assigned_node_id, assigned_node_name, remote_task_id, error, dispatched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, '', '', '', '', '', ?, ?)`,
+    );
+    for (const it of items) {
+      nextSeq++;
+      itemStmt.run(
+        crypto.randomUUID(),
+        batchId,
+        nextSeq,
+        it.attachment_id,
+        it.file_name,
+        it.size_bytes,
+        it.parsed_scopes_count ?? 0,
+        it.parsed_scope_note || '',
+        ts,
+        ts,
+      );
+    }
+
+    this.db
+      .prepare("UPDATE file_dispatch_batches SET status = 'active', updated_at = ? WHERE id = ?")
+      .run(ts, batchId);
+
+    return this.getFileDispatchBatch(batchId);
+  }
+
+  countPendingFileDispatchItems(): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM file_dispatch_items i
+         JOIN file_dispatch_batches b ON b.id = i.batch_id
+         WHERE b.status = 'active' AND i.status IN ('pending', 'dispatching')`,
+      )
+      .get() as { cnt?: number } | undefined;
+    return Number(row?.cnt || 0);
+  }
+
+  findExistingAssetTargets(keys: string[]): Set<string> {
+    const found = new Set<string>();
+    const unique = Array.from(new Set(keys.filter((k) => typeof k === 'string' && k !== '')));
+    for (let i = 0; i < unique.length; i += 400) {
+      const chunk = unique.slice(i, i + 400);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(`SELECT target_key FROM dispatched_asset_targets WHERE target_key IN (${placeholders})`)
+        .all(...chunk) as Array<{ target_key: string }>;
+      for (const r of rows) {
+        found.add(String(r.target_key));
+      }
+    }
+    return found;
+  }
+
+  recordAssetTargets(
+    entries: Array<{
+      target_key: string;
+      display_value: string;
+      scope_kind: string;
+      source_file: string;
+      batch_id: string;
+      item_id: string;
+    }>,
+  ): number {
+    if (entries.length === 0) return 0;
+    const ts = nowIso();
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO dispatched_asset_targets (
+        target_key, display_value, scope_kind, source_file, batch_id, item_id, first_seen_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    let inserted = 0;
+    for (const e of entries) {
+      if (!e.target_key) continue;
+      const info = stmt.run(
+        e.target_key,
+        e.display_value,
+        e.scope_kind,
+        e.source_file,
+        e.batch_id,
+        e.item_id,
+        ts,
+      );
+      inserted += Number(info.changes || 0);
+    }
+    return inserted;
+  }
+
+  getAssetPoolSummary(limit = 50): AssetPoolSummary {
+    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+    const totalRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM dispatched_asset_targets').get() as {
+      cnt?: number;
+    };
+    const activeBatchesRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM file_dispatch_batches WHERE status = 'active'")
+      .get() as { cnt?: number };
+    const recentRows = this.db
+      .prepare('SELECT * FROM dispatched_asset_targets ORDER BY first_seen_at DESC LIMIT ?')
+      .all(safeLimit) as Row[];
+
+    return {
+      total_targets: Number(totalRow?.cnt || 0),
+      pending_queue_files: this.countPendingFileDispatchItems(),
+      active_batches: Number(activeBatchesRow?.cnt || 0),
+      default_queue_cap: 10,
+      recent_targets: recentRows.map((r) => ({
+        target_key: String(r.target_key),
+        display_value: String(r.display_value || ''),
+        scope_kind: String(r.scope_kind || ''),
+        source_file: String(r.source_file || ''),
+        batch_id: String(r.batch_id || ''),
+        item_id: String(r.item_id || ''),
+        first_seen_at: String(r.first_seen_at || ''),
+      })),
+    };
+  }
+
+  listAllAssetTargets(limit = 10000): DispatchedAssetTargetRecord[] {
+    const safeLimit = Math.max(1, Math.min(50000, Number(limit) || 10000));
+    const rows = this.db
+      .prepare('SELECT * FROM dispatched_asset_targets ORDER BY first_seen_at DESC LIMIT ?')
+      .all(safeLimit) as Row[];
+    return rows.map((r) => ({
+      target_key: String(r.target_key),
+      display_value: String(r.display_value || ''),
+      scope_kind: String(r.scope_kind || ''),
+      source_file: String(r.source_file || ''),
+      batch_id: String(r.batch_id || ''),
+      item_id: String(r.item_id || ''),
+      first_seen_at: String(r.first_seen_at || ''),
+    }));
+  }
+
+  clearAssetTargets(batchId?: string): number {
+    if (batchId && batchId.trim()) {
+      const info = this.db
+        .prepare('DELETE FROM dispatched_asset_targets WHERE batch_id = ?')
+        .run(batchId.trim());
+      return Number(info.changes);
+    }
+    const info = this.db.prepare('DELETE FROM dispatched_asset_targets').run();
     return Number(info.changes);
   }
 }
