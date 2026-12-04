@@ -168,7 +168,7 @@ export function extractTextTokensFromXlsx(buf: Buffer): string[] {
   }
 
   for (const [name, content] of byLowerName.entries()) {
-    if (/^xl\/worksheets\/sheet\d+\.xml$/i.test(name)) {
+    if (/^xl\/worksheets\/[^/]+\.xml$/i.test(name)) {
       const xml = content.toString('utf8');
       const cellRe = /<c\b([^>]*)>([\s\S]*?)<\/c>/gi;
       let cm: RegExpExecArray | null;
@@ -177,6 +177,11 @@ export function extractTextTokensFromXlsx(buf: Buffer): string[] {
         const body = cm[2] || '';
         const typeMatch = /\bt\s*=\s*["']([^"']+)["']/i.exec(attrs);
         const cellType = typeMatch ? typeMatch[1] : '';
+
+        const formulaMatch = /<f(?:\s[^>]*)?>([\s\S]*?)<\/f>/i.exec(body);
+        if (formulaMatch?.[1] && /https?:\/\//i.test(formulaMatch[1])) {
+          tokens.push(decodeXmlEntities(formulaMatch[1]).trim());
+        }
 
         if (cellType === 'inlineStr' || /<is\b/i.test(body)) {
           const val = extractTextTags(body).trim();
@@ -198,7 +203,7 @@ export function extractTextTokensFromXlsx(buf: Buffer): string[] {
           tokens.push(rawVal);
         }
       }
-    } else if (/^xl\/worksheets\/_rels\/sheet\d+\.xml\.rels$/i.test(name)) {
+    } else if (/^xl\/worksheets\/_rels\/[^/]+\.xml\.rels$/i.test(name)) {
       const xml = content.toString('utf8');
       const relRe = /<Relationship\b([^>]*)\/?\s*>/gi;
       let rm: RegExpExecArray | null;
@@ -378,9 +383,9 @@ export function ensureGoalPassesArtexGate(
     /\blocalhost:[0-9]+\b/i.test(s) ||
     /(^|\s)\/[a-z0-9_-]+(\/[a-z0-9_.-]+)+/i.test(s);
 
-  const absAnchor = uploadedAbsPath.startsWith('/') ? uploadedAbsPath : `/uploads/${fileName}`;
+  const absAnchor = uploadedAbsPath.startsWith('/') ? uploadedAbsPath : `/work/uploads/${fileName}`;
   if (!hasAnchor(goal)) {
-    goal = goal ? `${goal}\n目标清单附件：${absAnchor}` : `请对附件清单 ${absAnchor} 中的目标开展全面安全评估。`;
+    goal = goal ? `${goal}\n目标清单附件： ${absAnchor}` : `请对附件清单 ${absAnchor} 中的目标开展全面安全评估。`;
   }
 
   if (Buffer.byteLength(goal, 'utf8') < 80) {

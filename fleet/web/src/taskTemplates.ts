@@ -132,7 +132,7 @@ export const STARTER_TASK_TEMPLATES: StarterTaskTemplate[] = [
     category: '清单驱动',
     name_template: '{filename}',
     description:
-      '对附件 {file} 中的目标资产清单开展授权渗透测试。请优先基于内置 Scope 与附件内容梳理入口与资产，重点排查高危 Web 与服务风险。附件路径：{file_path}',
+      '对附件 {file} 中的目标资产清单开展授权渗透测试。请优先基于内置 Scope 与附件内容梳理入口与资产，重点排查高危 Web 与服务风险。附件路径： {file_path}',
     goal: '请读取附件清单 {file_path} 中的全部测试目标与业务说明，按授权范围开展全面安全评估，重点排查未授权访问、注入、越权、敏感信息泄露与高危配置缺陷，并留存可复现的验证证据。',
     intercept_rules: [],
     credentials: [],
@@ -151,7 +151,7 @@ export const STARTER_TASK_TEMPLATES: StarterTaskTemplate[] = [
     category: 'API 安全',
     name_template: '{filename} · API专项',
     description:
-      '对附件 {file} 提供的接口域名、Swagger 地址或测试凭据列表执行接口鉴权与越权专项审计。附件路径：{file_path}',
+      '对附件 {file} 提供的接口域名、Swagger 地址或测试凭据列表执行接口鉴权与越权专项审计。附件路径： {file_path}',
     goal: '读取附件 {file_path} 中记录的 API 资产、端点列表与测试凭据信息，核查鉴权边界、水平/垂直越权（IDOR/BOLA）、Token 校验及敏感数据暴露问题，并整理验证报告与凭据结论。',
     intercept_rules: [],
     credentials: [],

@@ -153,6 +153,25 @@ test('extractScopesFromAttachmentBuffer parses .xlsx, .csv, falls back gracefull
   const shortGoal = ensureGoalPassesArtexGate('根据表格开展全面渗透测试', '/opt/artex/drafts/g1/uploads/a.xlsx', 'a.xlsx');
   assert.ok(Buffer.byteLength(shortGoal, 'utf8') >= 80);
   assert.ok(shortGoal.includes('/opt/artex/drafts/g1/uploads/a.xlsx'));
+
+  const longChineseGoal = '根据附带清单开展全量资产安全渗透测试，重点验证未授权访问、越权与高危注入问题并输出完整可复现验证报告。';
+  const gatedChinese = ensureGoalPassesArtexGate(
+    longChineseGoal,
+    '/opt/artex/drafts/g1/uploads/目标资产清单2026.xlsx',
+    '目标资产清单2026.xlsx',
+  );
+  assert.ok(/(^|\s)\/[a-z0-9_-]+(\/[a-z0-9_.-]+)+/i.test(gatedChinese));
+
+  const formulaZip = buildTestZip([
+    {
+      name: 'xl/worksheets/worksheet1.xml',
+      content:
+        '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="str"><f>HYPERLINK(&quot;https://hyper.acme.net/admin&quot;,&quot;后台&quot;)</f><v>后台</v></c></row></sheetData></worksheet>',
+    },
+  ]);
+  const formulaRes = extractScopesFromAttachmentBuffer('worksheet-custom.xlsx', formulaZip, 'auto');
+  assert.equal(formulaRes.parsed, true);
+  assert.ok(formulaRes.scopes.some((s) => s.kind === 'subdomain' && s.value === 'hyper.acme.net'));
 });
 
 interface MockNodeState {
