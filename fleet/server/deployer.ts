@@ -231,6 +231,10 @@ export class FleetOrchestrator {
           finished_at: nowIso(),
           error: '',
         });
+        this.db.updateNodeRuntime(node.id, {
+          last_error: '',
+          last_seen_at: nowIso(),
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         for (const s of steps) {
