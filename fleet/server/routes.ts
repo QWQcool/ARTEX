@@ -5,7 +5,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import type { ArtexClient } from './artex-client.js';
 import type { FleetConfig } from './config.js';
 import type { FleetDB } from './db.js';
-import type { FleetOrchestrator } from './deployer.js';
+import { hydrateLazyActivityDetails, type FleetOrchestrator } from './deployer.js';
 import {
   buildMultiGroupDispatchPlan,
   deduplicateFindings,
@@ -1487,7 +1487,18 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
     try {
       const hist = await artexClient.getActivityHistory(node, taskId, session, before, limit);
-      res.json({ source: 'live', ...hist });
+      const histSeqs = hist.items.map((a) => Number(a.seq || 0));
+      const existingMap = db.getArchivedDetailsMap(node.id, taskId, histSeqs);
+      const hydrated = await hydrateLazyActivityDetails(artexClient, node, taskId, hist.items, existingMap, {
+        maxText: 15,
+        maxToolResult: 0,
+      });
+      const enrichedItems = hist.items.map((a) => {
+        const seq = Number(a.seq || 0);
+        const detail = hydrated.get(seq) || (typeof a.detail === 'string' ? a.detail : '');
+        return detail ? { ...a, detail } : a;
+      });
+      res.json({ source: 'live', ...hist, items: enrichedItems });
     } catch (err) {
       if (source === 'auto') {
         const items = db.listArchivedActivities(node.id, taskId, {

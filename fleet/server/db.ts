@@ -1377,6 +1377,27 @@ export class FleetDB {
     return Number(row?.c || 0);
   }
 
+  getArchivedDetailsMap(nodeId: string, taskId: string, seqs: number[]): Map<number, string> {
+    const map = new Map<number, string>();
+    const clean = Array.from(new Set(seqs.filter((n) => Number.isSafeInteger(n) && n > 0)));
+    if (clean.length === 0) return map;
+
+    const chunkSize = 400;
+    for (let i = 0; i < clean.length; i += chunkSize) {
+      const chunk = clean.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT seq, detail FROM archived_activities WHERE node_id = ? AND task_id = ? AND seq IN (${placeholders})`,
+        )
+        .all(nodeId, taskId, ...chunk) as Array<{ seq: number; detail: unknown }>;
+      for (const r of rows) {
+        map.set(Number(r.seq), String(r.detail || ''));
+      }
+    }
+    return map;
+  }
+
   listArchivedActivities(
     nodeId: string,
     taskId: string,

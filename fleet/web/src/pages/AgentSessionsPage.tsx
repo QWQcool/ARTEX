@@ -1289,6 +1289,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                 </div>
               ) : (
                 drawerActivities.map((act) => {
+                  if (act.kind === 'usage') return null;
                   if (act.kind === 'user') {
                     return (
                       <div key={act.seq} className="flex justify-end">

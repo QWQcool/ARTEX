@@ -71,6 +71,58 @@ export async function runWithConcurrency<T>(
   await Promise.all(loops);
 }
 
+export async function hydrateLazyActivityDetails(
+  artexClient: Pick<ArtexClient, 'getActivityDetail'>,
+  node: NodePublic,
+  taskId: string,
+  items: Array<Record<string, unknown>>,
+  existingMap: Map<number, string>,
+  opts: { maxText?: number; maxToolResult?: number } = {},
+): Promise<Map<number, string>> {
+  const maxText = opts.maxText ?? 24;
+  const maxToolResult = opts.maxToolResult ?? 12;
+  const resolved = new Map<number, string>();
+  const textSeqs: number[] = [];
+  const toolResultSeqs: number[] = [];
+
+  for (let i = items.length - 1; i >= 0; i--) {
+    const a = items[i];
+    const seq = Number(a.seq || 0);
+    if (!Number.isSafeInteger(seq) || seq <= 0) continue;
+
+    const inline = typeof a.detail === 'string' ? a.detail : '';
+    if (inline) {
+      resolved.set(seq, inline);
+      continue;
+    }
+    const cached = existingMap.get(seq) || '';
+    if (cached) {
+      resolved.set(seq, cached);
+      continue;
+    }
+
+    const kind = String(a.kind || '');
+    if (kind === 'text' || kind === 'result') {
+      if (textSeqs.length < maxText) textSeqs.push(seq);
+    } else if (kind === 'tool_result') {
+      if (toolResultSeqs.length < maxToolResult) toolResultSeqs.push(seq);
+    }
+  }
+
+  const toFetch = Array.from(new Set([...textSeqs, ...toolResultSeqs]));
+  if (toFetch.length > 0) {
+    await runWithConcurrency(toFetch, 4, async (seq) => {
+      try {
+        const detail = await artexClient.getActivityDetail(node, taskId, seq);
+        if (detail) resolved.set(seq, detail);
+      } catch {
+        // ignore per-activity lazy detail errors safely
+      }
+    });
+  }
+  return resolved;
+}
+
 const INFRA_JOB_KINDS = new Set<JobKind>([
   'deploy',
   'preflight',
@@ -1495,7 +1547,7 @@ export class FleetOrchestrator {
             this.artexClient.listMainSessions(node, taskId),
             this.artexClient.listTaskIntents(node, taskId, 0, 100),
             this.artexClient.getTaskTokenStats(node, taskId),
-            this.artexClient.getActivityHistory(node, taskId, 'main', 0, 30),
+            this.artexClient.getActivityHistory(node, taskId, 'main', 0, 120),
             this.artexClient.listTaskCredentials(node, taskId),
             this.artexClient.listExplorationNodes(node, taskId, 1, 15),
           ]);
@@ -1517,34 +1569,51 @@ export class FleetOrchestrator {
           const histItems = latestHistRes.status === 'fulfilled' ? latestHistRes.value.items : [];
           const latestItem = histItems.length > 0 ? histItems[histItems.length - 1] : null;
 
-          // Incrementally archive recent main-agent items so Highlights & Key pool populate immediately
-          const existingMainMax = this.db.getArchivedMaxSeq(node.id, taskId, 'main');
-          const freshMain = histItems.filter((a) => Number(a.seq || 0) > existingMainMax);
-          if (freshMain.length > 0) {
+          // Incrementally archive recent main-agent items & hydrate lazy text/result details for outcomes & Key pool
+          const histSeqs = histItems.map((a) => Number(a.seq || 0));
+          const existingMap = this.db.getArchivedDetailsMap(node.id, taskId, histSeqs);
+          const hydrated = await hydrateLazyActivityDetails(
+            this.artexClient,
+            node,
+            taskId,
+            histItems,
+            existingMap,
+            { maxText: 24, maxToolResult: 12 },
+          );
+          const toUpsert = histItems.filter((a) => {
+            const seq = Number(a.seq || 0);
+            if (!Number.isSafeInteger(seq) || seq <= 0) return false;
+            if (!existingMap.has(seq)) return true;
+            return (existingMap.get(seq) || '') === '' && (hydrated.get(seq) || '') !== '';
+          });
+          if (toUpsert.length > 0) {
             const collectedTs = nowIso();
             this.db.upsertArchivedActivities(
-              freshMain.map((a) => ({
-                node_id: node.id,
-                task_id: taskId,
-                seq: Number(a.seq || 0),
-                node_name: node.name,
-                session_key: 'main',
-                intent_id: a.intent_id !== undefined && a.intent_id !== null ? String(a.intent_id) : '',
-                worker: String(a.worker || 'mainagent'),
-                main_seg: Number(a.main_seg || 0),
-                ts: String(a.ts || ''),
-                kind: String(a.kind || ''),
-                tool: String(a.tool || ''),
-                is_error: Boolean(a.is_error),
-                summary: String(a.summary || ''),
-                detail: String(a.detail || ''),
-                input_tokens: Number(a.input_tokens || 0),
-                output_tokens: Number(a.output_tokens || 0),
-                cache_read_tokens: Number(a.cache_read_tokens || 0),
-                cache_write_tokens: Number(a.cache_write_tokens || 0),
-                raw_json: JSON.stringify(a),
-                archived_at: collectedTs,
-              })),
+              toUpsert.map((a) => {
+                const seq = Number(a.seq || 0);
+                return {
+                  node_id: node.id,
+                  task_id: taskId,
+                  seq,
+                  node_name: node.name,
+                  session_key: 'main',
+                  intent_id: a.intent_id !== undefined && a.intent_id !== null ? String(a.intent_id) : '',
+                  worker: String(a.worker || 'mainagent'),
+                  main_seg: Number(a.main_seg || 0),
+                  ts: String(a.ts || ''),
+                  kind: String(a.kind || ''),
+                  tool: String(a.tool || ''),
+                  is_error: Boolean(a.is_error),
+                  summary: String(a.summary || ''),
+                  detail: hydrated.get(seq) || String(a.detail || ''),
+                  input_tokens: Number(a.input_tokens || 0),
+                  output_tokens: Number(a.output_tokens || 0),
+                  cache_read_tokens: Number(a.cache_read_tokens || 0),
+                  cache_write_tokens: Number(a.cache_write_tokens || 0),
+                  raw_json: JSON.stringify(a),
+                  archived_at: collectedTs,
+                };
+              }),
             );
           }
 
@@ -1608,6 +1677,7 @@ export class FleetOrchestrator {
       let before = 0;
       let pages = 0;
       let inserted = 0;
+      let detailBudget = 40;
       const now = nowIso();
 
       while (pages < 10) {
@@ -1616,28 +1686,43 @@ export class FleetOrchestrator {
 
         const fresh = page.items.filter((a) => Number(a.seq || 0) > existingMax);
         if (fresh.length > 0) {
-          const rows: ArchivedActivityRecord[] = fresh.map((a) => ({
-            node_id: node.id,
-            task_id: taskId,
-            seq: Number(a.seq || 0),
-            node_name: node.name,
-            session_key: sessionKey || deriveSessionKeyFromActivity(a),
-            intent_id: a.intent_id !== undefined && a.intent_id !== null ? String(a.intent_id) : '',
-            worker: String(a.worker || ''),
-            main_seg: Number(a.main_seg || 0),
-            ts: String(a.ts || ''),
-            kind: String(a.kind || ''),
-            tool: String(a.tool || ''),
-            is_error: Boolean(a.is_error),
-            summary: String(a.summary || ''),
-            detail: String(a.detail || ''),
-            input_tokens: Number(a.input_tokens || 0),
-            output_tokens: Number(a.output_tokens || 0),
-            cache_read_tokens: Number(a.cache_read_tokens || 0),
-            cache_write_tokens: Number(a.cache_write_tokens || 0),
-            raw_json: JSON.stringify(a),
-            archived_at: now,
-          }));
+          const freshSeqs = fresh.map((a) => Number(a.seq || 0));
+          const existingMap = this.db.getArchivedDetailsMap(node.id, taskId, freshSeqs);
+          const pageBudget = Math.min(20, detailBudget);
+          const hydrated =
+            pageBudget > 0
+              ? await hydrateLazyActivityDetails(this.artexClient, node, taskId, fresh, existingMap, {
+                  maxText: pageBudget,
+                  maxToolResult: 0,
+                })
+              : new Map<number, string>();
+          detailBudget = Math.max(0, detailBudget - hydrated.size);
+
+          const rows: ArchivedActivityRecord[] = fresh.map((a) => {
+            const seq = Number(a.seq || 0);
+            return {
+              node_id: node.id,
+              task_id: taskId,
+              seq,
+              node_name: node.name,
+              session_key: sessionKey || deriveSessionKeyFromActivity(a),
+              intent_id: a.intent_id !== undefined && a.intent_id !== null ? String(a.intent_id) : '',
+              worker: String(a.worker || ''),
+              main_seg: Number(a.main_seg || 0),
+              ts: String(a.ts || ''),
+              kind: String(a.kind || ''),
+              tool: String(a.tool || ''),
+              is_error: Boolean(a.is_error),
+              summary: String(a.summary || ''),
+              detail: hydrated.get(seq) || String(a.detail || ''),
+              input_tokens: Number(a.input_tokens || 0),
+              output_tokens: Number(a.output_tokens || 0),
+              cache_read_tokens: Number(a.cache_read_tokens || 0),
+              cache_write_tokens: Number(a.cache_write_tokens || 0),
+              raw_json: JSON.stringify(a),
+              archived_at: now,
+            };
+          });
           inserted += this.db.upsertArchivedActivities(rows);
         }
 

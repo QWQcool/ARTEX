@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { FleetDB } from '../db.js';
+import { hydrateLazyActivityDetails } from '../deployer.js';
 import {
   NodeProxyManager,
   renderSsoBootstrapHtml,
@@ -366,4 +367,63 @@ test('parseArtexHealthJson parses native ARTEX health payloads safely', () => {
   });
   assert.deepEqual(parseArtexHealthJson(''), { ok: false, version: '' });
   assert.deepEqual(parseArtexHealthJson('not-json'), { ok: false, version: '' });
+});
+
+test('getArchivedDetailsMap and hydrateLazyActivityDetails backfill lazy empty details cleanly', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-p5-detail-'));
+  const db = new FleetDB(path.join(dir, 'fleet.db'), crypto.randomBytes(32));
+  try {
+    const node = db.createNode({ name: 'node-detail', host: '10.0.2.5' });
+
+    // Seed lazy rows with empty detail plus one pre-hydrated row
+    db.upsertArchivedActivities([
+      makeActivity({ node_id: node.id, node_name: node.name, task_id: '7', seq: 10, kind: 'result', detail: '' }),
+      makeActivity({ node_id: node.id, node_name: node.name, task_id: '7', seq: 11, kind: 'result', detail: 'already cached table' }),
+      makeActivity({ node_id: node.id, node_name: node.name, task_id: '7', seq: 12, kind: 'tool_result', detail: '' }),
+    ]);
+
+    const existing = db.getArchivedDetailsMap(node.id, '7', [10, 11, 12, 999]);
+    assert.equal(existing.has(10), true);
+    assert.equal(existing.get(10), '');
+    assert.equal(existing.get(11), 'already cached table');
+    assert.equal(existing.has(999), false);
+
+    const fetchedSeqs: number[] = [];
+    const hydrated = await hydrateLazyActivityDetails(
+      {
+        async getActivityDetail(_n, _t, seq) {
+          fetchedSeqs.push(seq);
+          return `full-detail-${seq}`;
+        },
+      },
+      node,
+      '7',
+      [
+        { seq: 10, kind: 'result', detail: '' },
+        { seq: 11, kind: 'result', detail: '' },
+        { seq: 12, kind: 'tool_result', detail: '' },
+      ],
+      existing,
+      { maxText: 5, maxToolResult: 5 },
+    );
+
+    assert.deepEqual(fetchedSeqs.sort((a, b) => a - b), [10, 12]);
+    assert.equal(hydrated.get(10), 'full-detail-10');
+    assert.equal(hydrated.get(11), 'already cached table');
+    assert.equal(hydrated.get(12), 'full-detail-12');
+
+    // Backfill seq 10 & verify later empty upsert preserves non-empty detail
+    db.upsertArchivedActivities([
+      makeActivity({ node_id: node.id, node_name: node.name, task_id: '7', seq: 10, kind: 'result', detail: 'full-detail-10' }),
+    ]);
+    db.upsertArchivedActivities([
+      makeActivity({ node_id: node.id, node_name: node.name, task_id: '7', seq: 10, kind: 'result', detail: '' }),
+    ]);
+    const after = db.getArchivedDetailsMap(node.id, '7', [10, 11]);
+    assert.equal(after.get(10), 'full-detail-10');
+    assert.equal(after.get(11), 'already cached table');
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
