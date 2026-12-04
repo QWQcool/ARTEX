@@ -67,6 +67,46 @@ import type {
 } from './types.js';
 import { extractScopesFromAttachmentBuffer } from './xlsx-scope.js';
 
+export function buildNodeLogsCommand(deployDir: string, cArgs: string, tail: number, service = ''): string {
+  const safeTail = Math.max(10, Math.min(1000, Math.floor(Number(tail) || 150)));
+  const dirQ = shellQuote(deployDir || '/opt/artex');
+  const svc = service.trim();
+  const dockerSvc = svc ? ` ${shellQuote(svc)}` : '';
+  const systemdCmd =
+    !svc || svc === 'artex'
+      ? `journalctl -u artex -n ${safeTail} --no-pager`
+      : svc === 'postgres'
+        ? `(journalctl -u postgresql -n ${safeTail} --no-pager || journalctl -u postgres -n ${safeTail} --no-pager)`
+        : svc === 'redis'
+          ? `(journalctl -u redis-server -n ${safeTail} --no-pager || journalctl -u redis -n ${safeTail} --no-pager)`
+          : `journalctl -u ${shellQuote(svc)} -n ${safeTail} --no-pager`;
+
+  return [
+    `cd ${dirQ} 2>/dev/null || true`,
+    'if command -v docker >/dev/null 2>&1 && ( [ -f docker-compose.yml ] || [ -f compose.yaml ] ); then',
+    `  docker compose ${cArgs} logs --no-color --tail=${safeTail}${dockerSvc}`,
+    'elif command -v journalctl >/dev/null 2>&1; then',
+    `  ${systemdCmd}`,
+    'elif [ -f artex.log ]; then',
+    `  tail -n ${safeTail} artex.log`,
+    'else',
+    '  echo "节点未安装 Docker Compose，且未找到 journalctl 或 artex.log" >&2; exit 127',
+    'fi',
+  ].join('\n');
+}
+
+export function buildNodeContainersCommand(deployDir: string, cArgs: string): string {
+  const dirQ = shellQuote(deployDir || '/opt/artex');
+  return [
+    `cd ${dirQ} 2>/dev/null || true`,
+    'if command -v docker >/dev/null 2>&1 && ( [ -f docker-compose.yml ] || [ -f compose.yaml ] ); then',
+    `  docker compose ${cArgs} ps -a --format json`,
+    'elif command -v systemctl >/dev/null 2>&1; then',
+    '  echo "[native-systemd] artex=$(systemctl is-active artex 2>/dev/null || echo unknown) postgresql=$(systemctl is-active postgresql 2>/dev/null || echo unknown)"',
+    'fi',
+  ].join('\n');
+}
+
 function signPanelToken(secret: string): string {
   const payload = Buffer.from(
     JSON.stringify({ sub: 'fleet-admin', exp: Date.now() + 7 * 24 * 3600 * 1000 }),
@@ -480,9 +520,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
     try {
       conn = await SSHConnection.connect(node, secrets);
       const cArgs = composeArgs((node.os_info.selinux || '').toLowerCase() === 'enforcing');
-      const svcArg = service ? ` ${shellQuote(service)}` : '';
       const result = await conn.execChecked(
-        `cd ${shellQuote(node.deploy_dir || '/opt/artex')} && docker compose ${cArgs} logs --no-color --tail=${tail}${svcArg}`,
+        buildNodeLogsCommand(node.deploy_dir || '/opt/artex', cArgs, tail, service),
         { sudo: useSudo, sudoPassword: secrets.sudo_password, timeoutMs: 25000 },
       );
       res.json({ logs: result.stdout + result.stderr });
@@ -506,7 +545,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       conn = await SSHConnection.connect(node, secrets);
       const cArgs = composeArgs((node.os_info.selinux || '').toLowerCase() === 'enforcing');
       const result = await conn.exec(
-        `cd ${shellQuote(node.deploy_dir || '/opt/artex')} && docker compose ${cArgs} ps -a --format json`,
+        buildNodeContainersCommand(node.deploy_dir || '/opt/artex', cArgs),
         { sudo: useSudo, sudoPassword: secrets.sudo_password, timeoutMs: 20000 },
       );
       const containers: unknown[] = [];
@@ -2693,7 +2732,13 @@ export function createApiApp(deps: RouterDeps): express.Express {
           node_id: snap.node_id,
           node_name: nodeName,
           task_id: tid,
-          task_name: String(t.description || t.name || t.goal || cached?.task_name || `#${tid}`),
+          task_name: String(
+            String(t.name || '').trim() ||
+              String(t.description || '').trim() ||
+              String(t.goal || '').trim() ||
+              cached?.task_name ||
+              `#${tid}`,
+          ),
           task_status: String(t.status || cached?.task_status || ''),
           findings_count: findingCountByKey.get(key) ?? cached?.findings_count ?? 0,
           has_report: Boolean(cached?.markdown),
@@ -2763,13 +2808,20 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
     const taskId = req.params.taskId;
     const forceRefresh = req.query.refresh === '1';
+    const catalogItem = buildReportCatalog(node.id).find((x) => x.task_id === taskId);
     const existing = db.getTaskReport(node.id, taskId);
-    if (!forceRefresh && existing && existing.markdown) {
+    const isStale = Boolean(
+      existing &&
+        catalogItem &&
+        (catalogItem.findings_count !== existing.findings_count ||
+          (catalogItem.task_status && catalogItem.task_status !== existing.task_status) ||
+          (catalogItem.task_name && catalogItem.task_name !== existing.task_name)),
+    );
+    if (!forceRefresh && !isStale && existing && existing.markdown) {
       res.json({ report: existing, cached: true });
       return;
     }
 
-    const catalogItem = buildReportCatalog(node.id).find((x) => x.task_id === taskId);
     try {
       const markdown = await artexClient.getTaskReport(node, taskId);
       const record: TaskReportRecord = {

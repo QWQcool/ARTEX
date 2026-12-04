@@ -10,7 +10,7 @@ import type { FleetConfig } from '../config.js';
 import { DEFAULT_ENABLED_MODULES, FleetDB } from '../db.js';
 import { FleetOrchestrator } from '../deployer.js';
 import { NodeProxyManager } from '../node-proxy.js';
-import { createApiApp } from '../routes.js';
+import { buildNodeContainersCommand, buildNodeLogsCommand, createApiApp } from '../routes.js';
 import { AutoSyncScheduler } from '../scheduler.js';
 import { TunnelManager } from '../tunnel.js';
 
@@ -212,6 +212,138 @@ test('Logs API, Settings API, and AutoSyncScheduler command toggle behave end-to
     server.closeAllConnections?.();
     webhookServer.close();
     webhookServer.closeAllConnections?.();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Node logs/containers commands provide systemd fallback and task reports auto-invalidate stale cache', async () => {
+  // 1. Native systemd fallback commands
+  const defaultLogsCmd = buildNodeLogsCommand('/opt/agent-projects/artex', '-f docker-compose.yml', 200, '');
+  assert.ok(defaultLogsCmd.includes('docker compose -f docker-compose.yml logs --no-color --tail=200'));
+  assert.ok(defaultLogsCmd.includes('journalctl -u artex -n 200 --no-pager'));
+
+  const pgLogsCmd = buildNodeLogsCommand('/opt/agent-projects/artex', '-f docker-compose.yml', 50, 'postgres');
+  assert.ok(pgLogsCmd.includes('journalctl -u postgresql -n 50 --no-pager'));
+
+  const containersCmd = buildNodeContainersCommand('/opt/agent-projects/artex', '-f docker-compose.yml');
+  assert.ok(containersCmd.includes('[native-systemd]'));
+
+  // 2. Concise task_name preference and stale report cache invalidation
+  const { dir, masterKey, db, config } = createTempEnv();
+  let fetchSeq = 0;
+  const mockArtex = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (u.pathname === '/api/auth/login' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: 'mock-jwt-token' }));
+      return;
+    }
+    if (u.pathname === '/api/auth/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ initialized: true }));
+      return;
+    }
+    if (u.pathname === '/api/report') {
+      fetchSeq += 1;
+      res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8' });
+      res.end(`# Report v${fetchSeq}\n\nFindings snapshot ${fetchSeq}`);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise<void>((resolve) => mockArtex.listen(0, '127.0.0.1', resolve));
+  const mAddr = mockArtex.address();
+  assert.ok(mAddr && typeof mAddr !== 'string');
+  const mockUrl = `http://127.0.0.1:${mAddr.port}`;
+
+  const tunnels = new TunnelManager(db);
+  const proxySecret = crypto.createHmac('sha256', masterKey).update('test-p9-rep').digest('hex');
+  const nodeProxies = new NodeProxyManager('127.0.0.1', proxySecret);
+  const artexClient = new ArtexClient(db, tunnels);
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+  const scheduler = new AutoSyncScheduler(db, orchestrator);
+  const app = createApiApp({ config, db, masterKey, tunnels, nodeProxies, artexClient, orchestrator, scheduler });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const node = db.createNode({
+      name: 'native-report-node',
+      host: '127.0.0.1',
+      access_mode: 'direct',
+      artex_url: mockUrl,
+      artex_password: 'valid-password-123',
+    });
+
+    db.upsertSnapshot({
+      node_id: node.id,
+      synced_at: new Date().toISOString(),
+      stats: {},
+      tasks: [{ id: 17, name: 'VAmPI Short Title', description: 'Long detailed description paragraph...', status: 'running' }],
+      findings: [],
+      finding_stats: {},
+      pending_intercepts: [],
+      token_usage: {},
+      llm_pool: {},
+      sync_error: '',
+    });
+
+    const catRes = await fetch(`${baseUrl}/api/reports`, { headers: { 'X-Fleet-API': '1' } });
+    const catJson = (await catRes.json()) as { items: Array<{ task_id: string; task_name: string; findings_count: number }> };
+    assert.equal(catJson.items[0].task_name, 'VAmPI Short Title');
+    assert.equal(catJson.items[0].findings_count, 0);
+
+    const firstRep = await fetch(`${baseUrl}/api/nodes/${node.id}/tasks/17/report`, { headers: { 'X-Fleet-API': '1' } });
+    const firstJson = (await firstRep.json()) as { cached: boolean; report: { markdown: string; findings_count: number } };
+    assert.equal(firstJson.cached, false);
+    assert.ok(firstJson.report.markdown.includes('# Report v1'));
+
+    // Unchanged snapshot hits cache
+    const secondRep = await fetch(`${baseUrl}/api/nodes/${node.id}/tasks/17/report`, { headers: { 'X-Fleet-API': '1' } });
+    const secondJson = (await secondRep.json()) as { cached: boolean };
+    assert.equal(secondJson.cached, true);
+    assert.equal(fetchSeq, 1);
+
+    // Snapshot updates with done + 2 findings -> auto-invalidates stale cache without ?refresh=1
+    db.upsertSnapshot({
+      node_id: node.id,
+      synced_at: new Date().toISOString(),
+      stats: {},
+      tasks: [{ id: 17, name: 'VAmPI Short Title', description: 'Long detailed description paragraph...', status: 'done' }],
+      findings: [
+        { id: 1, task_id: 17, severity: 'critical' },
+        { id: 2, task_id: 17, severity: 'high' },
+      ],
+      finding_stats: {},
+      pending_intercepts: [],
+      token_usage: {},
+      llm_pool: {},
+      sync_error: '',
+    });
+
+    const thirdRep = await fetch(`${baseUrl}/api/nodes/${node.id}/tasks/17/report`, { headers: { 'X-Fleet-API': '1' } });
+    const thirdJson = (await thirdRep.json()) as {
+      cached: boolean;
+      report: { markdown: string; task_status: string; findings_count: number };
+    };
+    assert.equal(thirdJson.cached, false);
+    assert.equal(fetchSeq, 2);
+    assert.equal(thirdJson.report.task_status, 'done');
+    assert.equal(thirdJson.report.findings_count, 2);
+    assert.ok(thirdJson.report.markdown.includes('# Report v2'));
+  } finally {
+    scheduler.stop();
+    nodeProxies.closeAll();
+    tunnels.closeAll();
+    server.close();
+    server.closeAllConnections?.();
+    mockArtex.close();
+    mockArtex.closeAllConnections?.();
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
