@@ -38,6 +38,7 @@ import type {
   Sub2ApiConfigPatch,
   Sub2ApiConfigPublic,
   Sub2ApiSecrets,
+  TargetGateMode,
   TaskCredentialInput,
   TaskReportRecord,
   TaskTemplateInput,
@@ -46,6 +47,25 @@ import type {
 } from './types.js';
 
 type Row = Record<string, unknown>;
+
+export function normalizeHeartbeatSeconds(val: unknown): number {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return 600;
+  return Math.max(600, Math.floor(n));
+}
+
+export function normalizeTargetGatePair(
+  modeRaw: unknown,
+  boolRaw: unknown,
+): { target_gate_mode: TargetGateMode; target_gate: boolean } {
+  if (modeRaw === 'auto' || modeRaw === 'on' || modeRaw === 'off') {
+    return { target_gate_mode: modeRaw, target_gate: modeRaw !== 'off' };
+  }
+  if (boolRaw === false || boolRaw === 0 || boolRaw === '0') {
+    return { target_gate_mode: 'off', target_gate: false };
+  }
+  return { target_gate_mode: 'auto', target_gate: true };
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -215,8 +235,10 @@ export class FleetDB {
         credentials_json TEXT NOT NULL DEFAULT '[]',
         linked_task_hint TEXT NOT NULL DEFAULT '',
         scope_mode TEXT NOT NULL DEFAULT 'auto',
-        timeout_seconds INTEGER NOT NULL DEFAULT 3600,
+        timeout_seconds INTEGER NOT NULL DEFAULT 0,
+        plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 600,
         target_gate INTEGER NOT NULL DEFAULT 1,
+        target_gate_mode TEXT NOT NULL DEFAULT 'auto',
         seed_first_intent INTEGER NOT NULL DEFAULT 0,
         llm_rotate INTEGER NOT NULL DEFAULT 0,
         coverage_enabled INTEGER NOT NULL DEFAULT 1,
@@ -380,6 +402,12 @@ export class FleetDB {
     const existingTplCols = new Set(tplCols.map((c) => c.name));
     if (!existingTplCols.has('llm_template_ids_json')) {
       this.db.exec("ALTER TABLE task_templates ADD COLUMN llm_template_ids_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!existingTplCols.has('plan_heartbeat_seconds')) {
+      this.db.exec('ALTER TABLE task_templates ADD COLUMN plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 600');
+    }
+    if (!existingTplCols.has('target_gate_mode')) {
+      this.db.exec("ALTER TABLE task_templates ADD COLUMN target_gate_mode TEXT NOT NULL DEFAULT ''");
     }
 
     const sessCols = this.db.prepare('PRAGMA table_info(session_index)').all() as Array<{ name: string }>;
@@ -1271,6 +1299,7 @@ export class FleetDB {
 
   private toTaskTemplate(row: Row): TaskTemplateRecord {
     const id = String(row.id);
+    const gate = normalizeTargetGatePair(row.target_gate_mode, row.target_gate);
     return {
       id,
       name: String(row.name),
@@ -1282,8 +1311,10 @@ export class FleetDB {
       credentials: parseJsonObject<TaskCredentialInput[]>(row.credentials_json, []),
       linked_task_hint: String(row.linked_task_hint || ''),
       scope_mode: (String(row.scope_mode || 'auto') as ScopeKindMode) || 'auto',
-      timeout_seconds: Number(row.timeout_seconds ?? 3600),
-      target_gate: Boolean(row.target_gate),
+      timeout_seconds: row.timeout_seconds === undefined || row.timeout_seconds === null ? 0 : Math.max(0, Number(row.timeout_seconds)),
+      plan_heartbeat_seconds: normalizeHeartbeatSeconds(row.plan_heartbeat_seconds),
+      target_gate: gate.target_gate,
+      target_gate_mode: gate.target_gate_mode,
       seed_first_intent: Boolean(row.seed_first_intent),
       llm_rotate: Boolean(row.llm_rotate),
       coverage_enabled: row.coverage_enabled === undefined ? true : Boolean(row.coverage_enabled),
@@ -1307,14 +1338,16 @@ export class FleetDB {
   createTaskTemplate(input: TaskTemplateInput): TaskTemplateRecord {
     const id = crypto.randomUUID();
     const ts = nowIso();
+    const gate = normalizeTargetGatePair(input.target_gate_mode, input.target_gate);
     this.db
       .prepare(
         `INSERT INTO task_templates (
           id, name, category, name_template, description, goal,
           intercept_rules_json, credentials_json, linked_task_hint,
-          scope_mode, timeout_seconds, target_gate, seed_first_intent, llm_rotate, coverage_enabled,
+          scope_mode, timeout_seconds, plan_heartbeat_seconds, target_gate, target_gate_mode,
+          seed_first_intent, llm_rotate, coverage_enabled,
           llm_template_ids_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1327,8 +1360,10 @@ export class FleetDB {
         JSON.stringify(input.credentials ?? []),
         (input.linked_task_hint || '').trim(),
         input.scope_mode || 'auto',
-        input.timeout_seconds ?? 3600,
-        input.target_gate === false ? 0 : 1,
+        Math.max(0, Number(input.timeout_seconds ?? 0) || 0),
+        normalizeHeartbeatSeconds(input.plan_heartbeat_seconds),
+        gate.target_gate ? 1 : 0,
+        gate.target_gate_mode,
         input.seed_first_intent ? 1 : 0,
         input.llm_rotate ? 1 : 0,
         input.coverage_enabled === false ? 0 : 1,
@@ -1346,12 +1381,20 @@ export class FleetDB {
     const existing = this.db.prepare('SELECT * FROM task_templates WHERE id = ?').get(id) as Row | undefined;
     if (!existing) return null;
     const ts = nowIso();
+    const existingGate = normalizeTargetGatePair(existing.target_gate_mode, existing.target_gate);
+    const nextGate =
+      patch.target_gate_mode !== undefined
+        ? normalizeTargetGatePair(patch.target_gate_mode, patch.target_gate)
+        : patch.target_gate !== undefined
+          ? normalizeTargetGatePair(undefined, patch.target_gate)
+          : existingGate;
     this.db
       .prepare(
         `UPDATE task_templates SET
           name = ?, category = ?, name_template = ?, description = ?, goal = ?,
           intercept_rules_json = ?, credentials_json = ?, linked_task_hint = ?,
-          scope_mode = ?, timeout_seconds = ?, target_gate = ?, seed_first_intent = ?, llm_rotate = ?, coverage_enabled = ?,
+          scope_mode = ?, timeout_seconds = ?, plan_heartbeat_seconds = ?, target_gate = ?, target_gate_mode = ?,
+          seed_first_intent = ?, llm_rotate = ?, coverage_enabled = ?,
           llm_template_ids_json = ?, updated_at = ?
         WHERE id = ?`,
       )
@@ -1365,8 +1408,12 @@ export class FleetDB {
         patch.credentials !== undefined ? JSON.stringify(patch.credentials) : String(existing.credentials_json),
         patch.linked_task_hint !== undefined ? patch.linked_task_hint.trim() : String(existing.linked_task_hint),
         patch.scope_mode !== undefined ? patch.scope_mode : String(existing.scope_mode),
-        patch.timeout_seconds !== undefined ? patch.timeout_seconds : Number(existing.timeout_seconds),
-        patch.target_gate !== undefined ? (patch.target_gate ? 1 : 0) : Number(existing.target_gate),
+        patch.timeout_seconds !== undefined ? Math.max(0, Number(patch.timeout_seconds) || 0) : Number(existing.timeout_seconds),
+        patch.plan_heartbeat_seconds !== undefined
+          ? normalizeHeartbeatSeconds(patch.plan_heartbeat_seconds)
+          : normalizeHeartbeatSeconds(existing.plan_heartbeat_seconds),
+        nextGate.target_gate ? 1 : 0,
+        nextGate.target_gate_mode,
         patch.seed_first_intent !== undefined ? (patch.seed_first_intent ? 1 : 0) : Number(existing.seed_first_intent),
         patch.llm_rotate !== undefined ? (patch.llm_rotate ? 1 : 0) : Number(existing.llm_rotate),
         patch.coverage_enabled !== undefined ? (patch.coverage_enabled ? 1 : 0) : Number(existing.coverage_enabled),
@@ -1807,12 +1854,15 @@ export class FleetDB {
       intercept_rules: Array.isArray(rawCfg.intercept_rules) ? rawCfg.intercept_rules : [],
       credentials: Array.isArray(rawCfg.credentials) ? rawCfg.credentials : [],
       source_task_ids: Array.isArray(rawCfg.source_task_ids) ? rawCfg.source_task_ids : [],
+      template_attachment_ids: Array.isArray(rawCfg.template_attachment_ids) ? rawCfg.template_attachment_ids : [],
       llm_template_ids: Array.isArray(rawCfg.llm_template_ids) ? rawCfg.llm_template_ids : [],
       auto_sync_missing_llm: rawCfg.auto_sync_missing_llm !== false,
       scope_mode: rawCfg.scope_mode || 'auto',
       parse_scope_from_file: rawCfg.parse_scope_from_file !== false,
-      timeout_seconds: rawCfg.timeout_seconds ?? 3600,
-      target_gate: rawCfg.target_gate !== false,
+      timeout_seconds: rawCfg.timeout_seconds ?? 0,
+      plan_heartbeat_seconds: normalizeHeartbeatSeconds(rawCfg.plan_heartbeat_seconds),
+      target_gate: normalizeTargetGatePair(rawCfg.target_gate_mode, rawCfg.target_gate).target_gate,
+      target_gate_mode: normalizeTargetGatePair(rawCfg.target_gate_mode, rawCfg.target_gate).target_gate_mode,
       seed_first_intent: Boolean(rawCfg.seed_first_intent),
       llm_rotate: Boolean(rawCfg.llm_rotate),
       coverage_enabled: rawCfg.coverage_enabled !== false,

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { probeDirectArtexUrl, type ArtexClient } from './artex-client.js';
 import type { FleetConfig } from './config.js';
 import { generateArtexPassword, generateRandomSecret, sha256File } from './crypto.js';
-import type { FleetDB } from './db.js';
+import { normalizeHeartbeatSeconds, normalizeTargetGatePair, type FleetDB } from './db.js';
 import {
   buildMultiGroupDispatchPlan,
   deriveSessionKeyFromActivity,
@@ -40,6 +40,7 @@ import type {
   NodePublic,
   NodeSecrets,
   SessionIndexRecord,
+  TargetGateMode,
 } from './types.js';
 import { ensureGoalPassesArtexGate, extractScopesFromAttachmentBuffer } from './xlsx-scope.js';
 
@@ -48,6 +49,33 @@ export type JobStreamEvent =
   | { type: 'log'; jobId: string; nodeId: string; chunk: string }
   | { type: 'node'; jobId: string; node: JobNodeRecord }
   | { type: 'job'; job: JobRecord };
+
+function applyNativeTaskOptions(
+  body: Record<string, unknown>,
+  opts: {
+    timeout_seconds?: number;
+    plan_heartbeat_seconds?: number;
+    target_gate_mode?: TargetGateMode;
+    target_gate?: boolean;
+    seed_first_intent?: boolean;
+    llm_rotate?: boolean;
+    coverage_enabled?: boolean;
+  },
+): void {
+  if (opts.timeout_seconds && opts.timeout_seconds > 0) {
+    body.timeout_seconds = opts.timeout_seconds;
+  }
+  body.plan_heartbeat_seconds = normalizeHeartbeatSeconds(opts.plan_heartbeat_seconds);
+  const gate = normalizeTargetGatePair(opts.target_gate_mode, opts.target_gate);
+  if (gate.target_gate_mode === 'on') {
+    body.target_gate = true;
+  } else if (gate.target_gate_mode === 'off') {
+    body.target_gate = false;
+  }
+  if (opts.seed_first_intent !== undefined) body.seed_first_intent = opts.seed_first_intent;
+  if (opts.llm_rotate !== undefined) body.llm_rotate = opts.llm_rotate;
+  if (opts.coverage_enabled !== undefined) body.coverage_enabled = opts.coverage_enabled;
+}
 
 export async function runWithConcurrency<T>(
   items: T[],
@@ -1263,8 +1291,18 @@ export class FleetOrchestrator {
             ? g.llm_template_ids
             : tpl?.llm_template_ids ?? [],
         scope_mode: g.scope_mode || tpl?.scope_mode || 'auto',
-        timeout_seconds: g.timeout_seconds ?? tpl?.timeout_seconds ?? 3600,
-        target_gate: g.target_gate ?? tpl?.target_gate ?? true,
+        timeout_seconds: g.timeout_seconds ?? tpl?.timeout_seconds ?? 0,
+        plan_heartbeat_seconds: normalizeHeartbeatSeconds(
+          g.plan_heartbeat_seconds ?? tpl?.plan_heartbeat_seconds,
+        ),
+        target_gate: normalizeTargetGatePair(
+          g.target_gate_mode ?? tpl?.target_gate_mode,
+          g.target_gate ?? tpl?.target_gate,
+        ).target_gate,
+        target_gate_mode: normalizeTargetGatePair(
+          g.target_gate_mode ?? tpl?.target_gate_mode,
+          g.target_gate ?? tpl?.target_gate,
+        ).target_gate_mode,
         seed_first_intent: g.seed_first_intent ?? tpl?.seed_first_intent ?? false,
         llm_rotate: g.llm_rotate ?? tpl?.llm_rotate ?? false,
         coverage_enabled: g.coverage_enabled ?? tpl?.coverage_enabled ?? true,
@@ -1429,11 +1467,7 @@ export class FleetOrchestrator {
             goal,
           };
           if (categoryId !== null) body.category_id = categoryId;
-          if (grp.timeout_seconds && grp.timeout_seconds > 0) body.timeout_seconds = grp.timeout_seconds;
-          if (grp.target_gate !== undefined) body.target_gate = grp.target_gate;
-          if (grp.seed_first_intent !== undefined) body.seed_first_intent = grp.seed_first_intent;
-          if (grp.llm_rotate !== undefined) body.llm_rotate = grp.llm_rotate;
-          if (grp.coverage_enabled !== undefined) body.coverage_enabled = grp.coverage_enabled;
+          applyNativeTaskOptions(body, grp);
           if (grp.intercept_rules && grp.intercept_rules.length > 0) {
             body.intercept_rules = grp.intercept_rules.filter((r) => r.pattern && r.pattern.trim() !== '');
           }
@@ -2173,13 +2207,18 @@ export class FleetOrchestrator {
                 note: '已关闭 Scope 解析，直接由 Agent 读取附件',
               };
 
+          const extraIds = (batch.config.template_attachment_ids || []).filter(
+            (id) => Boolean(id) && id !== item.attachment_id,
+          );
+          const extraFiles = extraIds.length > 0 ? this.readStoredAttachmentFiles(extraIds) : [];
           const uploaded = await this.artexClient.uploadChatFiles(
             node,
             'staging',
             `fleet-f-${batch.id.slice(0, 8)}-${item.seq}`,
-            [file],
+            [file, ...extraFiles],
           );
-          const uploadedPath = uploaded[0]?.abs || uploaded[0]?.path || item.file_name;
+          const primaryUpload = uploaded[0];
+          const uploadedPath = primaryUpload?.abs || primaryUpload?.path || item.file_name;
           const baseFileName = item.file_name.replace(/\.[^.]+$/, '') || item.file_name;
           const targetAnchor = parsed.sample_targets[0] || baseFileName;
 
@@ -2194,8 +2233,11 @@ export class FleetOrchestrator {
           let description = fillVars(
             batch.config.description_template || 'Assess targets from attachment {file}',
           ).trim();
-          if (!description.includes(uploadedPath)) {
-            description += formatAttachmentsDescriptionBlock(uploaded);
+          if (!description.includes(uploadedPath) && primaryUpload) {
+            description += formatAttachmentsDescriptionBlock([primaryUpload]);
+          }
+          if (uploaded.length > 1) {
+            description += formatAttachmentsDescriptionBlock(uploaded.slice(1));
           }
           const goal = ensureGoalPassesArtexGate(
             fillVars(batch.config.goal_template || ''),
@@ -2220,11 +2262,7 @@ export class FleetOrchestrator {
             goal,
           };
           if (categoryId !== null) body.category_id = categoryId;
-          if (batch.config.timeout_seconds > 0) body.timeout_seconds = batch.config.timeout_seconds;
-          if (batch.config.target_gate !== undefined) body.target_gate = batch.config.target_gate;
-          if (batch.config.seed_first_intent !== undefined) body.seed_first_intent = batch.config.seed_first_intent;
-          if (batch.config.llm_rotate !== undefined) body.llm_rotate = batch.config.llm_rotate;
-          if (batch.config.coverage_enabled !== undefined) body.coverage_enabled = batch.config.coverage_enabled;
+          applyNativeTaskOptions(body, batch.config);
           if (batch.config.intercept_rules.length > 0) {
             body.intercept_rules = batch.config.intercept_rules.filter((r) => r.pattern && r.pattern.trim() !== '');
           }

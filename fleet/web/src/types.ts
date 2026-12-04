@@ -286,6 +286,14 @@ export interface HealthInfo {
 
 export type DispatchStrategy = 'least_busy' | 'round_robin' | 'by_tag' | 'broadcast';
 export type ScopeKindMode = 'auto' | 'subdomain' | 'root_domain' | 'ip' | 'cidr' | 'none';
+export type TargetGateMode = 'auto' | 'on' | 'off';
+
+export interface ClusterTaskCategoryItem {
+  name: string;
+  task_count: number;
+  template_count: number;
+  nodes: Array<{ id: string; name: string }>;
+}
 
 export interface AutoSyncStatus {
   enabled: boolean;
@@ -399,7 +407,9 @@ export interface TaskTemplateRecord {
   linked_task_hint: string;
   scope_mode: ScopeKindMode;
   timeout_seconds: number;
+  plan_heartbeat_seconds: number;
   target_gate: boolean;
+  target_gate_mode: TargetGateMode;
   seed_first_intent: boolean;
   llm_rotate: boolean;
   coverage_enabled: boolean;
@@ -430,7 +440,9 @@ export interface DispatchGroupInput {
   auto_sync_missing_llm?: boolean;
   scope_mode: ScopeKindMode;
   timeout_seconds?: number;
+  plan_heartbeat_seconds?: number;
   target_gate?: boolean;
+  target_gate_mode?: TargetGateMode;
   seed_first_intent?: boolean;
   llm_rotate?: boolean;
   coverage_enabled?: boolean;
@@ -760,12 +772,15 @@ export interface FileDispatchBatchConfig {
   intercept_rules: AssetInterceptRuleInput[];
   credentials: TaskCredentialInput[];
   source_task_ids: string[];
+  template_attachment_ids?: string[];
   llm_template_ids: string[];
   auto_sync_missing_llm: boolean;
   scope_mode: ScopeKindMode;
   parse_scope_from_file: boolean;
   timeout_seconds: number;
+  plan_heartbeat_seconds: number;
   target_gate: boolean;
+  target_gate_mode: TargetGateMode;
   seed_first_intent: boolean;
   llm_rotate: boolean;
   coverage_enabled: boolean;

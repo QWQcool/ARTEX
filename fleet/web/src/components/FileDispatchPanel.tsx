@@ -18,16 +18,24 @@ import {
 import { apiFetch, apiUploadRawFile } from '../api';
 import { formatBytes, STARTER_TASK_TEMPLATES } from '../taskTemplates';
 import { StatusBadge } from './StatusBadge';
-import { emptyTemplateDraft, TaskTemplateEditor, type TaskTemplateDraft } from './TaskTemplateEditor';
+import {
+  emptyTemplateDraft,
+  SCOPE_MODE_OPTIONS,
+  TaskTemplateEditor,
+  templateToDraft,
+  type TaskTemplateDraft,
+} from './TaskTemplateEditor';
 import { BTN_ACCENT, BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from './ui';
 import type {
   AttachmentScopeParseResult,
   AutoSyncStatus,
+  ClusterTaskCategoryItem,
   FileDispatchBatchRecord,
   LLMTemplatePublic,
   NavTab,
   NodeIdleStatus,
   NodePublic,
+  ScopeKindMode,
   TaskTemplateRecord,
   TemplateAttachmentRecord,
 } from '../types';
@@ -36,6 +44,9 @@ interface FileDispatchPanelProps {
   nodes: NodePublic[];
   taskTemplates: TaskTemplateRecord[];
   llmTemplates: LLMTemplatePublic[];
+  clusterCategories?: ClusterTaskCategoryItem[];
+  onRefreshCategories?: () => void;
+  loadingCategories?: boolean;
   preselectedTemplateId: string | null;
   onClearPreselectedTemplate: () => void;
   onNavigate: (tab: NavTab) => void;
@@ -54,26 +65,13 @@ function buildInitialDraft(taskTemplates: TaskTemplateRecord[]): { tplId: string
   const preferredTpl =
     taskTemplates.find((t) => /xlsx|清单/i.test(`${t.name} ${t.category}`)) || null;
   if (preferredTpl) {
+    const d = templateToDraft(preferredTpl);
     return {
       tplId: preferredTpl.id,
       tplName: preferredTpl.name,
       draft: {
-        name: preferredTpl.name,
-        category: preferredTpl.category,
-        name_template: preferredTpl.name_template || '{filename}',
-        description: preferredTpl.description,
-        goal: preferredTpl.goal,
-        intercept_rules: preferredTpl.intercept_rules || [],
-        credentials: preferredTpl.credentials || [],
-        linked_task_hint: preferredTpl.linked_task_hint || '',
-        scope_mode: preferredTpl.scope_mode || 'auto',
-        timeout_seconds: preferredTpl.timeout_seconds ?? 3600,
-        target_gate: preferredTpl.target_gate,
-        seed_first_intent: preferredTpl.seed_first_intent,
-        llm_rotate: preferredTpl.llm_rotate,
-        coverage_enabled: preferredTpl.coverage_enabled,
-        llm_template_ids: preferredTpl.llm_template_ids || [],
-        attachments: [],
+        ...d,
+        name_template: d.name_template && d.name_template !== '{target}' ? d.name_template : '{filename}',
       },
     };
   }
@@ -97,6 +95,9 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
   nodes,
   taskTemplates,
   llmTemplates,
+  clusterCategories = [],
+  onRefreshCategories,
+  loadingCategories = false,
   preselectedTemplateId,
   onClearPreselectedTemplate,
   onNavigate,
@@ -156,23 +157,10 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
         return;
       }
       setSelectedTemplateName(tpl.name);
+      const d = templateToDraft(tpl);
       setDraft({
-        name: tpl.name,
-        category: tpl.category,
-        name_template: tpl.name_template || '{filename}',
-        description: tpl.description,
-        goal: tpl.goal,
-        intercept_rules: tpl.intercept_rules || [],
-        credentials: tpl.credentials || [],
-        linked_task_hint: tpl.linked_task_hint || '',
-        scope_mode: tpl.scope_mode || 'auto',
-        timeout_seconds: tpl.timeout_seconds ?? 3600,
-        target_gate: tpl.target_gate,
-        seed_first_intent: tpl.seed_first_intent,
-        llm_rotate: tpl.llm_rotate,
-        coverage_enabled: tpl.coverage_enabled,
-        llm_template_ids: tpl.llm_template_ids || [],
-        attachments: [],
+        ...d,
+        name_template: d.name_template && d.name_template !== '{target}' ? d.name_template : '{filename}',
       });
     },
     [taskTemplates],
@@ -349,12 +337,15 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
               .split(/[,\s]+/)
               .map((s) => s.trim())
               .filter(Boolean),
+            template_attachment_ids: draft.attachments.map((a) => a.id),
             llm_template_ids: draft.llm_template_ids,
             auto_sync_missing_llm: true,
             scope_mode: draft.scope_mode,
             parse_scope_from_file: parseScopeFromFile,
             timeout_seconds: Number(draft.timeout_seconds) || 0,
-            target_gate: draft.target_gate,
+            plan_heartbeat_seconds: Math.max(600, Number(draft.plan_heartbeat_seconds) || 600),
+            target_gate: (draft.target_gate_mode || 'auto') !== 'off',
+            target_gate_mode: draft.target_gate_mode || 'auto',
             seed_first_intent: draft.seed_first_intent,
             llm_rotate: draft.llm_rotate,
             coverage_enabled: draft.coverage_enabled,
@@ -577,6 +568,44 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
               </label>
             </div>
 
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+              <div>
+                <label className="block text-ink-secondary font-medium mb-1">Scope 写入模式</label>
+                <select
+                  value={draft.scope_mode}
+                  onChange={(e) => {
+                    const nextMode = e.target.value as ScopeKindMode;
+                    setDraft({ ...draft, scope_mode: nextMode });
+                    void reinspectStaged(nextMode, parseScopeFromFile);
+                  }}
+                  className={SELECT_CLS}
+                >
+                  {SCOPE_MODE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-ink-secondary font-medium mb-1">
+                  关联任务 Source Task IDs（可选）
+                </label>
+                <input
+                  value={draft.linked_task_hint}
+                  onChange={(e) => setDraft({ ...draft, linked_task_hint: e.target.value })}
+                  placeholder="逗号分隔上游任务 ID，如 12, 15"
+                  className={`${INPUT_CLS} font-mono`}
+                />
+              </div>
+            </div>
+
+            {draft.attachments.length > 0 && (
+              <div className="text-[11px] text-brand-fg bg-brand-soft/60 border border-brand-fg/20 rounded-lg px-3 py-1.5">
+                + {draft.attachments.length} 个模板公共附件将随每份 .xlsx 一起下发至目标节点
+              </div>
+            )}
+
             <div className="border-t border-line pt-2.5">
               <button
                 type="button"
@@ -584,7 +613,7 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
                 className="flex items-center gap-1.5 text-ink-secondary hover:text-ink font-medium"
               >
                 {editorOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                <span>展开微调模板正文 / Scope 模式 / 绑定 LLM / 规则与凭据</span>
+                <span>展开微调模板正文 / LLM 配置链 / 规则与凭据 / 高级设置</span>
               </button>
               {editorOpen && (
                 <div className="pt-3">
@@ -596,6 +625,9 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
                       if (modeChanged) void reinspectStaged(next.scope_mode, parseScopeFromFile);
                     }}
                     existingCategories={categories}
+                    clusterCategories={clusterCategories}
+                    onRefreshCategories={onRefreshCategories}
+                    loadingCategories={loadingCategories}
                     llmTemplates={llmTemplates}
                     onNavigate={onNavigate}
                     notify={notify}

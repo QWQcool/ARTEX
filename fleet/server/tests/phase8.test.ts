@@ -162,6 +162,7 @@ interface MockNodeState {
   createdTasks: Array<Record<string, unknown>>;
   addedScopes: Array<{ taskId: string; kind: string; value: string }>;
   templates: Array<{ id: number; name: string; description: string; goal: string; category_id: number | null; intercept_rules: unknown[] }>;
+  categories?: Array<{ id: number; name: string }>;
 }
 
 async function startMockArtexNode(initial: Partial<MockNodeState> & { name: string }): Promise<{
@@ -176,6 +177,7 @@ async function startMockArtexNode(initial: Partial<MockNodeState> & { name: stri
     createdTasks: [],
     addedScopes: [],
     templates: initial.templates ? [...initial.templates] : [],
+    categories: initial.categories,
   };
   let nextTaskId = 100;
 
@@ -202,7 +204,7 @@ async function startMockArtexNode(initial: Partial<MockNodeState> & { name: stri
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/task-categories') {
-      json(200, { categories: [{ id: 9, name: 'Web 专项' }] });
+      json(200, { categories: state.categories ?? [{ id: 9, name: 'Web 专项' }] });
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/task-templates') {
@@ -215,18 +217,18 @@ async function startMockArtexNode(initial: Partial<MockNodeState> & { name: stri
     }
     if (req.method === 'POST' && url.pathname === '/api/chat/upload') {
       const raw = bodyBuf.toString('latin1');
-      const m = /filename="([^"]+)"/.exec(raw);
-      const fname = m?.[1] || 'file.xlsx';
-      state.uploadedFiles.push(fname);
+      const matches = Array.from(raw.matchAll(/filename="([^"]+)"/g)).map((m) => m[1]);
+      const names = matches.length > 0 ? matches : ['file.xlsx'];
+      for (const fname of names) {
+        state.uploadedFiles.push(fname);
+      }
       json(200, {
-        attachments: [
-          {
-            name: fname,
-            path: `uploads/${fname}`,
-            size: bodyBuf.length,
-            abs: `/work/drafts/staging/uploads/${fname}`,
-          },
-        ],
+        attachments: names.map((fname) => ({
+          name: fname,
+          path: `uploads/${fname}`,
+          size: bodyBuf.length,
+          abs: `/work/drafts/staging/uploads/${fname}`,
+        })),
       });
       return;
     }
@@ -459,6 +461,183 @@ test('End-to-end remote template pull, idle-only 1:1 .xlsx dispatch, scope writi
     server.close();
     server.closeAllConnections?.();
     for (const m of [nIdle, nPaused, nBusy]) {
+      m.server.close();
+      m.server.closeAllConnections?.();
+    }
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Round 4: plan_heartbeat_seconds, 3-state target_gate_mode, shared template_attachment_ids, and multi-node task-categories', async () => {
+  const nA = await startMockArtexNode({
+    name: 'cat-node-a',
+    tasks: [],
+    categories: [
+      { id: 1, name: 'Web 安全' },
+      { id: 2, name: 'API 安全' },
+    ],
+  });
+  const nB = await startMockArtexNode({
+    name: 'cat-node-b',
+    tasks: [],
+    categories: [
+      { id: 10, name: 'API 安全' },
+      { id: 11, name: '内网渗透' },
+    ],
+  });
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-round4-'));
+  const masterKey = crypto.randomBytes(32);
+  const db = new FleetDB(path.join(dir, 'fleet.db'), masterKey);
+  const config: FleetConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    fleetRoot: dir,
+    webDistDir: path.join(dir, 'nonexistent-dist'),
+    dataDir: dir,
+    backupsDir: path.join(dir, 'backups'),
+    attachmentsDir: path.join(dir, 'attachments'),
+    masterKey: '',
+    adminPassword: '',
+    defaultSkillsDir: '',
+    defaultImagePrefix: 'ghcr.io/qwqcool/artex',
+    defaultGitRepo: 'https://github.com/QWQcool/ARTEX.git',
+    defaultGitBranch: 'main',
+  };
+  fs.mkdirSync(config.attachmentsDir, { recursive: true });
+  const tunnels = new TunnelManager(db);
+  const proxySecret = crypto.createHmac('sha256', masterKey).update('test-p8-round4').digest('hex');
+  const nodeProxies = new NodeProxyManager('127.0.0.1', proxySecret);
+  const artexClient = new ArtexClient(db, tunnels);
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+  const scheduler = new AutoSyncScheduler(db, orchestrator);
+  const app = createApiApp({ config, db, masterKey, tunnels, nodeProxies, artexClient, orchestrator, scheduler });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const addNode = (name: string, artexUrl: string) => {
+      const u = new URL(artexUrl);
+      return db.createNode({
+        name,
+        host: u.hostname,
+        artex_port: Number(u.port),
+        artex_url: artexUrl,
+        access_mode: 'direct',
+        artex_password: 'test-password',
+      });
+    };
+    const nodeA = addNode('node-a', nA.url);
+    addNode('node-b', nB.url);
+    addNode('node-dead', 'http://127.0.0.1:1');
+
+    // 1. Create template with <600 heartbeat -> clamps to 600, then update to 900 + off/auto
+    const createTplRes = await fetch(`${baseUrl}/api/task-templates`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({
+        name: '原生对齐测试模板',
+        category: 'API 安全',
+        description: '测试模板描述 {target}',
+        goal: '对目标 {target} 开展安全测试并核查权限控制与输入校验漏洞。',
+        plan_heartbeat_seconds: 300,
+        target_gate_mode: 'auto',
+      }),
+    });
+    assert.equal(createTplRes.status, 201);
+    const createdTpl = ((await createTplRes.json()) as { template: Record<string, unknown> }).template;
+    assert.equal(createdTpl.plan_heartbeat_seconds, 600);
+    assert.equal(createdTpl.target_gate_mode, 'auto');
+    assert.equal(createdTpl.target_gate, true);
+    assert.equal(createdTpl.timeout_seconds, 0);
+
+    const updTplRes = await fetch(`${baseUrl}/api/task-templates/${createdTpl.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({
+        plan_heartbeat_seconds: 900,
+        target_gate_mode: 'off',
+      }),
+    });
+    assert.equal(updTplRes.status, 200);
+    const updatedTpl = ((await updTplRes.json()) as { template: Record<string, unknown> }).template;
+    assert.equal(updatedTpl.plan_heartbeat_seconds, 900);
+    assert.equal(updatedTpl.target_gate_mode, 'off');
+    assert.equal(updatedTpl.target_gate, false);
+
+    // 2. Unified multi-node category endpoint aggregates, deduplicates & ignores offline nodes
+    const catRes = await fetch(`${baseUrl}/api/cluster/task-categories`, { headers: { 'X-Fleet-API': '1' } });
+    assert.equal(catRes.status, 200);
+    const catJson = (await catRes.json()) as {
+      categories: Array<{ name: string; template_count: number; nodes: Array<{ id: string; name: string }> }>;
+    };
+    const apiCat = catJson.categories.find((c) => c.name === 'API 安全');
+    assert.ok(apiCat);
+    assert.equal(apiCat.nodes.length, 2);
+    assert.equal(apiCat.template_count, 1);
+    assert.ok(catJson.categories.some((c) => c.name === 'Web 安全' && c.nodes.length === 1));
+    assert.ok(catJson.categories.some((c) => c.name === '内网渗透' && c.nodes.length === 1));
+
+    // 3. Shared template attachment + 3-state target_gate_mode ('auto' omits, 'on' sends true, 'off' sends false)
+    const uploadRaw = async (fname: string, buf: Buffer) => {
+      const r = await fetch(`${baseUrl}/api/attachments/upload?filename=${encodeURIComponent(fname)}`, {
+        method: 'POST',
+        headers: { 'X-Fleet-API': '1', 'Content-Type': 'application/octet-stream' },
+        body: new Uint8Array(buf),
+      });
+      assert.equal(r.status, 201);
+      return ((await r.json()) as { attachment: { id: string } }).attachment.id;
+    };
+    const xlsxAtt = await uploadRaw('targets.xlsx', makeSampleXlsx(['app.r4.example.com']));
+    const sharedAtt = await uploadRaw('rules-readme.txt', Buffer.from('scope notes', 'utf8'));
+
+    const postFileBatch = async (gateMode: 'auto' | 'on' | 'off', heartbeatSeconds: number) => {
+      nA.state.tasks = [];
+      const r = await fetch(`${baseUrl}/api/dispatch/file-batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+        body: JSON.stringify({
+          template_id: String(createdTpl.id),
+          attachment_ids: [xlsxAtt],
+          dispatch_immediately: true,
+          config: {
+            node_ids: [nodeA.id],
+            template_attachment_ids: [sharedAtt],
+            plan_heartbeat_seconds: heartbeatSeconds,
+            target_gate_mode: gateMode,
+            goal_template: '请依据附件 {file_path} 对全部目标开展安全检查并提交可复现验证报告。',
+          },
+        }),
+      });
+      assert.equal(r.status, 201);
+      return (await r.json()) as { dispatched_now: number };
+    };
+
+    const rAuto = await postFileBatch('auto', 900);
+    assert.equal(rAuto.dispatched_now, 1);
+    assert.deepEqual(nA.state.uploadedFiles, ['targets.xlsx', 'rules-readme.txt']);
+    assert.equal('target_gate' in nA.state.createdTasks[0], false);
+    assert.equal(nA.state.createdTasks[0].plan_heartbeat_seconds, 900);
+
+    await postFileBatch('off', 120);
+    assert.equal(nA.state.createdTasks[1].target_gate, false);
+    assert.equal(nA.state.createdTasks[1].plan_heartbeat_seconds, 600);
+
+    await postFileBatch('on', 1200);
+    assert.equal(nA.state.createdTasks[2].target_gate, true);
+    assert.equal(nA.state.createdTasks[2].plan_heartbeat_seconds, 1200);
+  } finally {
+    scheduler.stop();
+    nodeProxies.closeAll();
+    tunnels.closeAll();
+    server.close();
+    server.closeAllConnections?.();
+    for (const m of [nA, nB]) {
       m.server.close();
       m.server.closeAllConnections?.();
     }

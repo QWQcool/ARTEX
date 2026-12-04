@@ -22,10 +22,18 @@ import { Drawer } from '../components/Drawer';
 import { FileDispatchPanel } from '../components/FileDispatchPanel';
 import { Modal } from '../components/Modal';
 import { StatusBadge } from '../components/StatusBadge';
-import { emptyTemplateDraft, TaskTemplateEditor, type TaskTemplateDraft } from '../components/TaskTemplateEditor';
+import {
+  draftToTemplatePayload,
+  emptyTemplateDraft,
+  SCOPE_MODE_OPTIONS,
+  TaskTemplateEditor,
+  templateToDraft,
+  type TaskTemplateDraft,
+} from '../components/TaskTemplateEditor';
 import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS, TEXTAREA_CLS } from '../components/ui';
 import { STARTER_TASK_TEMPLATES, validateGoalGate } from '../taskTemplates';
 import type {
+  ClusterTaskCategoryItem,
   DispatchGroupInput,
   DispatchPreview,
   DispatchRecord,
@@ -93,24 +101,7 @@ function createGroupFromTemplate(
       node_ids: [],
       tag_filter: '',
       strategy: 'least_busy',
-      draft: {
-        name: tpl.name,
-        category: tpl.category,
-        name_template: tpl.name_template || '{target}',
-        description: tpl.description,
-        goal: tpl.goal,
-        intercept_rules: tpl.intercept_rules || [],
-        credentials: tpl.credentials || [],
-        linked_task_hint: tpl.linked_task_hint || '',
-        scope_mode: tpl.scope_mode || 'auto',
-        timeout_seconds: tpl.timeout_seconds ?? 3600,
-        target_gate: tpl.target_gate,
-        seed_first_intent: tpl.seed_first_intent,
-        llm_rotate: tpl.llm_rotate,
-        coverage_enabled: tpl.coverage_enabled,
-        llm_template_ids: tpl.llm_template_ids || [],
-        attachments: tpl.attachments || [],
-      },
+      draft: templateToDraft(tpl),
       advancedOpen: false,
       collapsed: false,
     };
@@ -172,6 +163,25 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
   }, [taskTemplates]);
 
   const [dispatchMode, setDispatchMode] = useState<'files' | 'targets'>('files');
+  const [clusterCategories, setClusterCategories] = useState<ClusterTaskCategoryItem[]>([]);
+  const [loadingCategories, setLoadingCategories] = useState(false);
+
+  const loadClusterCategories = useCallback(async () => {
+    setLoadingCategories(true);
+    try {
+      const res = await apiFetch<{ categories: ClusterTaskCategoryItem[] }>('/api/cluster/task-categories');
+      setClusterCategories(res.categories || []);
+    } catch {
+      // ignore offline node errors
+    } finally {
+      setLoadingCategories(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadClusterCategories();
+  }, [loadClusterCategories]);
+
   const [groups, setGroups] = useState<DispatchGroupUI[]>(() => [createGroupFromTemplate(0, null)]);
   const [preview, setPreview] = useState<DispatchPreview | null>(null);
   const [dispatchJob, setDispatchJob] = useState<JobRecord | null>(null);
@@ -206,24 +216,7 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
             template_id: tpl.id,
             template_name: tpl.name,
             label: `分发组 ${String.fromCharCode(65 + (idx % 26))} · ${tpl.name}`,
-            draft: {
-              name: tpl.name,
-              category: tpl.category,
-              name_template: tpl.name_template || '{target}',
-              description: tpl.description,
-              goal: tpl.goal,
-              intercept_rules: tpl.intercept_rules || [],
-              credentials: tpl.credentials || [],
-              linked_task_hint: tpl.linked_task_hint || '',
-              scope_mode: tpl.scope_mode || 'auto',
-              timeout_seconds: tpl.timeout_seconds ?? 3600,
-              target_gate: tpl.target_gate,
-              seed_first_intent: tpl.seed_first_intent,
-              llm_rotate: tpl.llm_rotate,
-              coverage_enabled: tpl.coverage_enabled,
-              llm_template_ids: tpl.llm_template_ids || [],
-              attachments: tpl.attachments || [],
-            },
+            draft: templateToDraft(tpl),
           };
         }),
       );
@@ -346,7 +339,9 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
       auto_sync_missing_llm: true,
       scope_mode: g.draft.scope_mode,
       timeout_seconds: Number(g.draft.timeout_seconds) || 0,
-      target_gate: g.draft.target_gate,
+      plan_heartbeat_seconds: Math.max(600, Number(g.draft.plan_heartbeat_seconds) || 600),
+      target_gate: (g.draft.target_gate_mode || 'auto') !== 'off',
+      target_gate_mode: g.draft.target_gate_mode || 'auto',
       seed_first_intent: g.draft.seed_first_intent,
       llm_rotate: g.draft.llm_rotate,
       coverage_enabled: g.draft.coverage_enabled,
@@ -438,22 +433,9 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
       const res = await apiFetch<{ template: TaskTemplateRecord }>('/api/task-templates', {
         method: 'POST',
         body: JSON.stringify({
+          ...draftToTemplatePayload(grp.draft),
           name: saveAsModal.name.trim(),
           category: saveAsModal.category.trim(),
-          name_template: grp.draft.name_template,
-          description: grp.draft.description,
-          goal: grp.draft.goal,
-          intercept_rules: grp.draft.intercept_rules.filter((r) => r.pattern.trim() !== ''),
-          credentials: grp.draft.credentials.filter((c) => c.domain.trim() && c.username.trim()),
-          linked_task_hint: grp.draft.linked_task_hint,
-          scope_mode: grp.draft.scope_mode,
-          timeout_seconds: grp.draft.timeout_seconds,
-          target_gate: grp.draft.target_gate,
-          seed_first_intent: grp.draft.seed_first_intent,
-          llm_rotate: grp.draft.llm_rotate,
-          coverage_enabled: grp.draft.coverage_enabled,
-          llm_template_ids: grp.draft.llm_template_ids,
-          attachment_ids: grp.draft.attachments.map((a) => a.id),
         }),
       });
       notify('success', `已保存为任务模板「${res.template.name}」`);
@@ -541,6 +523,9 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
           nodes={nodes}
           taskTemplates={taskTemplates}
           llmTemplates={llmTemplates}
+          clusterCategories={clusterCategories}
+          onRefreshCategories={() => void loadClusterCategories()}
+          loadingCategories={loadingCategories}
           preselectedTemplateId={preselectedTemplateId}
           onClearPreselectedTemplate={onClearPreselectedTemplate}
           onNavigate={onNavigate}
@@ -806,12 +791,11 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
                         }
                         className={`${SELECT_CLS} text-xs`}
                       >
-                        <option value="auto">智能推断 (自动识别)</option>
-                        <option value="subdomain">精确 Subdomain</option>
-                        <option value="root_domain">提升至 Root Domain</option>
-                        <option value="ip">精确 IP</option>
-                        <option value="cidr">CIDR 网段</option>
-                        <option value="none">不自动写入</option>
+                        {SCOPE_MODE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
                       </select>
                     </div>
                   </div>
@@ -844,17 +828,33 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="block text-ink-secondary font-medium mb-1">超时秒数（0=不限）</label>
+                      <label className="block text-ink-secondary font-medium mb-1">任务超时（分钟，可选）</label>
                       <input
                         type="number"
                         min={0}
-                        value={grp.draft.timeout_seconds}
-                        onChange={(e) =>
+                        placeholder="留空表示不限制"
+                        value={grp.draft.timeout_seconds > 0 ? String(Math.round(grp.draft.timeout_seconds / 60)) : ''}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
                           updateGroup(grp.uid, {
-                            draft: { ...grp.draft, timeout_seconds: Math.max(0, Number(e.target.value) || 0) },
-                          })
-                        }
+                            draft: {
+                              ...grp.draft,
+                              timeout_seconds: raw === '' ? 0 : Math.max(0, Math.round(Number(raw) || 0)) * 60,
+                            },
+                          });
+                        }}
                         className={`${INPUT_CLS} text-xs`}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-ink-secondary font-medium mb-1">关联任务 Source Task IDs</label>
+                      <input
+                        value={grp.draft.linked_task_hint}
+                        onChange={(e) =>
+                          updateGroup(grp.uid, { draft: { ...grp.draft, linked_task_hint: e.target.value } })
+                        }
+                        placeholder="可选，逗号分隔，如 12, 15"
+                        className={`${INPUT_CLS} font-mono text-xs`}
                       />
                     </div>
                   </div>
@@ -885,6 +885,9 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
                         draft={grp.draft}
                         onChange={(nextDraft) => updateGroup(grp.uid, { draft: nextDraft })}
                         existingCategories={categories}
+                        clusterCategories={clusterCategories}
+                        onRefreshCategories={() => void loadClusterCategories()}
+                        loadingCategories={loadingCategories}
                         llmTemplates={llmTemplates}
                         onNavigate={onNavigate}
                         notify={notify}

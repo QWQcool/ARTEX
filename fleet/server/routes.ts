@@ -4,7 +4,7 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { probeDirectArtexUrl, type ArtexClient } from './artex-client.js';
 import type { FleetConfig } from './config.js';
-import type { FleetDB } from './db.js';
+import { normalizeHeartbeatSeconds, normalizeTargetGatePair, type FleetDB } from './db.js';
 import { hydrateLazyActivityDetails, runWithConcurrency, type FleetOrchestrator } from './deployer.js';
 import {
   buildMultiGroupDispatchPlan,
@@ -52,6 +52,7 @@ import type {
   BatchDispatchParams,
   BroadcastTarget,
   ClusterReportSummaryItem,
+  ClusterTaskCategoryItem,
   DeployParams,
   FileDispatchBatchConfig,
   FileDispatchBatchStatus,
@@ -60,6 +61,7 @@ import type {
   NodeInput,
   RemoteNodeTaskTemplate,
   ScopeKindMode,
+  TargetGateMode,
   TaskReportRecord,
   TaskTemplateInput,
 } from './types.js';
@@ -1255,6 +1257,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
       const tpl = body.template_id ? db.getTaskTemplate(body.template_id) : null;
       const rawCfg = body.config || {};
+      const gate = normalizeTargetGatePair(
+        rawCfg.target_gate_mode ?? tpl?.target_gate_mode,
+        rawCfg.target_gate ?? tpl?.target_gate,
+      );
       const configBatch: FileDispatchBatchConfig = {
         name_template: (rawCfg.name_template ?? tpl?.name_template ?? '{filename}').trim() || '{filename}',
         category: (rawCfg.category ?? tpl?.category ?? '').trim(),
@@ -1265,12 +1271,19 @@ export function createApiApp(deps: RouterDeps): express.Express {
         source_task_ids: Array.isArray(rawCfg.source_task_ids)
           ? rawCfg.source_task_ids
           : (tpl?.linked_task_hint || '').split(/[,\s]+/).map((s) => s.trim()).filter(Boolean),
+        template_attachment_ids: Array.isArray(rawCfg.template_attachment_ids)
+          ? rawCfg.template_attachment_ids.filter((id) => typeof id === 'string' && id.trim() !== '')
+          : (tpl?.attachments.map((a) => a.id) ?? []),
         llm_template_ids: Array.isArray(rawCfg.llm_template_ids) ? rawCfg.llm_template_ids : (tpl?.llm_template_ids ?? []),
         auto_sync_missing_llm: rawCfg.auto_sync_missing_llm !== false,
         scope_mode: rawCfg.scope_mode ?? tpl?.scope_mode ?? 'auto',
         parse_scope_from_file: rawCfg.parse_scope_from_file !== false,
-        timeout_seconds: rawCfg.timeout_seconds ?? tpl?.timeout_seconds ?? 3600,
-        target_gate: rawCfg.target_gate ?? tpl?.target_gate ?? true,
+        timeout_seconds: rawCfg.timeout_seconds ?? tpl?.timeout_seconds ?? 0,
+        plan_heartbeat_seconds: normalizeHeartbeatSeconds(
+          rawCfg.plan_heartbeat_seconds ?? tpl?.plan_heartbeat_seconds,
+        ),
+        target_gate: gate.target_gate,
+        target_gate_mode: gate.target_gate_mode,
         seed_first_intent: rawCfg.seed_first_intent ?? tpl?.seed_first_intent ?? false,
         llm_rotate: rawCfg.llm_rotate ?? tpl?.llm_rotate ?? false,
         coverage_enabled: rawCfg.coverage_enabled ?? tpl?.coverage_enabled ?? true,
@@ -1659,6 +1672,83 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
   };
 
+  app.get('/api/cluster/task-categories', async (_req, res) => {
+    try {
+      const allNodes = db.listNodes();
+      const readyNodes = allNodes.filter(
+        (n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt,
+      );
+      const snapByNode = new Map(db.listSnapshots().map((s) => [s.node_id, s]));
+      const byKey = new Map<
+        string,
+        { name: string; task_count: number; template_count: number; nodeMap: Map<string, string> }
+      >();
+      const ensureEntry = (rawName: string) => {
+        const clean = rawName.trim();
+        const key = clean.toLowerCase();
+        let entry = byKey.get(key);
+        if (!entry) {
+          entry = { name: clean, task_count: 0, template_count: 0, nodeMap: new Map<string, string>() };
+          byKey.set(key, entry);
+        }
+        return entry;
+      };
+
+      for (const snap of snapByNode.values()) {
+        for (const t of snap.tasks) {
+          const catName = String((t as Record<string, unknown>).category_name || '').trim();
+          if (catName) ensureEntry(catName).task_count += 1;
+        }
+      }
+      for (const tpl of db.listTaskTemplates()) {
+        if (tpl.category.trim()) ensureEntry(tpl.category).template_count += 1;
+      }
+
+      await Promise.all(
+        readyNodes.map(async (node) => {
+          try {
+            const cats = await artexClient.listTaskCategories(node);
+            const catNameById = new Map<number, string>();
+            for (const c of cats) {
+              const clean = (c.name || '').trim();
+              if (!clean) continue;
+              catNameById.set(Number(c.id), clean);
+              ensureEntry(clean).nodeMap.set(node.id, node.name);
+            }
+            const snap = snapByNode.get(node.id);
+            if (snap) {
+              for (const t of snap.tasks) {
+                const row = t as Record<string, unknown>;
+                if (String(row.category_name || '').trim()) continue;
+                const mapped = row.category_id != null ? catNameById.get(Number(row.category_id)) : undefined;
+                if (mapped) ensureEntry(mapped).task_count += 1;
+              }
+            }
+          } catch {
+            // ignore offline or unauthenticated node
+          }
+        }),
+      );
+
+      const categories: ClusterTaskCategoryItem[] = Array.from(byKey.values())
+        .map((e) => ({
+          name: e.name,
+          task_count: e.task_count,
+          template_count: e.template_count,
+          nodes: Array.from(e.nodeMap.entries()).map(([id, name]) => ({ id, name })),
+        }))
+        .sort(
+          (a, b) =>
+            b.nodes.length - a.nodes.length ||
+            b.template_count - a.template_count ||
+            a.name.localeCompare(b.name),
+        );
+      res.json({ categories });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.get('/api/task-templates', (_req, res) => {
     res.json({ templates: db.listTaskTemplates() });
   });
@@ -1753,8 +1843,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
           credentials: Array.isArray(item.credentials) ? item.credentials : [],
           linked_task_hint: item.linked_task_hint || '',
           scope_mode: item.scope_mode || 'auto',
-          timeout_seconds: item.timeout_seconds ?? 3600,
+          timeout_seconds: item.timeout_seconds ?? 0,
+          plan_heartbeat_seconds: item.plan_heartbeat_seconds,
           target_gate: item.target_gate ?? true,
+          target_gate_mode: item.target_gate_mode ?? 'auto',
           seed_first_intent: item.seed_first_intent ?? false,
           llm_rotate: item.llm_rotate ?? false,
           coverage_enabled: item.coverage_enabled ?? true,
@@ -1787,8 +1879,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
         credentials: Array.isArray(body.credentials) ? body.credentials : [],
         linked_task_hint: body.linked_task_hint || '',
         scope_mode: body.scope_mode || 'auto',
-        timeout_seconds: body.timeout_seconds ?? 3600,
+        timeout_seconds: body.timeout_seconds ?? 0,
+        plan_heartbeat_seconds: body.plan_heartbeat_seconds,
         target_gate: body.target_gate,
+        target_gate_mode: body.target_gate_mode,
         seed_first_intent: body.seed_first_intent,
         llm_rotate: body.llm_rotate,
         coverage_enabled: body.coverage_enabled,
@@ -1855,7 +1949,9 @@ export function createApiApp(deps: RouterDeps): express.Express {
               linked_task_hint: item.linked_task_hint,
               scope_mode: item.scope_mode,
               timeout_seconds: item.timeout_seconds,
+              plan_heartbeat_seconds: item.plan_heartbeat_seconds,
               target_gate: item.target_gate,
+              target_gate_mode: item.target_gate_mode,
               seed_first_intent: item.seed_first_intent,
               llm_rotate: item.llm_rotate,
               coverage_enabled: item.coverage_enabled,
@@ -1877,8 +1973,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
           credentials: Array.isArray(item.credentials) ? item.credentials : [],
           linked_task_hint: item.linked_task_hint || '',
           scope_mode: item.scope_mode || 'auto',
-          timeout_seconds: item.timeout_seconds ?? 3600,
+          timeout_seconds: item.timeout_seconds ?? 0,
+          plan_heartbeat_seconds: item.plan_heartbeat_seconds,
           target_gate: item.target_gate,
+          target_gate_mode: item.target_gate_mode,
           seed_first_intent: item.seed_first_intent,
           llm_rotate: item.llm_rotate,
           coverage_enabled: item.coverage_enabled,

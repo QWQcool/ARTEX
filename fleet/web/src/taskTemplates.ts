@@ -1,4 +1,4 @@
-import type { AssetInterceptRuleInput, ScopeKindMode, TaskCredentialInput } from './types';
+import type { AssetInterceptRuleInput, ScopeKindMode, TargetGateMode, TaskCredentialInput } from './types';
 
 export interface GoalValidationResult {
   bytes: number;
@@ -42,7 +42,9 @@ export interface StarterTaskTemplate {
   linked_task_hint: string;
   scope_mode: ScopeKindMode;
   timeout_seconds: number;
+  plan_heartbeat_seconds: number;
   target_gate: boolean;
+  target_gate_mode: TargetGateMode;
   seed_first_intent: boolean;
   llm_rotate: boolean;
   coverage_enabled: boolean;
@@ -60,8 +62,10 @@ export const STARTER_TASK_TEMPLATES: StarterTaskTemplate[] = [
     credentials: [],
     linked_task_hint: '',
     scope_mode: 'auto',
-    timeout_seconds: 3600,
+    timeout_seconds: 0,
+    plan_heartbeat_seconds: 600,
     target_gate: true,
+    target_gate_mode: 'auto',
     seed_first_intent: false,
     llm_rotate: true,
     coverage_enabled: true,
@@ -77,8 +81,10 @@ export const STARTER_TASK_TEMPLATES: StarterTaskTemplate[] = [
     credentials: [],
     linked_task_hint: '',
     scope_mode: 'auto',
-    timeout_seconds: 3600,
+    timeout_seconds: 0,
+    plan_heartbeat_seconds: 600,
     target_gate: true,
+    target_gate_mode: 'auto',
     seed_first_intent: false,
     llm_rotate: true,
     coverage_enabled: true,
@@ -94,8 +100,10 @@ export const STARTER_TASK_TEMPLATES: StarterTaskTemplate[] = [
     credentials: [],
     linked_task_hint: '',
     scope_mode: 'auto',
-    timeout_seconds: 5400,
+    timeout_seconds: 0,
+    plan_heartbeat_seconds: 600,
     target_gate: true,
+    target_gate_mode: 'auto',
     seed_first_intent: false,
     llm_rotate: false,
     coverage_enabled: true,
@@ -111,8 +119,10 @@ export const STARTER_TASK_TEMPLATES: StarterTaskTemplate[] = [
     credentials: [],
     linked_task_hint: '',
     scope_mode: 'auto',
-    timeout_seconds: 3600,
+    timeout_seconds: 0,
+    plan_heartbeat_seconds: 600,
     target_gate: true,
+    target_gate_mode: 'auto',
     seed_first_intent: true,
     llm_rotate: true,
     coverage_enabled: true,
@@ -128,8 +138,10 @@ export const STARTER_TASK_TEMPLATES: StarterTaskTemplate[] = [
     credentials: [],
     linked_task_hint: '',
     scope_mode: 'auto',
-    timeout_seconds: 5400,
+    timeout_seconds: 0,
+    plan_heartbeat_seconds: 600,
     target_gate: true,
+    target_gate_mode: 'auto',
     seed_first_intent: false,
     llm_rotate: true,
     coverage_enabled: true,
@@ -145,8 +157,10 @@ export const STARTER_TASK_TEMPLATES: StarterTaskTemplate[] = [
     credentials: [],
     linked_task_hint: '',
     scope_mode: 'auto',
-    timeout_seconds: 3600,
+    timeout_seconds: 0,
+    plan_heartbeat_seconds: 600,
     target_gate: true,
+    target_gate_mode: 'auto',
     seed_first_intent: false,
     llm_rotate: true,
     coverage_enabled: true,
