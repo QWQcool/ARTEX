@@ -303,7 +303,8 @@ export function extractImportantHighlights(
 ): SessionHighlightItem[] {
   const out: SessionHighlightItem[] = [];
   for (const a of activities) {
-    if (a.session_key !== 'main' || (a.kind !== 'text' && a.kind !== 'result')) continue;
+    const isMain = a.session_key === 'main' || a.session_key.startsWith('main:');
+    if (!isMain || (a.kind !== 'text' && a.kind !== 'result')) continue;
     const content = (a.detail || a.summary || '').trim();
     if (!content || content.length < 30) continue;
 

@@ -1619,16 +1619,24 @@ export class FleetDB {
       );
   }
 
-  listSessionIndex(opts: { nodeId?: string } = {}): SessionIndexRecord[] {
+  listSessionIndex(opts: { nodeId?: string; taskId?: string } = {}): SessionIndexRecord[] {
+    const clauses: string[] = [];
+    const args: Array<string | number> = [];
     if (opts.nodeId) {
-      const rows = this.db
-        .prepare('SELECT * FROM session_index WHERE node_id = ? ORDER BY last_activity_ts DESC, collected_at DESC')
-        .all(opts.nodeId) as Row[];
-      return rows.map((r) => this.toSessionIndex(r));
+      clauses.push('node_id = ?');
+      args.push(opts.nodeId);
     }
+    if (opts.taskId) {
+      clauses.push('task_id = ?');
+      args.push(opts.taskId);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const orderSql = opts.nodeId
+      ? 'ORDER BY last_activity_ts DESC, collected_at DESC'
+      : 'ORDER BY has_pending_intercept DESC, active_worker_count DESC, last_activity_ts DESC, collected_at DESC';
     const rows = this.db
-      .prepare('SELECT * FROM session_index ORDER BY has_pending_intercept DESC, active_worker_count DESC, last_activity_ts DESC, collected_at DESC')
-      .all() as Row[];
+      .prepare(`SELECT * FROM session_index ${whereSql} ${orderSql}`)
+      .all(...args) as Row[];
     return rows.map((r) => this.toSessionIndex(r));
   }
 
@@ -1762,9 +1770,18 @@ export class FleetDB {
     const limit = Math.max(1, Math.min(1000, opts.limit ?? 200));
     const where: string[] = ['node_id = ?', 'task_id = ?'];
     const args: Array<string | number> = [nodeId, taskId];
-    if (opts.sessionKey) {
+    const sk = opts.sessionKey?.trim() || '';
+    if (sk === 'audit') {
+      where.push("kind IN ('llm_switch', 'llm_failover', 'intercept_request')");
+    } else if (/^main:(\d+)$/.test(sk)) {
+      const segNum = Number(/^main:(\d+)$/.exec(sk)![1]);
+      where.push("(session_key = ? OR (session_key = 'main' AND main_seg = ?))");
+      args.push(sk, segNum);
+    } else if (sk === 'main') {
+      where.push("(session_key = 'main' OR session_key LIKE 'main:%')");
+    } else if (sk) {
       where.push('session_key = ?');
-      args.push(opts.sessionKey);
+      args.push(sk);
     }
     if (opts.beforeSeq && opts.beforeSeq > 0) {
       where.push('seq < ?');
@@ -1807,25 +1824,22 @@ export class FleetDB {
     return rows.map((r) => this.toArchivedActivity(r));
   }
 
-  listRecentActivitiesForIntel(opts: { nodeId?: string; limit?: number } = {}): ArchivedActivityRecord[] {
+  listRecentActivitiesForIntel(opts: { nodeId?: string; taskId?: string; limit?: number } = {}): ArchivedActivityRecord[] {
     const limit = Math.max(1, Math.min(800, opts.limit ?? 300));
+    const where: string[] = ["kind IN ('text', 'result', 'tool_result')"];
+    const args: Array<string | number> = [];
     if (opts.nodeId) {
-      const rows = this.db
-        .prepare(
-          `SELECT * FROM archived_activities
-           WHERE node_id = ? AND kind IN ('text', 'result', 'tool_result')
-           ORDER BY ts DESC, seq DESC LIMIT ?`,
-        )
-        .all(opts.nodeId, limit) as Row[];
-      return rows.map((r) => this.toArchivedActivity(r));
+      where.push('node_id = ?');
+      args.push(opts.nodeId);
     }
+    if (opts.taskId) {
+      where.push('task_id = ?');
+      args.push(opts.taskId);
+    }
+    args.push(limit);
     const rows = this.db
-      .prepare(
-        `SELECT * FROM archived_activities
-         WHERE kind IN ('text', 'result', 'tool_result')
-         ORDER BY ts DESC, seq DESC LIMIT ?`,
-      )
-      .all(limit) as Row[];
+      .prepare(`SELECT * FROM archived_activities WHERE ${where.join(' AND ')} ORDER BY ts DESC, seq DESC LIMIT ?`)
+      .all(...args) as Row[];
     return rows.map((r) => this.toArchivedActivity(r));
   }
 

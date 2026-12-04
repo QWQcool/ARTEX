@@ -1,16 +1,38 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Activity, Cpu, Link2, Pencil, Plus, RefreshCw, RotateCcw, Send, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  Cpu,
+  Layers,
+  Link2,
+  MessageSquare,
+  Pencil,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Send,
+  Trash2,
+} from 'lucide-react';
 import { apiFetch, openJobStream } from '../api';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { Modal } from '../components/Modal';
 import { StatusBadge } from '../components/StatusBadge';
 import { Sub2ApiPanel } from '../components/Sub2ApiPanel';
 import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from '../components/ui';
-import type { ClusterTelemetry, JobRecord, LLMTemplatePublic, NodePublic, Sub2ApiConfigPublic } from '../types';
+import type {
+  BatchTaskLLMUpdateResult,
+  ClusterTaskLLMRow,
+  ClusterTelemetry,
+  JobRecord,
+  LLMTemplatePublic,
+  NodePublic,
+  Sub2ApiConfigPublic,
+} from '../types';
 
 interface LLMHubPageProps {
   nodes: NodePublic[];
   templates: LLMTemplatePublic[];
+  onOpenSession?: (nodeId: string, taskId?: string) => void;
   onRefresh: () => Promise<void>;
   notify: (type: 'success' | 'error', msg: string) => void;
 }
@@ -32,14 +54,26 @@ const EMPTY_TPL = {
 export const LLMHubPage: React.FC<LLMHubPageProps> = ({
   nodes,
   templates,
+  onOpenSession,
   onRefresh,
   notify,
 }) => {
-  const [hubTab, setHubTab] = useState<'templates' | 'sub2api'>('templates');
+  const [hubTab, setHubTab] = useState<'templates' | 'tasks' | 'sub2api'>('templates');
   const [sub2apiConfigured, setSub2apiConfigured] = useState(false);
   const [selectedTplIds, setSelectedTplIds] = useState<string[]>([]);
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [syncJob, setSyncJob] = useState<JobRecord | null>(null);
+
+  // Per-task cluster LLM view & hot-switch
+  const [taskRows, setTaskRows] = useState<ClusterTaskLLMRow[]>([]);
+  const [loadingTasks, setLoadingTasks] = useState(false);
+  const [taskNodeFilter, setTaskNodeFilter] = useState('');
+  const [taskStatusFilter, setTaskStatusFilter] = useState('');
+  const [taskSearch, setTaskSearch] = useState('');
+  const [selectedTaskKeys, setSelectedTaskKeys] = useState<Record<string, { node_id: string; task_id: string }>>({});
+  const [batchTaskTplIds, setBatchTaskTplIds] = useState<string[]>([]);
+  const [batchTaskRotate, setBatchTaskRotate] = useState(true);
+  const [switchingTasks, setSwitchingTasks] = useState(false);
 
   const [telemetry, setTelemetry] = useState<ClusterTelemetry | null>(null);
   const [loadingTelemetry, setLoadingTelemetry] = useState(false);
@@ -66,12 +100,25 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
     }
   }, []);
 
+  const loadTaskLLMs = useCallback(async () => {
+    setLoadingTasks(true);
+    try {
+      const res = await apiFetch<{ tasks: ClusterTaskLLMRow[] }>('/api/cluster/task-llm');
+      setTaskRows(res.tasks || []);
+    } catch {
+      // ignore initial empty state
+    } finally {
+      setLoadingTasks(false);
+    }
+  }, []);
+
   useEffect(() => {
     void loadTelemetry();
+    void loadTaskLLMs();
     void apiFetch<{ config: Sub2ApiConfigPublic }>('/api/sub2api/config')
       .then((res) => setSub2apiConfigured(Boolean(res.config?.base_url)))
       .catch(() => {});
-  }, [loadTelemetry]);
+  }, [loadTelemetry, loadTaskLLMs]);
 
   useEffect(() => {
     if (!syncJob?.id || syncJob.status !== 'running') return;
@@ -186,6 +233,56 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
   );
   const trippedCount = (telemetry?.totals.tripped_providers ?? 0) + (telemetry?.totals.degraded_providers ?? 0);
 
+  const filteredTaskRows = useMemo(() => {
+    const q = taskSearch.trim().toLowerCase();
+    return taskRows.filter((r) => {
+      if (taskNodeFilter && r.node_id !== taskNodeFilter) return false;
+      if (taskStatusFilter && r.task_status.toLowerCase() !== taskStatusFilter) return false;
+      if (!q) return true;
+      return (
+        r.node_name.toLowerCase().includes(q) ||
+        r.task_name.toLowerCase().includes(q) ||
+        r.task_id.toLowerCase().includes(q) ||
+        r.active_model.toLowerCase().includes(q) ||
+        r.active_profile_name.toLowerCase().includes(q)
+      );
+    });
+  }, [taskRows, taskNodeFilter, taskStatusFilter, taskSearch]);
+
+  const selectedTaskList = Object.values(selectedTaskKeys);
+
+  const handleBatchSwitchTaskLLMs = async () => {
+    if (selectedTaskList.length === 0) {
+      notify('error', '请先勾选至少一个任务');
+      return;
+    }
+    setSwitchingTasks(true);
+    try {
+      const res = await apiFetch<{ results: BatchTaskLLMUpdateResult[] }>('/api/cluster/task-llm/batch-update', {
+        method: 'POST',
+        body: JSON.stringify({
+          targets: selectedTaskList,
+          llm_template_ids: batchTaskTplIds,
+          llm_rotate: batchTaskRotate,
+          auto_sync_missing_llm: true,
+        }),
+      });
+      const okCount = (res.results || []).filter((r) => r.ok).length;
+      const failCount = (res.results || []).length - okCount;
+      await Promise.all([loadTaskLLMs(), loadTelemetry()]);
+      notify(
+        failCount > 0 && okCount === 0 ? 'error' : 'success',
+        `任务模型热切换完成：成功 ${okCount}/${res.results.length} 个${
+          batchTaskTplIds.length === 0 ? '（已恢复节点默认池）' : ''
+        }`,
+      );
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchingTasks(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -201,6 +298,18 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
               }`}
             >
               <Cpu className="w-3.5 h-3.5" /> 模型模板与下发
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setHubTab('tasks');
+                void loadTaskLLMs();
+              }}
+              className={`px-3 py-1 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
+                hubTab === 'tasks' ? 'bg-primary text-primary-ink' : 'text-ink-muted hover:text-ink'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" /> 按任务模型与切换 ({taskRows.length})
             </button>
             <button
               type="button"
@@ -241,7 +350,227 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
         )}
       </div>
 
-      {hubTab === 'sub2api' ? (
+      {hubTab === 'tasks' ? (
+        <div className="space-y-4">
+          {/* Task Filter + Batch Per-Task Hot-Switch Bar */}
+          <div className="bg-surface border border-line rounded-xl p-4 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold text-sm text-ink">
+                每个任务独立 LLM 模型绑定与热切换（已勾选 {selectedTaskList.length} 个任务）
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={taskNodeFilter}
+                  onChange={(e) => setTaskNodeFilter(e.target.value)}
+                  className={`${SELECT_CLS} h-8 text-xs w-36`}
+                >
+                  <option value="">全部节点</option>
+                  {nodes.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      {n.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={taskStatusFilter}
+                  onChange={(e) => setTaskStatusFilter(e.target.value)}
+                  className={`${SELECT_CLS} h-8 text-xs w-28`}
+                >
+                  <option value="">全部状态</option>
+                  <option value="running">运行中</option>
+                  <option value="paused">已暂停</option>
+                  <option value="done">已完成</option>
+                </select>
+                <div className="relative w-48">
+                  <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={taskSearch}
+                    onChange={(e) => setTaskSearch(e.target.value)}
+                    placeholder="筛选任务名 / 模型..."
+                    className={`${INPUT_CLS} h-8 pl-8 text-xs`}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadTaskLLMs()}
+                  className={`px-3 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingTasks ? 'animate-spin' : ''}`} /> 刷新任务列表
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-line">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-ink-muted">切换目标模型链（留空 = 恢复节点默认池）：</span>
+                {templates.map((t) => {
+                  const idx = batchTaskTplIds.indexOf(t.id);
+                  const active = idx >= 0;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() =>
+                        setBatchTaskTplIds((prev) =>
+                          prev.includes(t.id) ? prev.filter((id) => id !== t.id) : [...prev, t.id],
+                        )
+                      }
+                      className={`px-2 py-1 rounded-md border transition-colors ${
+                        active
+                          ? 'bg-primary text-primary-ink border-primary'
+                          : 'bg-subtle border-line text-ink-secondary hover:border-line-strong'
+                      }`}
+                    >
+                      {active && <span className="mr-1 font-mono opacity-80">#{idx + 1}</span>}
+                      {t.name} ({t.model})
+                    </button>
+                  );
+                })}
+                {batchTaskTplIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setBatchTaskTplIds([])}
+                    className="text-ink-muted hover:text-ink underline"
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 shrink-0">
+                <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={batchTaskRotate}
+                    onChange={(e) => setBatchTaskRotate(e.target.checked)}
+                  />
+                  启用 Failover 自动轮转
+                </label>
+                <button
+                  type="button"
+                  disabled={switchingTasks || selectedTaskList.length === 0}
+                  onClick={() => void handleBatchSwitchTaskLLMs()}
+                  className={`px-3.5 py-1.5 inline-flex items-center gap-1.5 ${BTN_PRIMARY}`}
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {switchingTasks
+                    ? '切换中...'
+                    : batchTaskTplIds.length === 0
+                      ? `恢复默认池 (${selectedTaskList.length})`
+                      : `热切换模型 (${selectedTaskList.length})`}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-surface border border-line rounded-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-subtle text-ink-muted border-b border-line">
+                  <tr>
+                    <th className="p-3 w-10">
+                      <input
+                        type="checkbox"
+                        checked={
+                          filteredTaskRows.length > 0 &&
+                          filteredTaskRows.every((r) => Boolean(selectedTaskKeys[`${r.node_id}:${r.task_id}`]))
+                        }
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            const next: Record<string, { node_id: string; task_id: string }> = {};
+                            for (const r of filteredTaskRows) {
+                              next[`${r.node_id}:${r.task_id}`] = {
+                                node_id: r.node_id,
+                                task_id: r.task_id,
+                              };
+                            }
+                            setSelectedTaskKeys(next);
+                          } else {
+                            setSelectedTaskKeys({});
+                          }
+                        }}
+                      />
+                    </th>
+                    <th className="p-3 whitespace-nowrap">节点 / 任务</th>
+                    <th className="p-3 whitespace-nowrap">任务状态</th>
+                    <th className="p-3 whitespace-nowrap">当前绑定模型</th>
+                    <th className="p-3 whitespace-nowrap">Failover / 链条</th>
+                    <th className="p-3 whitespace-nowrap">独立 Token 消耗</th>
+                    <th className="p-3 text-right whitespace-nowrap">会话与明细</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {filteredTaskRows.map((r) => {
+                    const key = `${r.node_id}:${r.task_id}`;
+                    return (
+                      <tr key={key} className="hover:bg-subtle/50">
+                        <td className="p-3">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(selectedTaskKeys[key])}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setSelectedTaskKeys((prev) => {
+                                const next = { ...prev };
+                                if (checked) next[key] = { node_id: r.node_id, task_id: r.task_id };
+                                else delete next[key];
+                                return next;
+                              });
+                            }}
+                          />
+                        </td>
+                        <td className="p-3">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-semibold text-brand-fg">{r.node_name}</span>
+                            <span className="font-mono text-ink-muted">#{r.task_id}</span>
+                          </div>
+                          <div className="font-medium text-ink truncate max-w-xs">{r.task_name}</div>
+                        </td>
+                        <td className="p-3 whitespace-nowrap">
+                          <StatusBadge status={r.task_status || 'unknown'} />
+                        </td>
+                        <td className="p-3 font-mono">
+                          <div className="text-ink font-medium">{r.active_profile_name}</div>
+                          <div className="text-[11px] text-ink-muted">{r.active_model}</div>
+                        </td>
+                        <td className="p-3 font-mono text-ink-secondary">
+                          {r.llm_profile_ids.length > 0
+                            ? `专属链 [${r.llm_profile_ids.join('→')}]`
+                            : '节点默认池'}
+                          {r.llm_rotate ? ' · 自动轮转' : ''}
+                          {r.llm_failover_state ? ` (${r.llm_failover_state})` : ''}
+                        </td>
+                        <td className="p-3 font-mono tabular-nums text-ink-secondary whitespace-nowrap">
+                          入 {r.input_tokens.toLocaleString()} / 缓 {r.cache_read_tokens.toLocaleString()} / 出{' '}
+                          {r.output_tokens.toLocaleString()}
+                        </td>
+                        <td className="p-3 text-right whitespace-nowrap">
+                          {onOpenSession && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenSession(r.node_id, r.task_id)}
+                              className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                            >
+                              <MessageSquare className="w-3.5 h-3.5 text-brand-fg" /> 会话与 LLM 详情
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {filteredTaskRows.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="p-12 text-center text-ink-muted">
+                        暂无任务级 LLM 快照（可在右上角同步集群快照或刷新）。
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      ) : hubTab === 'sub2api' ? (
         <div className="space-y-6">
           <Sub2ApiPanel
             nodes={nodes}

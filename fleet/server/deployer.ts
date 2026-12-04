@@ -1736,18 +1736,21 @@ export class FleetOrchestrator {
           });
           if (toUpsert.length > 0) {
             const collectedTs = nowIso();
+            const currentSegNum = Number(mainSessions.current || 0);
             this.db.upsertArchivedActivities(
               toUpsert.map((a) => {
                 const seq = Number(a.seq || 0);
+                const segNum = Number(a.main_seg || 0) || currentSegNum;
+                const segKey = segNum > 0 ? `main:${segNum}` : 'main';
                 return {
                   node_id: node.id,
                   task_id: taskId,
                   seq,
                   node_name: node.name,
-                  session_key: 'main',
+                  session_key: segKey,
                   intent_id: a.intent_id !== undefined && a.intent_id !== null ? String(a.intent_id) : '',
                   worker: String(a.worker || 'mainagent'),
-                  main_seg: Number(a.main_seg || 0),
+                  main_seg: segNum,
                   ts: String(a.ts || ''),
                   kind: String(a.kind || ''),
                   tool: String(a.tool || ''),
@@ -1892,7 +1895,21 @@ export class FleetOrchestrator {
       }
       try {
         let added = 0;
-        added += await pullSession(node, t.task_id, 'main');
+        const mainMeta = await this.artexClient.listMainSessions(node, t.task_id).catch(() => ({
+          sessions: [],
+          current: 0,
+        }));
+        const segSeqs = mainMeta.sessions
+          .map((s) => Number(s.seq || 0))
+          .filter((n) => Number.isInteger(n) && n > 0)
+          .slice(-20);
+        if (segSeqs.length > 0) {
+          for (const segNum of segSeqs) {
+            added += await pullSession(node, t.task_id, `main:${segNum}`);
+          }
+        } else {
+          added += await pullSession(node, t.task_id, 'main');
+        }
         added += await pullSession(node, t.task_id, 'plan');
         if (t.include_workers) {
           const intentsRes = await this.artexClient.listTaskIntents(node, t.task_id, 0, 40).catch(() => ({ items: [] }));
@@ -2039,7 +2056,7 @@ export class FleetOrchestrator {
     );
   }
 
-  private async resolveRemoteLlmProfileIds(
+  async resolveRemoteLlmProfileIds(
     node: NodePublic,
     desiredIds: string[],
     autoSyncMissing: boolean,

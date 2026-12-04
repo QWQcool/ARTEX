@@ -759,6 +759,7 @@ export const App: React.FC = () => {
             <LLMHubPage
               nodes={nodes}
               templates={templates}
+              onOpenSession={openSession}
               onRefresh={refreshAll}
               notify={notify}
             />
@@ -797,6 +798,7 @@ export const App: React.FC = () => {
           {tab === 'sessions' && (
             <AgentSessionsPage
               nodes={nodes}
+              llmTemplates={templates}
               focusTarget={sessionFocus}
               onClearFocusTarget={() => setSessionFocus(null)}
               onEnterNodePanel={(node, nextPath) => void handleEnterNodePanel(node, nextPath)}

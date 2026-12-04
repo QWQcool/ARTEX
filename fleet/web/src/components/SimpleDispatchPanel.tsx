@@ -27,6 +27,7 @@ import type {
   AttachmentScopeParseResult,
   FileBatchDedupSummary,
   FileDispatchBatchRecord,
+  LLMTemplatePublic,
   NodeIdleStatus,
   NodePublic,
   TaskTemplateRecord,
@@ -36,6 +37,7 @@ import type {
 interface SimpleDispatchPanelProps {
   nodes: NodePublic[];
   taskTemplates: TaskTemplateRecord[];
+  llmTemplates?: LLMTemplatePublic[];
   preselectedTemplateId?: string | null;
   onClearPreselectedTemplate?: () => void;
   onOpenSession: (nodeId: string, taskId?: string) => void;
@@ -69,6 +71,7 @@ function extractFirstTargetFromText(text: string): string {
 export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
   nodes,
   taskTemplates,
+  llmTemplates = [],
   preselectedTemplateId,
   onClearPreselectedTemplate,
   onOpenSession,
@@ -84,6 +87,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
   );
 
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
+  const [selectedLlmIds, setSelectedLlmIds] = useState<string[]>([]);
   const [description, setDescription] = useState(DEFAULT_SIMPLE_DESCRIPTION);
   const [goal, setGoal] = useState(DEFAULT_SIMPLE_GOAL);
   const [dedupTargets, setDedupTargets] = useState(true);
@@ -150,6 +154,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
       setSelectedTemplateId(tpl.id);
       setDescription(tpl.description);
       setGoal(tpl.goal);
+      setSelectedLlmIds(Array.isArray(tpl.llm_template_ids) ? tpl.llm_template_ids : []);
     }
     onClearPreselectedTemplate?.();
   }, [preselectedTemplateId, taskTemplates, onClearPreselectedTemplate]);
@@ -330,6 +335,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
               goal_template: goal.trim(),
               scope_mode: 'auto',
               parse_scope_from_file: true,
+              llm_template_ids: selectedLlmIds.length > 0 ? selectedLlmIds : undefined,
               auto_sync_missing_llm: true,
               llm_rotate: true,
               coverage_enabled: true,
@@ -382,6 +388,8 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
           description_template: description.trim() || `对 ${target} 开展授权安全评估`,
           goal_template: goal.replace(/\{file_path\}/g, target).trim(),
           scope_mode: 'auto',
+          llm_template_ids: selectedLlmIds.length > 0 ? selectedLlmIds : undefined,
+          auto_sync_missing_llm: true,
           target_gate_mode: 'auto',
           llm_rotate: true,
         }),
@@ -514,6 +522,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
                   if (tpl) {
                     setDescription(tpl.description);
                     setGoal(tpl.goal);
+                    setSelectedLlmIds(Array.isArray(tpl.llm_template_ids) ? tpl.llm_template_ids : []);
                   }
                 }}
                 className={`${SELECT_CLS} h-7 text-xs w-48`}
@@ -661,6 +670,47 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
             className={`${TEXTAREA_CLS} text-sm leading-relaxed`}
           />
         </div>
+
+        {/* Optional Per-Task LLM Override */}
+        {llmTemplates.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+            <span className="text-ink-muted shrink-0">
+              指定本批任务模型（可选，留空走节点默认）：
+            </span>
+            {llmTemplates.map((lt) => {
+              const idx = selectedLlmIds.indexOf(lt.id);
+              const active = idx >= 0;
+              return (
+                <button
+                  key={lt.id}
+                  type="button"
+                  onClick={() =>
+                    setSelectedLlmIds((prev) =>
+                      prev.includes(lt.id) ? prev.filter((id) => id !== lt.id) : [...prev, lt.id],
+                    )
+                  }
+                  className={`px-2 py-0.5 rounded-md border transition-colors ${
+                    active
+                      ? 'bg-primary text-primary-ink border-primary'
+                      : 'bg-subtle border-line text-ink-secondary hover:border-line-strong'
+                  }`}
+                >
+                  {active && <span className="mr-1 font-mono opacity-80">#{idx + 1}</span>}
+                  {lt.name} ({lt.model})
+                </button>
+              );
+            })}
+            {selectedLlmIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedLlmIds([])}
+                className="text-ink-muted hover:text-ink underline"
+              >
+                清除模型指定
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Submit */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">

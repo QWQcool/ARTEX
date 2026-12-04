@@ -533,6 +533,7 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
         <SimpleDispatchPanel
           nodes={nodes}
           taskTemplates={taskTemplates}
+          llmTemplates={llmTemplates}
           preselectedTemplateId={preselectedTemplateId}
           onClearPreselectedTemplate={onClearPreselectedTemplate}
           onOpenSession={onOpenSession}

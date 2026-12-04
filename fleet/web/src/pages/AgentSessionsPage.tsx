@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -10,18 +11,23 @@ import {
   EyeOff,
   FolderSync,
   KeyRound,
+  Layers,
   Megaphone,
   MessageSquare,
   Paperclip,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
+  Sliders,
   Square,
   Terminal,
+  Trash2,
   X,
 } from 'lucide-react';
 import { apiFetch, apiUploadRawFile, openNodeSessionStream, withTokenQuery } from '../api';
+import { ConfirmModal } from '../components/ConfirmModal';
 import { CopyButton } from '../components/CopyButton';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { StatusBadge } from '../components/StatusBadge';
@@ -32,14 +38,18 @@ import type {
   ArchivedSearchItem,
   BroadcastResultItem,
   ClusterHighlightsResponse,
+  LLMTemplatePublic,
   NodePublic,
   SessionIndexRecord,
   TaskIntentItem,
+  TaskLLMRecordItem,
+  TaskLLMStateResponse,
   TemplateAttachmentRecord,
 } from '../types';
 
 interface AgentSessionsPageProps {
   nodes: NodePublic[];
+  llmTemplates?: LLMTemplatePublic[];
   focusTarget: { nodeId: string; taskId?: string } | null;
   onClearFocusTarget: () => void;
   onEnterNodePanel: (node: NodePublic, nextPath?: string) => void;
@@ -47,6 +57,7 @@ interface AgentSessionsPageProps {
 }
 
 type HubTab = 'chat' | 'highlights' | 'credentials' | 'archive';
+type TaskViewTab = 'chat' | 'llm_records' | 'llm_config' | 'task_intel';
 
 type SessionChannel =
   | { kind: 'main'; seg?: number }
@@ -70,8 +81,23 @@ function maskSecretValue(val: string): string {
   return `${val.slice(0, 6)}••••••${val.slice(-4)}`;
 }
 
+function prettyMaybeJson(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.stringify(JSON.parse(trimmed), null, 2);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
 export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   nodes,
+  llmTemplates = [],
   focusTarget,
   onClearFocusTarget,
   onEnterNodePanel,
@@ -96,13 +122,25 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     Record<string, { nodeId: string; taskId: string; label: string }>
   >({});
 
-  // Selected active task on the right conversation pane
+  // Selected active task on the right conversation pane + isolated view tab
   const [activeTask, setActiveTask] = useState<{
     nodeId: string;
     taskId: string;
     taskName?: string;
   } | null>(null);
+  const [taskViewTab, setTaskViewTab] = useState<TaskViewTab>('chat');
+  const activeTaskKey = activeTask ? `${activeTask.nodeId}:${activeTask.taskId}` : '';
 
+  // Monotonic request epochs prevent stale async responses from leaking across tasks
+  const activeTaskKeyRef = useRef('');
+  activeTaskKeyRef.current = activeTaskKey;
+  const dirReqRef = useRef(0);
+  const histReqRef = useRef(0);
+  const llmReqRef = useRef(0);
+  const llmRecReqRef = useRef(0);
+  const taskIntelReqRef = useRef(0);
+
+  // Per-task directory + conversation stream state
   const [dirLoading, setDirLoading] = useState(false);
   const [dirError, setDirError] = useState('');
   const [mainSegments, setMainSegments] = useState<Array<{ seq: number; created_at: string }>>([]);
@@ -114,6 +152,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [liveStreamEnabled, setLiveStreamEnabled] = useState(true);
   const [activities, setActivities] = useState<AgentActivityItem[]>([]);
   const [histLoading, setHistLoading] = useState(false);
+  const [histReady, setHistReady] = useState(false);
   const [histSource, setHistSource] = useState<'live' | 'archive'>('live');
   const [earliestCursor, setEarliestCursor] = useState(0);
   const [snapshotCursor, setSnapshotCursor] = useState(0);
@@ -123,9 +162,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   >({});
   const streamEndRef = useRef<HTMLDivElement>(null);
 
-  // Unified Bottom Composer state (Single-chat mode vs Multi-target Broadcast mode)
-  const [chatText, setChatText] = useState('');
-  const [chatAttachments, setChatAttachments] = useState<Array<{ name: string; path: string; size: number }>>([]);
+  // Per-task isolated drafts (switching tasks never carries unsent text/attachments to another task!)
+  const [draftTextByTask, setDraftTextByTask] = useState<Record<string, string>>({});
+  const [draftAttsByTask, setDraftAttsByTask] = useState<
+    Record<string, Array<{ name: string; path: string; size: number }>>
+  >({});
+  const [broadcastText, setBroadcastText] = useState('');
   const [broadcastAttachments, setBroadcastAttachments] = useState<TemplateAttachmentRecord[]>([]);
   const [uploadingChat, setUploadingChat] = useState(false);
   const [sendingChat, setSendingChat] = useState(false);
@@ -135,12 +177,50 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const broadcastFileRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
 
+  // Per-task isolated LLM config & raw LLM call records
+  const [taskLlm, setTaskLlm] = useState<TaskLLMStateResponse | null>(null);
+  const [taskLlmLoading, setTaskLlmLoading] = useState(false);
+  const [taskLlmError, setTaskLlmError] = useState('');
+  const [editProfileIds, setEditProfileIds] = useState<number[]>([]);
+  const [editActiveProfileId, setEditActiveProfileId] = useState<number>(0);
+  const [editRotate, setEditRotate] = useState(true);
+  const [selectedFleetTplIds, setSelectedFleetTplIds] = useState<string[]>([]);
+  const [savingTaskLlm, setSavingTaskLlm] = useState(false);
+
+  const [llmRecords, setLlmRecords] = useState<TaskLLMRecordItem[]>([]);
+  const [llmRecordsTotal, setLlmRecordsTotal] = useState(0);
+  const [llmRecLoading, setLlmRecLoading] = useState(false);
+  const [llmRecError, setLlmRecError] = useState('');
+  const [llmRecSessionFilter, setLlmRecSessionFilter] = useState('');
+  const [llmRecModelFilter, setLlmRecModelFilter] = useState('');
+  const [llmRecPage, setLlmRecPage] = useState(0);
+  const [expandedLlmRecords, setExpandedLlmRecords] = useState<
+    Record<number, { open: boolean; loading?: boolean; detail?: TaskLLMRecordItem; error?: string }>
+  >({});
+  const [clearLlmRecConfirmOpen, setClearLlmRecConfirmOpen] = useState(false);
+  const [clearingLlmRecs, setClearingLlmRecs] = useState(false);
+
+  // Per-task isolated intel (outcomes + credentials)
+  const [taskIntel, setTaskIntel] = useState<ClusterHighlightsResponse | null>(null);
+  const [taskIntelLoading, setTaskIntelLoading] = useState(false);
+
   // Archive Search
   const [archiveQuery, setArchiveQuery] = useState('');
+  const [onlyActiveTaskArchive, setOnlyActiveTaskArchive] = useState(false);
   const [archiveResults, setArchiveResults] = useState<ArchivedSearchItem[]>([]);
   const [searchingArchive, setSearchingArchive] = useState(false);
 
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const chatText = activeTaskKey ? draftTextByTask[activeTaskKey] || '' : '';
+  const chatAttachments = useMemo(
+    () => (activeTaskKey ? draftAttsByTask[activeTaskKey] || [] : []),
+    [activeTaskKey, draftAttsByTask],
+  );
+
+  const setActiveChatText = (value: string) => {
+    if (!activeTaskKey) return;
+    setDraftTextByTask((prev) => ({ ...prev, [activeTaskKey]: value }));
+  };
 
   const loadHubData = useCallback(async () => {
     try {
@@ -160,12 +240,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     void loadHubData();
   }, [loadHubData]);
 
-  // Apply external drill-down focus target
   useEffect(() => {
     if (!focusTarget) return;
     setNodeFilter(focusTarget.taskId ? '' : focusTarget.nodeId);
     if (focusTarget.taskId) {
       setActiveTask({ nodeId: focusTarget.nodeId, taskId: focusTarget.taskId });
+      setTaskViewTab('chat');
     }
     setTab('chat');
     onClearFocusTarget();
@@ -186,7 +266,19 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     });
   }, [sessionsIndex, nodeFilter, statusFilter, search]);
 
-  // Auto-open the first task into the right pane if nothing is selected yet
+  const groupedByNode = useMemo(() => {
+    const map = new Map<string, { nodeId: string; nodeName: string; items: SessionIndexRecord[] }>();
+    for (const s of filteredSessions) {
+      let grp = map.get(s.node_id);
+      if (!grp) {
+        grp = { nodeId: s.node_id, nodeName: s.node_name || s.node_id, items: [] };
+        map.set(s.node_id, grp);
+      }
+      grp.items.push(s);
+    }
+    return Array.from(map.values());
+  }, [filteredSessions]);
+
   useEffect(() => {
     if (!activeTask && filteredSessions.length > 0) {
       const first = filteredSessions[0];
@@ -216,8 +308,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   };
 
-  // Load session directory when activeTask changes
   const loadDirectory = useCallback(async (nodeId: string, taskId: string) => {
+    const reqId = ++dirReqRef.current;
+    const expectedKey = `${nodeId}:${taskId}`;
     setDirLoading(true);
     setDirError('');
     try {
@@ -227,36 +320,164 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         intents: TaskIntentItem[];
         chat_running: boolean;
       }>(`/api/nodes/${encodeURIComponent(nodeId)}/tasks/${encodeURIComponent(taskId)}/sessions`);
+      if (dirReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
       setMainSegments(res.main_sessions || []);
-      setCurrentMainSeg(res.current_main_seg || 0);
+      const curSeg = Number(res.current_main_seg || 0);
+      setCurrentMainSeg(curSeg);
       setIntents(res.intents || []);
       setChatRunning(Boolean(res.chat_running));
+      if (curSeg > 0) {
+        setActiveSession((prev) =>
+          prev.kind === 'main' && prev.seg === undefined ? { kind: 'main', seg: curSeg } : prev,
+        );
+      }
     } catch (err) {
+      if (dirReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
       setDirError(err instanceof Error ? err.message : String(err));
       setMainSegments([]);
       setIntents([]);
     } finally {
-      setDirLoading(false);
+      if (dirReqRef.current === reqId && activeTaskKeyRef.current === expectedKey) {
+        setDirLoading(false);
+      }
     }
   }, []);
 
+  const loadTaskLlm = useCallback(async (nodeId: string, taskId: string) => {
+    const reqId = ++llmReqRef.current;
+    const expectedKey = `${nodeId}:${taskId}`;
+    setTaskLlmLoading(true);
+    setTaskLlmError('');
+    try {
+      const res = await apiFetch<TaskLLMStateResponse>(
+        `/api/nodes/${encodeURIComponent(nodeId)}/tasks/${encodeURIComponent(taskId)}/llm`,
+      );
+      if (llmReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+      setTaskLlm(res);
+      setEditProfileIds(res.llm_profile_ids || []);
+      setEditActiveProfileId(res.active_llm_profile_id || 0);
+      setEditRotate(res.llm_rotate);
+    } catch (err) {
+      if (llmReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+      setTaskLlmError(err instanceof Error ? err.message : String(err));
+      setTaskLlm(null);
+    } finally {
+      if (llmReqRef.current === reqId && activeTaskKeyRef.current === expectedKey) {
+        setTaskLlmLoading(false);
+      }
+    }
+  }, []);
+
+  const loadLlmRecords = useCallback(
+    async (
+      nodeId: string,
+      taskId: string,
+      opts?: { session?: string; model?: string; page?: number },
+    ) => {
+      const reqId = ++llmRecReqRef.current;
+      const expectedKey = `${nodeId}:${taskId}`;
+      const s = opts?.session !== undefined ? opts.session : llmRecSessionFilter;
+      const m = opts?.model !== undefined ? opts.model : llmRecModelFilter;
+      const p = opts?.page !== undefined ? opts.page : llmRecPage;
+      setLlmRecLoading(true);
+      setLlmRecError('');
+      try {
+        const qs = new URLSearchParams({ page: String(p), size: '30' });
+        if (s.trim()) qs.set('session', s.trim());
+        if (m.trim()) qs.set('model', m.trim());
+        const res = await apiFetch<{ records: TaskLLMRecordItem[]; total: number }>(
+          `/api/nodes/${encodeURIComponent(nodeId)}/tasks/${encodeURIComponent(taskId)}/llm-records?${qs.toString()}`,
+        );
+        if (llmRecReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+        setLlmRecords(res.records || []);
+        setLlmRecordsTotal(res.total || 0);
+      } catch (err) {
+        if (llmRecReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+        setLlmRecError(err instanceof Error ? err.message : String(err));
+        setLlmRecords([]);
+        setLlmRecordsTotal(0);
+      } finally {
+        if (llmRecReqRef.current === reqId && activeTaskKeyRef.current === expectedKey) {
+          setLlmRecLoading(false);
+        }
+      }
+    },
+    [llmRecSessionFilter, llmRecModelFilter, llmRecPage],
+  );
+
+  const loadTaskIntel = useCallback(async (nodeId: string, taskId: string) => {
+    const reqId = ++taskIntelReqRef.current;
+    const expectedKey = `${nodeId}:${taskId}`;
+    setTaskIntelLoading(true);
+    try {
+      const res = await apiFetch<ClusterHighlightsResponse>(
+        `/api/sessions/highlights?node_id=${encodeURIComponent(nodeId)}&task_id=${encodeURIComponent(taskId)}`,
+      );
+      if (taskIntelReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+      setTaskIntel(res);
+    } catch {
+      if (taskIntelReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+      setTaskIntel(null);
+    } finally {
+      if (taskIntelReqRef.current === reqId && activeTaskKeyRef.current === expectedKey) {
+        setTaskIntelLoading(false);
+      }
+    }
+  }, []);
+
+  // Immediately wipe transient view state & cursors when switching tasks so tasks NEVER cross-contaminate
   useEffect(() => {
     if (!activeTask) return;
     setActiveSession({ kind: 'main' });
+    setActivities([]);
+    setMainSegments([]);
+    setCurrentMainSeg(0);
+    setIntents([]);
+    setChatRunning(false);
+    setDirError('');
+    setSnapshotCursor(0);
+    setEarliestCursor(0);
+    setHasMore(false);
+    setHistReady(false);
     setExpandedTools({});
-    setChatAttachments([]);
+
+    setTaskLlm(null);
+    setTaskLlmError('');
+    setEditProfileIds([]);
+    setEditActiveProfileId(0);
+    setSelectedFleetTplIds([]);
+    setLlmRecords([]);
+    setLlmRecordsTotal(0);
+    setLlmRecError('');
+    setLlmRecSessionFilter('');
+    setLlmRecModelFilter('');
+    setLlmRecPage(0);
+    setExpandedLlmRecords({});
+    setTaskIntel(null);
+
     void loadDirectory(activeTask.nodeId, activeTask.taskId);
-  }, [activeTask, loadDirectory]);
+    void loadTaskLlm(activeTask.nodeId, activeTask.taskId);
+  }, [activeTask, loadDirectory, loadTaskLlm]);
 
   const sessionQueryKey = useMemo(() => {
     if (activeSession.kind === 'plan') return 'plan';
+    if (activeSession.kind === 'audit') return 'audit';
     if (activeSession.kind === 'intent') return `intent:${activeSession.intentId}`;
+    if (activeSession.seg && activeSession.seg > 0) return `main:${activeSession.seg}`;
     return 'main';
   }, [activeSession]);
 
   const loadHistory = useCallback(
     async (before = 0, appendOlder = false) => {
       if (!activeTask) return;
+      const reqId = ++histReqRef.current;
+      const expectedKey = `${activeTask.nodeId}:${activeTask.taskId}`;
+      if (!appendOlder) {
+        setHistReady(false);
+        setActivities([]);
+        setSnapshotCursor(0);
+        setEarliestCursor(0);
+      }
       setHistLoading(true);
       try {
         const qs = new URLSearchParams({
@@ -274,12 +495,14 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         }>(
           `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/sessions/history?${qs.toString()}`,
         );
+        if (histReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
         setHistSource(res.source);
         setHasMore(Boolean(res.has_more));
         setEarliestCursor(res.earliest_cursor || 0);
         if (!appendOlder) {
           setSnapshotCursor(res.snapshot_cursor || 0);
           setActivities(res.items || []);
+          setHistReady(true);
           window.setTimeout(() => streamEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
         } else {
           setActivities((prev) => {
@@ -289,33 +512,85 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           });
         }
       } catch (err) {
-        if (!appendOlder) setActivities([]);
+        if (histReqRef.current !== reqId || activeTaskKeyRef.current !== expectedKey) return;
+        if (!appendOlder) {
+          setActivities([]);
+          setHistReady(true);
+        }
         notify('error', err instanceof Error ? err.message : String(err));
       } finally {
-        setHistLoading(false);
+        if (histReqRef.current === reqId && activeTaskKeyRef.current === expectedKey) {
+          setHistLoading(false);
+        }
       }
     },
     [activeTask, sessionQueryKey, dataSource, notify],
   );
 
   useEffect(() => {
-    if (!activeTask) return;
+    if (!activeTask || taskViewTab !== 'chat') return;
     void loadHistory(0, false);
-  }, [activeTask, sessionQueryKey, dataSource, loadHistory]);
+  }, [activeTask, taskViewTab, sessionQueryKey, dataSource, loadHistory]);
 
   useEffect(() => {
-    if (!activeTask || !liveStreamEnabled || histSource !== 'live') return;
+    if (!activeTask) return;
+    if (taskViewTab === 'llm_records') {
+      void loadLlmRecords(activeTask.nodeId, activeTask.taskId);
+    } else if (taskViewTab === 'task_intel') {
+      void loadTaskIntel(activeTask.nodeId, activeTask.taskId);
+    }
+  }, [activeTask, taskViewTab, loadLlmRecords, loadTaskIntel]);
+
+  // Strict per-task + per-channel + per-main-segment SSE stream
+  useEffect(() => {
+    if (
+      !activeTask ||
+      taskViewTab !== 'chat' ||
+      !liveStreamEnabled ||
+      histSource !== 'live' ||
+      !histReady ||
+      histLoading
+    ) {
+      return;
+    }
+    const streamTaskKey = `${activeTask.nodeId}:${activeTask.taskId}`;
+    const effectiveSeg = activeSession.kind === 'main' ? (activeSession.seg ?? currentMainSeg) : 0;
+
     return openNodeSessionStream(activeTask.nodeId, activeTask.taskId, snapshotCursor, (incoming) => {
-      const targetKey =
-        incoming.intent_id !== undefined && incoming.intent_id !== null && String(incoming.intent_id) !== ''
-          ? `intent:${incoming.intent_id}`
-          : incoming.worker === 'planner'
-            ? 'plan'
-            : 'main';
-      if (targetKey !== sessionQueryKey) return;
+      if (activeTaskKeyRef.current !== streamTaskKey) return;
+
+      if (activeSession.kind === 'audit') {
+        if (!['llm_switch', 'llm_failover', 'intercept_request'].includes(incoming.kind)) return;
+      } else if (activeSession.kind === 'intent') {
+        if (String(incoming.intent_id ?? '') !== String(activeSession.intentId)) return;
+      } else if (activeSession.kind === 'plan') {
+        if (incoming.intent_id !== undefined && incoming.intent_id !== null && String(incoming.intent_id) !== '') {
+          return;
+        }
+        if (incoming.worker !== 'planner') return;
+      } else {
+        if (incoming.intent_id !== undefined && incoming.intent_id !== null && String(incoming.intent_id) !== '') {
+          return;
+        }
+        if (incoming.worker === 'planner') return;
+        if (effectiveSeg > 0 && incoming.main_seg && Number(incoming.main_seg) !== effectiveSeg) {
+          return;
+        }
+      }
+
       setActivities((prev) => (prev.some((a) => a.seq === incoming.seq) ? prev : [...prev, incoming]));
     });
-  }, [activeTask, liveStreamEnabled, histSource, snapshotCursor, sessionQueryKey]);
+  }, [
+    activeTask,
+    taskViewTab,
+    liveStreamEnabled,
+    histSource,
+    histReady,
+    histLoading,
+    snapshotCursor,
+    activeSession,
+    currentMainSeg,
+  ]);
 
   const toggleToolDetail = async (act: AgentActivityItem) => {
     const cur = expandedTools[act.seq];
@@ -330,19 +605,119 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       }));
       return;
     }
+    const reqTaskKey = `${activeTask.nodeId}:${activeTask.taskId}`;
     setExpandedTools((prev) => ({ ...prev, [act.seq]: { open: true, loading: true } }));
     try {
       const res = await apiFetch<{ detail: string }>(
         `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/activity/${act.seq}`,
       );
+      if (activeTaskKeyRef.current !== reqTaskKey) return;
       setExpandedTools((prev) => ({ ...prev, [act.seq]: { open: true, detail: res.detail || '(无详情)' } }));
     } catch {
+      if (activeTaskKeyRef.current !== reqTaskKey) return;
       setExpandedTools((prev) => ({ ...prev, [act.seq]: { open: true, detail: '(详情加载失败)' } }));
+    }
+  };
+
+  const toggleLlmRecordDetail = async (rec: TaskLLMRecordItem) => {
+    const cur = expandedLlmRecords[rec.id];
+    if (cur?.open) {
+      setExpandedLlmRecords((prev) => ({ ...prev, [rec.id]: { ...cur, open: false } }));
+      return;
+    }
+    if (cur?.detail || !activeTask) {
+      setExpandedLlmRecords((prev) => ({ ...prev, [rec.id]: { open: true, detail: cur?.detail ?? rec } }));
+      return;
+    }
+    const reqTaskKey = `${activeTask.nodeId}:${activeTask.taskId}`;
+    setExpandedLlmRecords((prev) => ({ ...prev, [rec.id]: { open: true, loading: true } }));
+    try {
+      const res = await apiFetch<{ record: TaskLLMRecordItem }>(
+        `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/llm-records/${rec.id}`,
+      );
+      if (activeTaskKeyRef.current !== reqTaskKey) return;
+      setExpandedLlmRecords((prev) => ({ ...prev, [rec.id]: { open: true, detail: res.record } }));
+    } catch (err) {
+      if (activeTaskKeyRef.current !== reqTaskKey) return;
+      setExpandedLlmRecords((prev) => ({
+        ...prev,
+        [rec.id]: { open: true, error: err instanceof Error ? err.message : String(err) },
+      }));
+    }
+  };
+
+  const handleSaveTaskLlm = async (opts: { resetDefault?: boolean; useFleetTemplates?: boolean } = {}) => {
+    if (!activeTask) return;
+    const reqKey = `${activeTask.nodeId}:${activeTask.taskId}`;
+    const targetTaskId = activeTask.taskId;
+    setSavingTaskLlm(true);
+    try {
+      const body: Record<string, unknown> = opts.resetDefault
+        ? { llm_profile_ids: [], llm_rotate: editRotate }
+        : opts.useFleetTemplates
+          ? {
+              llm_template_ids: selectedFleetTplIds,
+              llm_rotate: editRotate,
+              auto_sync_missing_llm: true,
+            }
+          : {
+              llm_profile_ids: editProfileIds,
+              active_llm_profile_id: editActiveProfileId > 0 ? editActiveProfileId : undefined,
+              llm_rotate: editRotate,
+            };
+      const updated = await apiFetch<TaskLLMStateResponse>(
+        `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(targetTaskId)}/llm`,
+        { method: 'PUT', body: JSON.stringify(body) },
+      );
+      if (activeTaskKeyRef.current !== reqKey) return;
+      setTaskLlm(updated);
+      setEditProfileIds(updated.llm_profile_ids || []);
+      setEditActiveProfileId(updated.active_llm_profile_id || 0);
+      setEditRotate(updated.llm_rotate);
+      if (opts.useFleetTemplates) setSelectedFleetTplIds([]);
+      notify(
+        'success',
+        opts.resetDefault
+          ? `任务 #${targetTaskId} 已恢复使用节点默认 LLM 池`
+          : `已更新任务 #${targetTaskId} 独立 LLM 模型配置`,
+      );
+    } catch (err) {
+      if (activeTaskKeyRef.current === reqKey) {
+        notify('error', err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setSavingTaskLlm(false);
+    }
+  };
+
+  const handleClearTaskLlmRecords = async () => {
+    if (!activeTask) return;
+    const reqKey = `${activeTask.nodeId}:${activeTask.taskId}`;
+    const targetTaskId = activeTask.taskId;
+    setClearingLlmRecs(true);
+    try {
+      const res = await apiFetch<{ deleted: number }>(
+        `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(targetTaskId)}/llm-records`,
+        { method: 'DELETE' },
+      );
+      if (activeTaskKeyRef.current !== reqKey) return;
+      setClearLlmRecConfirmOpen(false);
+      setLlmRecords([]);
+      setLlmRecordsTotal(0);
+      setExpandedLlmRecords({});
+      notify('success', `已清空任务 #${targetTaskId} 的 ${res.deleted} 条 LLM 会话记录`);
+    } catch (err) {
+      if (activeTaskKeyRef.current === reqKey) {
+        notify('error', err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setClearingLlmRecs(false);
     }
   };
 
   const handleUploadChatFiles = async (files: FileList | null) => {
     if (!files || files.length === 0 || !activeTask) return;
+    const key = `${activeTask.nodeId}:${activeTask.taskId}`;
     setUploadingChat(true);
     try {
       const added: Array<{ name: string; path: string; size: number }> = [];
@@ -353,7 +728,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         );
         added.push(...(res.attachments || []));
       }
-      setChatAttachments((prev) => [...prev, ...added]);
+      setDraftAttsByTask((prev) => ({
+        ...prev,
+        [key]: [...(prev[key] || []), ...added],
+      }));
       notify('success', `已上传 ${added.length} 个附件`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
@@ -387,9 +765,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
   const handleSendSingleChat = async () => {
     if (!activeTask || (!chatText.trim() && chatAttachments.length === 0)) return;
+    const sendKey = `${activeTask.nodeId}:${activeTask.taskId}`;
     setSendingChat(true);
     try {
-      const seg = activeSession.kind === 'main' ? activeSession.seg : undefined;
+      const seg = activeSession.kind === 'main' ? (activeSession.seg ?? (currentMainSeg || undefined)) : undefined;
       await apiFetch(
         `/api/nodes/${encodeURIComponent(activeTask.nodeId)}/tasks/${encodeURIComponent(activeTask.taskId)}/chat`,
         {
@@ -397,9 +776,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           body: JSON.stringify({ message: chatText.trim(), attachments: chatAttachments, seg }),
         },
       );
-      setChatText('');
-      setChatAttachments([]);
-      void loadHistory(0, false);
+      setDraftTextByTask((prev) => ({ ...prev, [sendKey]: '' }));
+      setDraftAttsByTask((prev) => ({ ...prev, [sendKey]: [] }));
+      if (activeTaskKeyRef.current === sendKey) {
+        void loadHistory(0, false);
+      }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -411,7 +792,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
   const handleSendBroadcast = async () => {
     if (checkedList.length === 0) return;
-    if (!chatText.trim() && broadcastAttachments.length === 0) {
+    if (!broadcastText.trim() && broadcastAttachments.length === 0) {
       notify('error', '请输入群发指令或添加附件');
       return;
     }
@@ -422,12 +803,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         method: 'POST',
         body: JSON.stringify({
           targets: checkedList.map((t) => ({ node_id: t.nodeId, task_id: t.taskId })),
-          message: chatText.trim(),
+          message: broadcastText.trim(),
           attachment_ids: broadcastAttachments.map((a) => a.id),
         }),
       });
       setBroadcastResults(res.results || []);
-      setChatText('');
+      setBroadcastText('');
       setBroadcastAttachments([]);
       const okCount = (res.results || []).filter((r) => r.ok).length;
       notify('success', `群发完成：${okCount}/${res.results.length} 个主 Agent 已接收指令`);
@@ -465,7 +846,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       );
       notify('success', `已新建主 Agent 会话段 #${out.seq}`);
       await loadDirectory(activeTask.nodeId, activeTask.taskId);
-      setActiveSession({ kind: 'main', seg: out.current });
+      setActiveSession({ kind: 'main', seg: out.current || out.seq });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     }
@@ -493,7 +874,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   };
 
-  // Prepares inline multi-target broadcast in the unified bottom composer (no modal!)
   const prepareSummaryBroadcast = () => {
     const existingChecked = Object.values(checkedTargets);
     if (existingChecked.length === 0) {
@@ -518,16 +898,23 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       setCheckedTargets(next);
     }
     setTab('chat');
-    setChatText(DEFAULT_REPORT_PROMPT);
+    setTaskViewTab('chat');
+    setBroadcastText(DEFAULT_REPORT_PROMPT);
     window.setTimeout(() => composerRef.current?.focus(), 60);
   };
 
-  const handleArchiveSearch = async () => {
+  const handleArchiveSearch = async (overrideOnlyActive?: boolean) => {
+    const scopeOnlyActive = overrideOnlyActive !== undefined ? overrideOnlyActive : onlyActiveTaskArchive;
     setSearchingArchive(true);
     try {
       const qs = new URLSearchParams();
       if (archiveQuery.trim()) qs.set('q', archiveQuery.trim());
-      if (nodeFilter) qs.set('node_id', nodeFilter);
+      if (scopeOnlyActive && activeTask) {
+        qs.set('node_id', activeTask.nodeId);
+        qs.set('task_id', activeTask.taskId);
+      } else if (nodeFilter) {
+        qs.set('node_id', nodeFilter);
+      }
       const res = await apiFetch<{ items: ArchivedSearchItem[] }>(`/api/sessions/archive/search?${qs.toString()}`);
       setArchiveResults(res.items || []);
     } catch (err) {
@@ -574,16 +961,18 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     });
   }, [intel?.credentials, search]);
 
+  const effectiveMainSeg = activeSession.kind === 'main' ? (activeSession.seg ?? currentMainSeg) : 0;
+
   const visibleActivities = useMemo(() => {
     let list = activities.filter((a) => a.kind !== 'usage');
-    if (activeSession.kind === 'main' && activeSession.seg !== undefined && mainSegments.length > 1) {
-      list = list.filter((a) => a.main_seg === undefined || a.main_seg === activeSession.seg);
+    if (activeSession.kind === 'main' && effectiveMainSeg > 0 && mainSegments.length > 1) {
+      list = list.filter((a) => a.main_seg === undefined || a.main_seg === 0 || a.main_seg === effectiveMainSeg);
     }
     if (activeSession.kind === 'audit') {
       list = list.filter((a) => ['llm_switch', 'llm_failover', 'intercept_request'].includes(a.kind));
     }
     return list;
-  }, [activities, activeSession, mainSegments.length]);
+  }, [activities, activeSession.kind, effectiveMainSeg, mainSegments.length]);
 
   const activeIndex = useMemo(
     () =>
@@ -597,6 +986,18 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     ? activeIndex?.node_name || nodeMap.get(activeTask.nodeId)?.name || activeTask.nodeId
     : '';
 
+  const activeModelSummary = useMemo(() => {
+    if (!taskLlm) return '';
+    const byId = new Map(taskLlm.available_profiles.map((p) => [p.id, p]));
+    const hit =
+      (taskLlm.active_llm_profile_id ? byId.get(taskLlm.active_llm_profile_id) : undefined) ||
+      (taskLlm.llm_profile_ids[0] ? byId.get(taskLlm.llm_profile_ids[0]) : undefined) ||
+      taskLlm.available_profiles.find((p) => p.is_default);
+    if (hit) return `${hit.name} (${hit.model})`;
+    if (taskLlm.llm_profile_ids.length > 0) return `专属链 [${taskLlm.llm_profile_ids.join('→')}]`;
+    return '节点默认 LLM 池';
+  }, [taskLlm]);
+
   const broadcastMode = checkedList.length > 0;
 
   return (
@@ -604,7 +1005,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       {/* Top Header & Global Cluster Actions */}
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="text-base font-semibold text-ink">Agent 会话与群发工作台</h2>
+          <h2 className="text-base font-semibold text-ink">Agent 会话、LLM 调用与群发工作台（按任务严格隔离）</h2>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
@@ -633,9 +1034,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       <div className="bg-surface border border-line rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
           {[
-            { id: 'chat' as HubTab, label: 'Agent 会话台', count: sessionsIndex.length },
-            { id: 'highlights' as HubTab, label: '重要战果聚合', count: intel?.highlights.length ?? 0 },
-            { id: 'credentials' as HubTab, label: '凭据与 Key 池', count: intel?.credentials.length ?? 0 },
+            { id: 'chat' as HubTab, label: '单任务工作台 & 群发', count: sessionsIndex.length },
+            { id: 'highlights' as HubTab, label: '全集群战果汇总', count: intel?.highlights.length ?? 0 },
+            { id: 'credentials' as HubTab, label: '全集群凭据池', count: intel?.credentials.length ?? 0 },
             { id: 'archive' as HubTab, label: '归档全文检索' },
           ].map((t) => (
             <button
@@ -693,10 +1094,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         </div>
       </div>
 
-      {/* Tab 1 (Default): Native-Style Dual-Pane Agent Chat & Broadcast Workbench */}
+      {/* Tab 1 (Default): Node -> Task Grouped Workbench */}
       {tab === 'chat' && (
-        <div className="bg-surface border border-line rounded-xl overflow-hidden grid grid-cols-1 lg:grid-cols-12 lg:h-[calc(100vh-235px)] lg:min-h-[560px]">
-          {/* Left Pane: Task List + Multi-Select Checkboxes */}
+        <div className="bg-surface border border-line rounded-xl overflow-hidden grid grid-cols-1 lg:grid-cols-12 lg:h-[calc(100vh-235px)] lg:min-h-[580px]">
+          {/* Left Pane: Node -> Task Directory */}
           <div className="lg:col-span-4 xl:col-span-3 border-b lg:border-b-0 lg:border-r border-line flex flex-col min-h-0">
             <div className="p-2.5 border-b border-line bg-subtle/40 space-y-2 shrink-0 text-xs">
               <div className="flex items-center justify-between gap-2">
@@ -744,7 +1145,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     已勾选 {checkedList.length} 个任务
                   </span>
                   <div className="flex items-center gap-1.5">
-                    <label className="inline-flex items-center gap-1 text-[11px] text-ink-muted cursor-pointer" title="归档含 Workers">
+                    <label
+                      className="inline-flex items-center gap-1 text-[11px] text-ink-muted cursor-pointer"
+                      title="归档含 Workers"
+                    >
                       <input
                         type="checkbox"
                         checked={includeWorkersOnArchive}
@@ -777,7 +1181,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
             </div>
 
             <div className="flex-1 overflow-y-auto divide-y divide-line max-h-72 lg:max-h-none">
-              {filteredSessions.length === 0 ? (
+              {groupedByNode.length === 0 ? (
                 <div className="py-14 px-4 text-center text-xs text-ink-muted space-y-2">
                   <div>暂无任务会话记录</div>
                   <button
@@ -790,65 +1194,126 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                   </button>
                 </div>
               ) : (
-                filteredSessions.map((s) => {
-                  const key = `${s.node_id}:${s.task_id}`;
-                  const isActive = activeTask?.nodeId === s.node_id && activeTask?.taskId === s.task_id;
-                  const isChecked = Boolean(checkedTargets[key]);
+                groupedByNode.map((group) => {
+                  const allNodeChecked = group.items.every((s) =>
+                    Boolean(checkedTargets[`${s.node_id}:${s.task_id}`]),
+                  );
                   return (
-                    <div
-                      key={key}
-                      onClick={() =>
-                        setActiveTask({ nodeId: s.node_id, taskId: s.task_id, taskName: s.task_name })
-                      }
-                      className={`p-3 cursor-pointer transition-colors flex items-start gap-2.5 text-xs ${
-                        isActive
-                          ? 'bg-brand-soft/60 border-l-2 border-l-brand'
-                          : 'hover:bg-subtle/60 border-l-2 border-l-transparent'
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        className="mt-1 shrink-0 cursor-pointer"
-                        checked={isChecked}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => {
-                          const checked = e.target.checked;
-                          setCheckedTargets((prev) => {
-                            const next = { ...prev };
-                            if (checked) {
-                              next[key] = {
-                                nodeId: s.node_id,
-                                taskId: s.task_id,
-                                label: `${s.node_name} #${s.task_id}`,
-                              };
-                            } else {
-                              delete next[key];
-                            }
-                            return next;
-                          });
-                        }}
-                      />
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center justify-between gap-1.5">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="font-semibold text-brand-fg truncate">{s.node_name}</span>
-                            <span className="font-mono text-ink-muted shrink-0">#{s.task_id}</span>
-                          </div>
-                          <StatusBadge status={s.task_status || 'unknown'} />
-                        </div>
-                        <div className="font-medium text-ink truncate">{s.task_name || `Task #${s.task_id}`}</div>
-                        <div className="flex flex-wrap items-center gap-x-2 text-[11px] font-mono text-ink-muted tabular-nums">
-                          <span>入 {fmtTokens(s.input_tokens)}</span>
-                          <span>缓 {fmtTokens(s.cache_read_tokens)}</span>
-                          <span>出 {fmtTokens(s.output_tokens)}</span>
-                          <span>W {s.active_worker_count}/{s.worker_count}</span>
-                          {s.archived_count > 0 && (
-                            <span className="text-emerald-600 dark:text-emerald-400">归档 {s.archived_count}</span>
-                          )}
-                        </div>
-                        {s.last_activity_summary && (
-                          <div className="text-[11px] text-ink-muted truncate">{s.last_activity_summary}</div>
-                        )}
+                    <div key={group.nodeId}>
+                      {/* Node Section Header */}
+                      <div className="px-3 py-1.5 bg-subtle/60 border-b border-line/70 flex items-center justify-between text-[11px]">
+                        <label className="inline-flex items-center gap-1.5 font-semibold text-brand-fg cursor-pointer min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={allNodeChecked}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setCheckedTargets((prev) => {
+                                const next = { ...prev };
+                                for (const s of group.items) {
+                                  const k = `${s.node_id}:${s.task_id}`;
+                                  if (checked) {
+                                    next[k] = {
+                                      nodeId: s.node_id,
+                                      taskId: s.task_id,
+                                      label: `${s.node_name} #${s.task_id}`,
+                                    };
+                                  } else {
+                                    delete next[k];
+                                  }
+                                }
+                                return next;
+                              });
+                            }}
+                          />
+                          <span className="truncate">{group.nodeName}</span>
+                        </label>
+                        <span className="font-mono text-ink-muted shrink-0">{group.items.length} 任务</span>
+                      </div>
+
+                      <div className="divide-y divide-line/60">
+                        {group.items.map((s) => {
+                          const key = `${s.node_id}:${s.task_id}`;
+                          const isActive =
+                            activeTask?.nodeId === s.node_id && activeTask?.taskId === s.task_id;
+                          const isChecked = Boolean(checkedTargets[key]);
+                          const hasDraft = Boolean((draftTextByTask[key] || '').trim());
+                          return (
+                            <div
+                              key={key}
+                              onClick={() =>
+                                setActiveTask({
+                                  nodeId: s.node_id,
+                                  taskId: s.task_id,
+                                  taskName: s.task_name,
+                                })
+                              }
+                              className={`p-3 cursor-pointer transition-colors flex items-start gap-2.5 text-xs ${
+                                isActive
+                                  ? 'bg-brand-soft/60 border-l-2 border-l-brand'
+                                  : 'hover:bg-subtle/60 border-l-2 border-l-transparent'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                className="mt-1 shrink-0 cursor-pointer"
+                                checked={isChecked}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  setCheckedTargets((prev) => {
+                                    const next = { ...prev };
+                                    if (checked) {
+                                      next[key] = {
+                                        nodeId: s.node_id,
+                                        taskId: s.task_id,
+                                        label: `${s.node_name} #${s.task_id}`,
+                                      };
+                                    } else {
+                                      delete next[key];
+                                    }
+                                    return next;
+                                  });
+                                }}
+                              />
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="font-mono font-semibold text-brand-fg shrink-0">
+                                      #{s.task_id}
+                                    </span>
+                                    {hasDraft && (
+                                      <span className="px-1 rounded bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px]">
+                                        草稿
+                                      </span>
+                                    )}
+                                  </div>
+                                  <StatusBadge status={s.task_status || 'unknown'} />
+                                </div>
+                                <div className="font-medium text-ink truncate">
+                                  {s.task_name || `Task #${s.task_id}`}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-x-2 text-[11px] font-mono text-ink-muted tabular-nums">
+                                  <span>入 {fmtTokens(s.input_tokens)}</span>
+                                  <span>缓 {fmtTokens(s.cache_read_tokens)}</span>
+                                  <span>出 {fmtTokens(s.output_tokens)}</span>
+                                  <span>段 {s.main_session_count || 1}</span>
+                                  <span>W {s.active_worker_count}/{s.worker_count}</span>
+                                  {s.archived_count > 0 && (
+                                    <span className="text-emerald-600 dark:text-emerald-400">
+                                      归 {s.archived_count}
+                                    </span>
+                                  )}
+                                </div>
+                                {s.last_activity_summary && (
+                                  <div className="text-[11px] text-ink-muted truncate">
+                                    {s.last_activity_summary}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   );
@@ -857,16 +1322,16 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
             </div>
           </div>
 
-          {/* Right Pane: Inline Agent Conversation Stream & Persistent Unified Composer */}
+          {/* Right Pane: Strictly Isolated Single-Task Workspace */}
           <div className="lg:col-span-8 xl:col-span-9 flex flex-col min-h-0 bg-canvas/30">
             {!activeTask ? (
               <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-xs text-ink-muted space-y-2">
                 <MessageSquare className="w-8 h-8 opacity-40" />
-                <div>从左侧选择任务查看实时主 Agent 对话流，或勾选多个任务在下方直接群发指令</div>
+                <div>从左侧选择独立任务查看其 Agent 会话、LLM 原始调用记录与专属模型配置</div>
               </div>
             ) : (
               <>
-                {/* Right Header: Task Meta + Channel Switcher */}
+                {/* Right Header: Selected Task Meta + Per-Task Sub-Tabs */}
                 <div className="px-4 py-3 border-b border-line bg-surface space-y-2.5 shrink-0 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -878,6 +1343,19 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         {activeIndex?.task_name || activeTask.taskName || `Task #${activeTask.taskId}`}
                       </span>
                       {activeIndex?.task_status && <StatusBadge status={activeIndex.task_status} />}
+                      {activeModelSummary && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTaskViewTab('llm_config');
+                            if (activeTask) void loadTaskLlm(activeTask.nodeId, activeTask.taskId);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-[11px] font-mono text-ink-secondary hover:border-brand/50 hover:text-ink"
+                          title="点击管理或热切换当前任务的专属模型"
+                        >
+                          <Cpu className="w-3 h-3 text-emerald-500" /> {activeModelSummary}
+                        </button>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -906,14 +1384,80 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     </div>
                   </div>
 
-                  {/* Channel Tabs Row (Main segments, + New Segment, Planner, System Audit, Workers, Source & Live SSE) */}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  {/* Per-Task Workspace Sub-Tabs */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-line/60">
+                    <div className="flex flex-wrap items-center gap-1">
+                      {[
+                        { id: 'chat' as TaskViewTab, label: 'Agent 对话', icon: MessageSquare },
+                        { id: 'llm_records' as TaskViewTab, label: 'LLM 原始会话', icon: Cpu },
+                        { id: 'llm_config' as TaskViewTab, label: '本任务模型', icon: Sliders },
+                        { id: 'task_intel' as TaskViewTab, label: '本任务战果与凭据', icon: Layers },
+                      ].map((st) => {
+                        const Icon = st.icon;
+                        const active = taskViewTab === st.id;
+                        return (
+                          <button
+                            key={st.id}
+                            type="button"
+                            onClick={() => {
+                              setTaskViewTab(st.id);
+                              if (st.id === 'llm_config' && activeTask) {
+                                void loadTaskLlm(activeTask.nodeId, activeTask.taskId);
+                              }
+                            }}
+                            className={`px-2.5 py-1 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
+                              active
+                                ? 'bg-primary text-primary-ink'
+                                : 'text-ink-secondary hover:bg-subtle hover:text-ink'
+                            }`}
+                          >
+                            <Icon className="w-3.5 h-3.5" /> {st.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {taskViewTab === 'chat' && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {hasMore && (
+                          <button
+                            type="button"
+                            disabled={histLoading}
+                            onClick={() => void loadHistory(earliestCursor, true)}
+                            className="text-brand-fg hover:underline whitespace-nowrap"
+                          >
+                            ↑ 更早历史
+                          </button>
+                        )}
+                        <select
+                          value={dataSource}
+                          onChange={(e) => setDataSource(e.target.value as 'auto' | 'archive')}
+                          className={`${SELECT_CLS} h-7 text-xs w-44 px-2`}
+                        >
+                          <option value="auto">实时直连 (离线自动归档)</option>
+                          <option value="archive">只读本地归档</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => setLiveStreamEnabled((v) => !v)}
+                          className={`px-2 py-1 rounded border text-[11px] whitespace-nowrap ${
+                            liveStreamEnabled
+                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
+                              : 'bg-subtle border-line text-ink-muted'
+                          }`}
+                        >
+                          {liveStreamEnabled ? '● 实时' : '已暂停'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Agent Chat Sub-Channel Switcher (Main segments, Planner, System Audit, Workers) */}
+                  {taskViewTab === 'chat' && (
                     <div className="flex flex-wrap items-center gap-1.5">
                       {(mainSegments.length > 0 ? mainSegments : [{ seq: currentMainSeg || 1, created_at: '' }]).map(
                         (seg) => {
-                          const active =
-                            activeSession.kind === 'main' &&
-                            (activeSession.seg === undefined || activeSession.seg === seg.seq);
+                          const active = activeSession.kind === 'main' && seg.seq === effectiveMainSeg;
                           return (
                             <button
                               key={seg.seq}
@@ -921,7 +1465,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                               onClick={() => setActiveSession({ kind: 'main', seg: seg.seq })}
                               className={`px-2.5 py-1 rounded-md border transition-colors whitespace-nowrap ${
                                 active
-                                  ? 'bg-primary text-primary-ink border-primary'
+                                  ? 'bg-brand text-white border-brand'
                                   : 'bg-subtle border-line text-ink-secondary hover:text-ink'
                               }`}
                             >
@@ -943,7 +1487,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         onClick={() => setActiveSession({ kind: 'plan' })}
                         className={`px-2.5 py-1 rounded-md border whitespace-nowrap ${
                           activeSession.kind === 'plan'
-                            ? 'bg-primary text-primary-ink border-primary'
+                            ? 'bg-brand text-white border-brand'
                             : 'bg-subtle border-line text-ink-secondary hover:text-ink'
                         }`}
                       >
@@ -954,20 +1498,20 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         onClick={() => setActiveSession({ kind: 'audit' })}
                         className={`px-2.5 py-1 rounded-md border whitespace-nowrap ${
                           activeSession.kind === 'audit'
-                            ? 'bg-primary text-primary-ink border-primary'
+                            ? 'bg-brand text-white border-brand'
                             : 'bg-subtle border-line text-ink-secondary hover:text-ink'
                         }`}
                       >
-                        系统审计
+                        任务审计 (全通道)
                       </button>
                       {intents.length > 0 && (
-                        <div className="w-44 shrink-0">
+                        <div className="w-48 shrink-0">
                           <select
                             value={activeSession.kind === 'intent' ? activeSession.intentId : ''}
                             onChange={(e) => {
                               const iid = e.target.value;
                               if (!iid) {
-                                setActiveSession({ kind: 'main' });
+                                setActiveSession({ kind: 'main', seg: currentMainSeg || undefined });
                                 return;
                               }
                               const hit = intents.find((it) => String(it.id) === iid);
@@ -990,382 +1534,860 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                       )}
                       {dirLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin text-ink-muted" />}
                     </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      {hasMore && (
-                        <button
-                          type="button"
-                          disabled={histLoading}
-                          onClick={() => void loadHistory(earliestCursor, true)}
-                          className="text-brand-fg hover:underline whitespace-nowrap"
-                        >
-                          ↑ 更早历史
-                        </button>
-                      )}
-                      <select
-                        value={dataSource}
-                        onChange={(e) => setDataSource(e.target.value as 'auto' | 'archive')}
-                        className={`${SELECT_CLS} h-7 text-xs w-44 px-2`}
-                      >
-                        <option value="auto">实时直连 (离线自动归档)</option>
-                        <option value="archive">只读本地归档</option>
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() => setLiveStreamEnabled((v) => !v)}
-                        className={`px-2 py-1 rounded border text-[11px] whitespace-nowrap ${
-                          liveStreamEnabled
-                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
-                            : 'bg-subtle border-line text-ink-muted'
-                        }`}
-                      >
-                        {liveStreamEnabled ? '● 实时' : '已暂停'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Conversation Activity Stream */}
-                <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3 min-h-0">
-                  {histLoading && visibleActivities.length === 0 ? (
-                    <div className="py-14 text-center text-xs text-ink-muted">正在加载会话记录...</div>
-                  ) : visibleActivities.length === 0 ? (
-                    <div className="py-14 text-center text-xs text-ink-muted border border-dashed border-line rounded-xl bg-surface/50">
-                      当前会话通道暂无活动记录。
-                    </div>
-                  ) : (
-                    visibleActivities.map((act) => {
-                      if (act.kind === 'usage') return null;
-                      if (act.kind === 'user') {
-                        return (
-                          <div key={act.seq} className="flex justify-end">
-                            <div className="max-w-[80%] rounded-xl bg-primary text-primary-ink px-4 py-2.5 text-xs">
-                              <div className="whitespace-pre-wrap break-words">{act.summary || act.detail}</div>
-                            </div>
-                          </div>
-                        );
-                      }
-                      if (act.kind === 'tool_use' || act.kind === 'tool_result') {
-                        const exp = expandedTools[act.seq];
-                        return (
-                          <div key={act.seq} className="border border-line rounded-lg bg-surface overflow-hidden">
-                            <button
-                              type="button"
-                              onClick={() => void toggleToolDetail(act)}
-                              className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-xs hover:bg-subtle/60"
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                {exp?.open ? (
-                                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
-                                ) : (
-                                  <ChevronRight className="w-3.5 h-3.5 shrink-0" />
-                                )}
-                                <Terminal className="w-3.5 h-3.5 text-brand-fg shrink-0" />
-                                <span className="font-mono font-semibold text-ink shrink-0">
-                                  {act.tool || act.kind}
-                                </span>
-                                <span className="font-mono text-ink-secondary truncate">{act.summary}</span>
-                              </div>
-                              <span className={`font-mono ${act.is_error ? 'text-rose-500' : 'text-emerald-500'}`}>
-                                {act.is_error ? '✗' : '✓'}
-                              </span>
-                            </button>
-                            {exp?.open && (
-                              <pre className="border-t border-line bg-terminal text-terminal-ink p-3 text-xs font-mono whitespace-pre-wrap break-all max-h-64 overflow-y-auto">
-                                {exp.loading ? '正在加载详情...' : exp.detail || act.detail || act.summary}
-                              </pre>
-                            )}
-                          </div>
-                        );
-                      }
-                      if (['llm_switch', 'llm_failover', 'intercept_request'].includes(act.kind)) {
-                        return (
-                          <div
-                            key={act.seq}
-                            className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs flex items-center gap-2"
-                          >
-                            <Cpu className="w-3.5 h-3.5 shrink-0" />
-                            <span className="font-medium">[{act.kind}]</span>
-                            <span className="truncate">{act.summary}</span>
-                          </div>
-                        );
-                      }
-                      if (act.kind === 'thinking') {
-                        return (
-                          <div
-                            key={act.seq}
-                            className="border-l-2 border-line-strong pl-3 text-xs text-ink-muted italic whitespace-pre-wrap"
-                          >
-                            {act.summary}
-                          </div>
-                        );
-                      }
-                      return (
-                        <div key={act.seq} className="bg-surface border border-line rounded-xl p-3.5 space-y-1.5">
-                          <div className="text-[11px] text-ink-muted flex justify-between">
-                            <span>
-                              {act.worker || 'mainagent'} · #{act.seq}
-                            </span>
-                            <span>{act.ts ? new Date(act.ts).toLocaleTimeString() : ''}</span>
-                          </div>
-                          <MarkdownContent content={act.detail || act.summary || ''} />
-                        </div>
-                      );
-                    })
                   )}
-                  <div ref={streamEndRef} />
                 </div>
 
-                {/* Inline Broadcast Result Receipt Banner */}
-                {broadcastResults && (
-                  <div className="mx-4 mb-2 border border-line bg-surface rounded-xl overflow-hidden text-xs shrink-0">
-                    <div className="px-3 py-2 border-b border-line bg-subtle/50 flex items-center justify-between">
-                      <span className="font-semibold text-ink">
-                        群发执行回执（{broadcastResults.filter((r) => r.ok).length}/{broadcastResults.length} 成功）
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setBroadcastResults(null)}
-                        className="text-ink-muted hover:text-ink inline-flex items-center gap-1"
-                      >
-                        <X className="w-3.5 h-3.5" /> 收起
-                      </button>
-                    </div>
-                    <div className="max-h-36 overflow-y-auto divide-y divide-line">
-                      {broadcastResults.map((r, i) => (
-                        <div key={i} className="px-3 py-2 flex items-start justify-between gap-2">
-                          <div className="min-w-0 flex-1">
-                            <div className="font-medium text-ink">
-                              {r.node_name} · #{r.task_id}
-                            </div>
-                            {r.error ? (
-                              <div className="text-rose-500 text-[11px]">{r.error}</div>
-                            ) : (
-                              <div className="text-ink-secondary text-[11px] line-clamp-2 whitespace-pre-wrap">
-                                {r.reply || '已送达主 Agent 队列'}
-                              </div>
-                            )}
-                          </div>
-                          <StatusBadge status={r.ok ? 'success' : 'failed'} label={r.ok ? '成功' : '失败'} />
+                {/* Sub-Tab 1: Task-Isolated Agent Conversation */}
+                {taskViewTab === 'chat' && (
+                  <>
+                    <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3 min-h-0">
+                      {histLoading && visibleActivities.length === 0 ? (
+                        <div className="py-14 text-center text-xs text-ink-muted">正在加载任务会话记录...</div>
+                      ) : visibleActivities.length === 0 ? (
+                        <div className="py-14 text-center text-xs text-ink-muted border border-dashed border-line rounded-xl bg-surface/50">
+                          当前任务通道暂无活动记录。
                         </div>
-                      ))}
+                      ) : (
+                        visibleActivities.map((act) => {
+                          if (act.kind === 'usage') return null;
+                          if (act.kind === 'user') {
+                            return (
+                              <div key={act.seq} className="flex justify-end">
+                                <div className="max-w-[80%] rounded-xl bg-primary text-primary-ink px-4 py-2.5 text-xs">
+                                  <div className="whitespace-pre-wrap break-words">{act.summary || act.detail}</div>
+                                </div>
+                              </div>
+                            );
+                          }
+                          if (act.kind === 'tool_use' || act.kind === 'tool_result') {
+                            const exp = expandedTools[act.seq];
+                            return (
+                              <div key={act.seq} className="border border-line rounded-lg bg-surface overflow-hidden">
+                                <button
+                                  type="button"
+                                  onClick={() => void toggleToolDetail(act)}
+                                  className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-xs hover:bg-subtle/60"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    {exp?.open ? (
+                                      <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                                    ) : (
+                                      <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                                    )}
+                                    <Terminal className="w-3.5 h-3.5 text-brand-fg shrink-0" />
+                                    <span className="font-mono font-semibold text-ink shrink-0">
+                                      {act.tool || act.kind}
+                                    </span>
+                                    <span className="font-mono text-ink-secondary truncate">{act.summary}</span>
+                                  </div>
+                                  <span className={`font-mono ${act.is_error ? 'text-rose-500' : 'text-emerald-500'}`}>
+                                    {act.is_error ? '✗' : '✓'}
+                                  </span>
+                                </button>
+                                {exp?.open && (
+                                  <pre className="border-t border-line bg-terminal text-terminal-ink p-3 text-xs font-mono whitespace-pre-wrap break-all max-h-64 overflow-y-auto">
+                                    {exp.loading ? '正在加载详情...' : exp.detail || act.detail || act.summary}
+                                  </pre>
+                                )}
+                              </div>
+                            );
+                          }
+                          if (['llm_switch', 'llm_failover', 'intercept_request'].includes(act.kind)) {
+                            return (
+                              <div
+                                key={act.seq}
+                                className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs flex items-center gap-2"
+                              >
+                                <Cpu className="w-3.5 h-3.5 shrink-0" />
+                                <span className="font-medium">[{act.kind}]</span>
+                                {act.worker && <span className="font-mono text-ink-muted">{act.worker}</span>}
+                                <span className="truncate">{act.summary}</span>
+                              </div>
+                            );
+                          }
+                          if (act.kind === 'thinking') {
+                            return (
+                              <div
+                                key={act.seq}
+                                className="border-l-2 border-line-strong pl-3 text-xs text-ink-muted italic whitespace-pre-wrap"
+                              >
+                                {act.summary}
+                              </div>
+                            );
+                          }
+                          return (
+                            <div key={act.seq} className="bg-surface border border-line rounded-xl p-3.5 space-y-1.5">
+                              <div className="text-[11px] text-ink-muted flex justify-between">
+                                <span>
+                                  {act.worker || 'mainagent'} · #{act.seq}
+                                </span>
+                                <span>{act.ts ? new Date(act.ts).toLocaleTimeString() : ''}</span>
+                              </div>
+                              <MarkdownContent content={act.detail || act.summary || ''} />
+                            </div>
+                          );
+                        })
+                      )}
+                      <div ref={streamEndRef} />
                     </div>
-                  </div>
-                )}
 
-                {/* Persistent Unified Bottom Composer */}
-                <div className="px-4 py-3 border-t border-line bg-surface space-y-2 shrink-0 text-xs">
-                  {broadcastMode ? (
-                    <>
-                      {/* Multi-Target Broadcast Target Strip */}
-                      <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                          <span className="font-semibold text-emerald-700 dark:text-emerald-300 inline-flex items-center gap-1 shrink-0">
-                            <Megaphone className="w-3.5 h-3.5" /> 群发模式 · 已勾选 {checkedList.length} 个主 Agent
+                    {broadcastResults && (
+                      <div className="mx-4 mb-2 border border-line bg-surface rounded-xl overflow-hidden text-xs shrink-0">
+                        <div className="px-3 py-2 border-b border-line bg-subtle/50 flex items-center justify-between">
+                          <span className="font-semibold text-ink">
+                            群发执行回执（{broadcastResults.filter((r) => r.ok).length}/{broadcastResults.length} 成功）
                           </span>
-                          {checkedList.slice(0, 6).map((t) => (
-                            <span
-                              key={`${t.nodeId}:${t.taskId}`}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface border border-line text-[11px] text-ink"
-                            >
-                              {t.label}
+                          <button
+                            type="button"
+                            onClick={() => setBroadcastResults(null)}
+                            className="text-ink-muted hover:text-ink inline-flex items-center gap-1"
+                          >
+                            <X className="w-3.5 h-3.5" /> 收起
+                          </button>
+                        </div>
+                        <div className="max-h-36 overflow-y-auto divide-y divide-line">
+                          {broadcastResults.map((r, i) => (
+                            <div key={i} className="px-3 py-2 flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="font-medium text-ink">
+                                  {r.node_name} · #{r.task_id}
+                                </div>
+                                {r.error ? (
+                                  <div className="text-rose-500 text-[11px]">{r.error}</div>
+                                ) : (
+                                  <div className="text-ink-secondary text-[11px] line-clamp-2 whitespace-pre-wrap">
+                                    {r.reply || '已送达主 Agent 队列'}
+                                  </div>
+                                )}
+                              </div>
+                              <StatusBadge status={r.ok ? 'success' : 'failed'} label={r.ok ? '成功' : '失败'} />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Unified Composer (Broadcast uses isolated broadcastText; Single chat uses draftTextByTask[activeTaskKey]) */}
+                    <div className="px-4 py-3 border-t border-line bg-surface space-y-2 shrink-0 text-xs">
+                      {broadcastMode ? (
+                        <>
+                          <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              <span className="font-semibold text-emerald-700 dark:text-emerald-300 inline-flex items-center gap-1 shrink-0">
+                                <Megaphone className="w-3.5 h-3.5" /> 群发模式 · 已勾选 {checkedList.length} 个主 Agent
+                              </span>
+                              {checkedList.slice(0, 6).map((t) => (
+                                <span
+                                  key={`${t.nodeId}:${t.taskId}`}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface border border-line text-[11px] text-ink"
+                                >
+                                  {t.label}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCheckedTargets((prev) => {
+                                        const next = { ...prev };
+                                        delete next[`${t.nodeId}:${t.taskId}`];
+                                        return next;
+                                      })
+                                    }
+                                  >
+                                    <X className="w-3 h-3 text-ink-muted hover:text-ink" />
+                                  </button>
+                                </span>
+                              ))}
+                              {checkedList.length > 6 && (
+                                <span className="text-[11px] text-ink-muted">+{checkedList.length - 6} 项</span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setCheckedTargets((prev) => {
-                                    const next = { ...prev };
-                                    delete next[`${t.nodeId}:${t.taskId}`];
-                                    return next;
-                                  })
-                                }
+                                onClick={() => {
+                                  setBroadcastText(DEFAULT_REPORT_PROMPT);
+                                  composerRef.current?.focus();
+                                }}
+                                className="text-brand-fg hover:underline"
                               >
-                                <X className="w-3 h-3 text-ink-muted hover:text-ink" />
+                                填入汇总指令
                               </button>
-                            </span>
-                          ))}
-                          {checkedList.length > 6 && (
-                            <span className="text-[11px] text-ink-muted">+{checkedList.length - 6} 项</span>
+                              <button
+                                type="button"
+                                onClick={() => setCheckedTargets({})}
+                                className="text-ink-muted hover:text-ink"
+                              >
+                                清空勾选
+                              </button>
+                            </div>
+                          </div>
+
+                          {broadcastAttachments.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {broadcastAttachments.map((att) => (
+                                <span
+                                  key={att.id}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-[11px]"
+                                >
+                                  <Paperclip className="w-3 h-3" /> {att.original_name} ({formatBytes(att.size_bytes)})
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setBroadcastAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                                    }
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
                           )}
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
+
+                          <div className="flex items-end gap-2">
+                            <input
+                              ref={broadcastFileRef}
+                              type="file"
+                              multiple
+                              className="hidden"
+                              onChange={(e) => void handleUploadBroadcastFiles(e.target.files)}
+                            />
+                            <button
+                              type="button"
+                              disabled={uploadingChat}
+                              onClick={() => broadcastFileRef.current?.click()}
+                              className={`h-9 px-3 flex items-center ${BTN_SECONDARY}`}
+                              title="上传群发公共附件"
+                            >
+                              <Paperclip className={`w-4 h-4 ${uploadingChat ? 'animate-pulse' : ''}`} />
+                            </button>
+                            <textarea
+                              ref={composerRef}
+                              rows={2}
+                              value={broadcastText}
+                              onChange={(e) => setBroadcastText(e.target.value)}
+                              onKeyDown={(e) => {
+                                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleSendBroadcast();
+                                }
+                              }}
+                              placeholder={`向已勾选的 ${checkedList.length} 个任务主 Agent 并发群发指令（Ctrl + Enter 发送）...`}
+                              className={`${TEXTAREA_CLS} text-xs resize-none min-h-[38px]`}
+                            />
+                            <button
+                              type="button"
+                              disabled={broadcastSending || (!broadcastText.trim() && broadcastAttachments.length === 0)}
+                              onClick={() => void handleSendBroadcast()}
+                              className={`h-9 px-4 text-xs flex items-center gap-1.5 whitespace-nowrap ${BTN_ACCENT}`}
+                            >
+                              <Megaphone className="w-3.5 h-3.5" />
+                              {broadcastSending ? '群发中...' : `并发群发 (${checkedList.length})`}
+                            </button>
+                          </div>
+                        </>
+                      ) : activeSession.kind === 'main' && histSource === 'live' ? (
+                        <>
+                          {chatAttachments.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {chatAttachments.map((att, i) => (
+                                <span
+                                  key={i}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-[11px]"
+                                >
+                                  <Paperclip className="w-3 h-3" /> {att.name}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDraftAttsByTask((prev) => ({
+                                        ...prev,
+                                        [activeTaskKey]: (prev[activeTaskKey] || []).filter((_, idx) => idx !== i),
+                                      }))
+                                    }
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          <div className="flex items-end gap-2">
+                            <input
+                              ref={chatFileRef}
+                              type="file"
+                              multiple
+                              className="hidden"
+                              onChange={(e) => void handleUploadChatFiles(e.target.files)}
+                            />
+                            <button
+                              type="button"
+                              disabled={uploadingChat}
+                              onClick={() => chatFileRef.current?.click()}
+                              className={`h-9 px-3 flex items-center ${BTN_SECONDARY}`}
+                              title="上传附件到当前任务"
+                            >
+                              <Paperclip className={`w-4 h-4 ${uploadingChat ? 'animate-pulse' : ''}`} />
+                            </button>
+                            <textarea
+                              ref={composerRef}
+                              rows={2}
+                              value={chatText}
+                              onChange={(e) => setActiveChatText(e.target.value)}
+                              onKeyDown={(e) => {
+                                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleSendSingleChat();
+                                }
+                              }}
+                              placeholder={`给 ${activeNodeName} · #${activeTask.taskId}（段 #${effectiveMainSeg || 1}）主 Agent 发消息（草稿仅属本任务）...`}
+                              className={`${TEXTAREA_CLS} text-xs resize-none min-h-[38px]`}
+                            />
+                            {chatRunning && (
+                              <button
+                                type="button"
+                                onClick={() => void handleStopChat()}
+                                className="h-9 px-3 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-500 text-xs flex items-center gap-1 whitespace-nowrap"
+                              >
+                                <Square className="w-3.5 h-3.5" /> 停止
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={sendingChat || (!chatText.trim() && chatAttachments.length === 0)}
+                              onClick={() => void handleSendSingleChat()}
+                              className={`h-9 px-4 text-xs flex items-center gap-1.5 whitespace-nowrap ${BTN_PRIMARY}`}
+                            >
+                              <Send className="w-3.5 h-3.5" /> 发送
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="flex flex-wrap items-center justify-between gap-2 py-1 text-xs text-ink-muted">
+                          <span>当前正在查看只读历史 / 子通道视图（左侧勾选复选框可随时开启多任务群发）</span>
                           <button
                             type="button"
                             onClick={() => {
-                              setChatText(DEFAULT_REPORT_PROMPT);
-                              composerRef.current?.focus();
+                              setDataSource('auto');
+                              setActiveSession({ kind: 'main', seg: currentMainSeg || undefined });
                             }}
-                            className="text-brand-fg hover:underline"
+                            className={`px-3 py-1.5 ${BTN_PRIMARY}`}
                           >
-                            填入汇总指令
+                            切回主 Agent 实时对话
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setCheckedTargets({})}
-                            className="text-ink-muted hover:text-ink"
-                          >
-                            清空勾选
-                          </button>
-                        </div>
-                      </div>
-
-                      {broadcastAttachments.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {broadcastAttachments.map((att) => (
-                            <span
-                              key={att.id}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-[11px]"
-                            >
-                              <Paperclip className="w-3 h-3" /> {att.original_name} ({formatBytes(att.size_bytes)})
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setBroadcastAttachments((prev) => prev.filter((x) => x.id !== att.id))
-                                }
-                              >
-                                <X className="w-3 h-3" />
-                              </button>
-                            </span>
-                          ))}
                         </div>
                       )}
+                    </div>
+                  </>
+                )}
 
-                      <div className="flex items-end gap-2">
-                        <input
-                          ref={broadcastFileRef}
-                          type="file"
-                          multiple
-                          className="hidden"
-                          onChange={(e) => void handleUploadBroadcastFiles(e.target.files)}
-                        />
-                        <button
-                          type="button"
-                          disabled={uploadingChat}
-                          onClick={() => broadcastFileRef.current?.click()}
-                          className={`h-9 px-3 flex items-center ${BTN_SECONDARY}`}
-                          title="上传群发公共附件"
+                {/* Sub-Tab 2: Strict Task-Isolated Raw LLM Call Records */}
+                {taskViewTab === 'llm_records' && (
+                  <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={llmRecSessionFilter}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setLlmRecSessionFilter(val);
+                            setLlmRecPage(0);
+                            void loadLlmRecords(activeTask.nodeId, activeTask.taskId, {
+                              session: val,
+                              page: 0,
+                            });
+                          }}
+                          className={`${SELECT_CLS} h-8 text-xs w-40`}
                         >
-                          <Paperclip className={`w-4 h-4 ${uploadingChat ? 'animate-pulse' : ''}`} />
-                        </button>
-                        <textarea
-                          ref={composerRef}
-                          rows={2}
-                          value={chatText}
-                          onChange={(e) => setChatText(e.target.value)}
+                          <option value="">全部 Agent 通道</option>
+                          <option value="main">仅主 Agent (main)</option>
+                          <option value="planner">仅 Planner</option>
+                          <option value="work#">仅 Workers (work#)</option>
+                        </select>
+                        <input
+                          value={llmRecModelFilter}
+                          onChange={(e) => setLlmRecModelFilter(e.target.value)}
                           onKeyDown={(e) => {
-                            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                              e.preventDefault();
-                              void handleSendBroadcast();
+                            if (e.key === 'Enter') {
+                              setLlmRecPage(0);
+                              void loadLlmRecords(activeTask.nodeId, activeTask.taskId, {
+                                model: llmRecModelFilter,
+                                page: 0,
+                              });
                             }
                           }}
-                          placeholder={`向已勾选的 ${checkedList.length} 个任务主 Agent 并发群发指令（Ctrl + Enter 发送）...`}
-                          className={`${TEXTAREA_CLS} text-xs resize-none min-h-[38px]`}
+                          placeholder="按模型名过滤 (回车查询)..."
+                          className={`${INPUT_CLS} h-8 w-52 font-mono text-xs`}
                         />
                         <button
                           type="button"
-                          disabled={broadcastSending || (!chatText.trim() && broadcastAttachments.length === 0)}
-                          onClick={() => void handleSendBroadcast()}
-                          className={`h-9 px-4 text-xs flex items-center gap-1.5 whitespace-nowrap ${BTN_ACCENT}`}
+                          onClick={() => void loadLlmRecords(activeTask.nodeId, activeTask.taskId)}
+                          className={`px-3 h-8 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
                         >
-                          <Megaphone className="w-3.5 h-3.5" />
-                          {broadcastSending ? '群发中...' : `并发群发 (${checkedList.length})`}
+                          <RefreshCw className={`w-3.5 h-3.5 ${llmRecLoading ? 'animate-spin' : ''}`} /> 查询
                         </button>
                       </div>
-                    </>
-                  ) : activeSession.kind === 'main' && histSource === 'live' ? (
-                    <>
-                      {chatAttachments.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {chatAttachments.map((att, i) => (
-                            <span
-                              key={i}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-[11px]"
-                            >
-                              <Paperclip className="w-3 h-3" /> {att.name}
-                              <button
-                                type="button"
-                                onClick={() => setChatAttachments((prev) => prev.filter((_, idx) => idx !== i))}
-                              >
-                                <X className="w-3 h-3" />
-                              </button>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                      <div className="flex items-end gap-2">
-                        <input
-                          ref={chatFileRef}
-                          type="file"
-                          multiple
-                          className="hidden"
-                          onChange={(e) => void handleUploadChatFiles(e.target.files)}
-                        />
+
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-ink-muted">共 {llmRecordsTotal} 条（仅限 #{activeTask.taskId}）</span>
                         <button
                           type="button"
-                          disabled={uploadingChat}
-                          onClick={() => chatFileRef.current?.click()}
-                          className={`h-9 px-3 flex items-center ${BTN_SECONDARY}`}
-                          title="上传附件到当前任务"
+                          disabled={llmRecordsTotal === 0}
+                          onClick={() => setClearLlmRecConfirmOpen(true)}
+                          className={`px-2.5 h-8 inline-flex items-center gap-1 text-rose-500 ${BTN_SECONDARY}`}
                         >
-                          <Paperclip className={`w-4 h-4 ${uploadingChat ? 'animate-pulse' : ''}`} />
+                          <Trash2 className="w-3.5 h-3.5" /> 清空本任务记录
                         </button>
-                        <textarea
-                          ref={composerRef}
-                          rows={2}
-                          value={chatText}
-                          onChange={(e) => setChatText(e.target.value)}
-                          onKeyDown={(e) => {
-                            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                              e.preventDefault();
-                              void handleSendSingleChat();
-                            }
-                          }}
-                          placeholder={`给 ${activeNodeName} · #${activeTask.taskId} 主 Agent 发消息（Ctrl + Enter 发送）...`}
-                          className={`${TEXTAREA_CLS} text-xs resize-none min-h-[38px]`}
-                        />
-                        {chatRunning && (
-                          <button
-                            type="button"
-                            onClick={() => void handleStopChat()}
-                            className="h-9 px-3 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-500 text-xs flex items-center gap-1 whitespace-nowrap"
-                          >
-                            <Square className="w-3.5 h-3.5" /> 停止
-                          </button>
+                      </div>
+                    </div>
+
+                    {llmRecError ? (
+                      <div className="p-4 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-500">
+                        {llmRecError}
+                      </div>
+                    ) : llmRecLoading && llmRecords.length === 0 ? (
+                      <div className="py-12 text-center text-ink-muted">正在加载任务 #{activeTask.taskId} 的 LLM 请求记录...</div>
+                    ) : llmRecords.length === 0 ? (
+                      <div className="py-12 text-center text-ink-muted border border-dashed border-line rounded-xl bg-surface/50">
+                        任务 #{activeTask.taskId} 暂无匹配的 LLM 调用记录。
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {llmRecords.map((rec) => {
+                          const exp = expandedLlmRecords[rec.id];
+                          return (
+                            <div key={rec.id} className="bg-surface border border-line rounded-xl overflow-hidden">
+                              <button
+                                type="button"
+                                onClick={() => void toggleLlmRecordDetail(rec)}
+                                className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-subtle/50"
+                              >
+                                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                  {exp?.open ? (
+                                    <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                                  )}
+                                  <span className="font-mono text-ink-muted">#{rec.id}</span>
+                                  <span className="px-1.5 py-0.5 rounded bg-subtle border border-line font-mono text-ink">
+                                    {rec.worker || rec.session_id || 'main'}
+                                  </span>
+                                  <span className="font-mono font-medium text-brand-fg">
+                                    {rec.profile_name ? `${rec.profile_name} · ` : ''}
+                                    {rec.model}
+                                  </span>
+                                  <StatusBadge
+                                    status={rec.status === 'ok' || rec.status === 'success' ? 'success' : 'error'}
+                                    label={rec.status || 'ok'}
+                                  />
+                                </div>
+                                <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-ink-muted tabular-nums">
+                                  <span>{rec.latency_ms}ms</span>
+                                  <span>
+                                    in {fmtTokens(rec.input_tokens)} / cache {fmtTokens(rec.cache_read)} / out{' '}
+                                    {fmtTokens(rec.output_tokens)}
+                                  </span>
+                                  <span>{rec.ts ? new Date(rec.ts).toLocaleString() : ''}</span>
+                                </div>
+                              </button>
+
+                              {exp?.open && (
+                                <div className="border-t border-line p-3.5 space-y-3 bg-canvas/50">
+                                  {exp.loading ? (
+                                    <div className="text-ink-muted">正在加载请求/响应全文...</div>
+                                  ) : exp.error ? (
+                                    <div className="text-rose-500">{exp.error}</div>
+                                  ) : exp.detail ? (
+                                    <>
+                                      {exp.detail.error && (
+                                        <div className="p-2.5 rounded bg-rose-500/10 border border-rose-500/30 text-rose-500 font-mono">
+                                          {exp.detail.error}
+                                        </div>
+                                      )}
+                                      {exp.detail.request_body && (
+                                        <div>
+                                          <div className="flex items-center justify-between mb-1">
+                                            <span className="font-semibold text-ink-secondary">Request Body</span>
+                                            <CopyButton text={prettyMaybeJson(exp.detail.request_body)} label="复制请求" />
+                                          </div>
+                                          <pre className="bg-terminal border border-line rounded-lg p-3 text-[11px] font-mono text-sky-300 max-h-64 overflow-y-auto whitespace-pre-wrap break-all">
+                                            {prettyMaybeJson(exp.detail.request_body)}
+                                          </pre>
+                                        </div>
+                                      )}
+                                      {exp.detail.response_body && (
+                                        <div>
+                                          <div className="flex items-center justify-between mb-1">
+                                            <span className="font-semibold text-ink-secondary">Response Body</span>
+                                            <CopyButton text={prettyMaybeJson(exp.detail.response_body)} label="复制响应" />
+                                          </div>
+                                          <pre className="bg-terminal border border-line rounded-lg p-3 text-[11px] font-mono text-emerald-300 max-h-64 overflow-y-auto whitespace-pre-wrap break-all">
+                                            {prettyMaybeJson(exp.detail.response_body)}
+                                          </pre>
+                                        </div>
+                                      )}
+                                      {!exp.detail.request_body && !exp.detail.response_body && (
+                                        <div className="text-ink-muted">该条记录未留存请求/响应正文。</div>
+                                      )}
+                                    </>
+                                  ) : null}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+
+                        {llmRecordsTotal > 30 && (
+                          <div className="flex items-center justify-between pt-2">
+                            <span className="text-ink-muted">
+                              第 {llmRecPage + 1} / {Math.ceil(llmRecordsTotal / 30)} 页
+                            </span>
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                disabled={llmRecPage <= 0}
+                                onClick={() => {
+                                  const next = Math.max(0, llmRecPage - 1);
+                                  setLlmRecPage(next);
+                                  void loadLlmRecords(activeTask.nodeId, activeTask.taskId, { page: next });
+                                }}
+                                className={`px-3 py-1 ${BTN_SECONDARY}`}
+                              >
+                                上一页
+                              </button>
+                              <button
+                                type="button"
+                                disabled={(llmRecPage + 1) * 30 >= llmRecordsTotal}
+                                onClick={() => {
+                                  const next = llmRecPage + 1;
+                                  setLlmRecPage(next);
+                                  void loadLlmRecords(activeTask.nodeId, activeTask.taskId, { page: next });
+                                }}
+                                className={`px-3 py-1 ${BTN_SECONDARY}`}
+                              >
+                                下一页
+                              </button>
+                            </div>
+                          </div>
                         )}
-                        <button
-                          type="button"
-                          disabled={sendingChat || (!chatText.trim() && chatAttachments.length === 0)}
-                          onClick={() => void handleSendSingleChat()}
-                          className={`h-9 px-4 text-xs flex items-center gap-1.5 whitespace-nowrap ${BTN_PRIMARY}`}
-                        >
-                          <Send className="w-3.5 h-3.5" /> 发送
-                        </button>
                       </div>
-                    </>
-                  ) : (
-                    <div className="flex flex-wrap items-center justify-between gap-2 py-1 text-xs text-ink-muted">
-                      <span>
-                        当前正在查看只读历史 / 子通道视图（左侧勾选复选框可随时开启多任务群发）
+                    )}
+                  </div>
+                )}
+
+                {/* Sub-Tab 3: Per-Task LLM Config, Hot-Switch & Model Token Stats */}
+                {taskViewTab === 'llm_config' && (
+                  <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-sm text-ink">
+                        任务 #{activeTask.taskId} 专属模型链与 Token 统计（仅作用于当前任务）
                       </span>
                       <button
                         type="button"
-                        onClick={() => {
-                          setDataSource('auto');
-                          setActiveSession({ kind: 'main' });
-                        }}
-                        className={`px-3 py-1.5 ${BTN_PRIMARY}`}
+                        onClick={() => void loadTaskLlm(activeTask.nodeId, activeTask.taskId)}
+                        className={`px-3 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
                       >
-                        切回主 Agent 实时对话
+                        <RefreshCw className={`w-3.5 h-3.5 ${taskLlmLoading ? 'animate-spin' : ''}`} /> 刷新状态
                       </button>
                     </div>
-                  )}
-                </div>
+
+                    {taskLlmError ? (
+                      <div className="p-4 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-500">
+                        {taskLlmError}
+                      </div>
+                    ) : !taskLlm ? (
+                      <div className="py-10 text-center text-ink-muted">正在加载任务 LLM 配置...</div>
+                    ) : (
+                      <>
+                        {/* Current Status Card */}
+                        <div className="bg-surface border border-line rounded-xl p-4 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-ink-muted">当前生效：</span>
+                              <span className="font-mono font-semibold text-brand-fg">{activeModelSummary}</span>
+                              {taskLlm.llm_failover_state && (
+                                <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-600 dark:text-amber-300 font-mono">
+                                  Failover: {taskLlm.llm_failover_state}
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={savingTaskLlm || editProfileIds.length === 0}
+                              onClick={() => void handleSaveTaskLlm({ resetDefault: true })}
+                              className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                            >
+                              <RotateCcw className="w-3 h-3" /> 恢复节点默认池
+                            </button>
+                          </div>
+                          {taskLlm.llm_failover_reason && (
+                            <div className="text-amber-600 dark:text-amber-400 font-mono text-[11px]">
+                              {taskLlm.llm_failover_reason}
+                            </div>
+                          )}
+
+                          {/* Node-Local Profile Picker */}
+                          <div className="space-y-2 pt-2 border-t border-line">
+                            <div className="font-medium text-ink-secondary">
+                              方式 A：直接从该节点已有的 LLM Profile 热切换（按点击顺序组成主/备链）：
+                            </div>
+                            {taskLlm.available_profiles.length === 0 ? (
+                              <div className="text-ink-muted">该节点暂未配置远程 LLM Profile，请使用下方总控模板下发。</div>
+                            ) : (
+                              <div className="flex flex-wrap gap-2">
+                                {taskLlm.available_profiles.map((p) => {
+                                  const idx = editProfileIds.indexOf(p.id);
+                                  const active = idx >= 0;
+                                  const isCurrentActive = editActiveProfileId === p.id;
+                                  return (
+                                    <div key={p.id} className="inline-flex items-center rounded-lg border border-line bg-subtle/50 overflow-hidden">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditProfileIds((prev) => {
+                                            const next = prev.includes(p.id)
+                                              ? prev.filter((id) => id !== p.id)
+                                              : [...prev, p.id];
+                                            if (editActiveProfileId === p.id && !next.includes(p.id)) {
+                                              setEditActiveProfileId(next[0] || 0);
+                                            }
+                                            return next;
+                                          });
+                                        }}
+                                        className={`px-2.5 py-1.5 font-mono transition-colors ${
+                                          active ? 'bg-primary text-primary-ink' : 'text-ink-secondary hover:text-ink'
+                                        }`}
+                                      >
+                                        {active && <span className="mr-1 opacity-80">#{idx + 1}</span>}
+                                        {p.name} ({p.model})
+                                      </button>
+                                      {active && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditActiveProfileId(p.id)}
+                                          className={`px-2 py-1.5 border-l border-line text-[11px] ${
+                                            isCurrentActive
+                                              ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-300 font-semibold'
+                                              : 'text-ink-muted hover:text-ink'
+                                          }`}
+                                          title="设为主生效模型"
+                                        >
+                                          {isCurrentActive ? '★ 主用' : '设为主用'}
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                              <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={editRotate}
+                                  onChange={(e) => setEditRotate(e.target.checked)}
+                                />
+                                允许该任务在主模型报错/限流时自动 Failover 轮转备选链
+                              </label>
+                              <button
+                                type="button"
+                                disabled={savingTaskLlm}
+                                onClick={() => void handleSaveTaskLlm()}
+                                className={`px-4 py-1.5 inline-flex items-center gap-1.5 ${BTN_PRIMARY}`}
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                {savingTaskLlm ? '应用中...' : `保存并热切换任务 #${activeTask.taskId}`}
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Optional Fleet Template Direct Push & Bind */}
+                          {llmTemplates.length > 0 && (
+                            <div className="space-y-2 pt-3 border-t border-line">
+                              <div className="font-medium text-ink-secondary">
+                                方式 B：从总控模型库勾选套模板并自动同步+绑定到本任务（节点缺啥自动补啥）：
+                              </div>
+                              <div className="flex flex-wrap gap-2">
+                                {llmTemplates.map((lt) => {
+                                  const idx = selectedFleetTplIds.indexOf(lt.id);
+                                  const active = idx >= 0;
+                                  return (
+                                    <button
+                                      key={lt.id}
+                                      type="button"
+                                      onClick={() =>
+                                        setSelectedFleetTplIds((prev) =>
+                                          prev.includes(lt.id) ? prev.filter((id) => id !== lt.id) : [...prev, lt.id],
+                                        )
+                                      }
+                                      className={`px-2.5 py-1 rounded-lg border transition-colors ${
+                                        active
+                                          ? 'bg-brand text-white border-brand'
+                                          : 'bg-subtle border-line text-ink-secondary hover:border-line-strong'
+                                      }`}
+                                    >
+                                      {active && <span className="mr-1 font-mono opacity-80">#{idx + 1}</span>}
+                                      {lt.name} ({lt.model})
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              {selectedFleetTplIds.length > 0 && (
+                                <div className="flex justify-end">
+                                  <button
+                                    type="button"
+                                    disabled={savingTaskLlm}
+                                    onClick={() => void handleSaveTaskLlm({ useFleetTemplates: true })}
+                                    className={`px-4 py-1.5 inline-flex items-center gap-1.5 ${BTN_ACCENT}`}
+                                  >
+                                    同步并应用到任务 #{activeTask.taskId} ({selectedFleetTplIds.length})
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Per-Task By-Model Token Ledger */}
+                        <div className="bg-surface border border-line rounded-xl overflow-hidden">
+                          <div className="px-4 py-2.5 border-b border-line bg-subtle/50 font-semibold text-ink">
+                            任务 #{activeTask.taskId} 按模型独立消耗统计
+                          </div>
+                          {taskLlm.by_model.length === 0 ? (
+                            <div className="p-6 text-center text-ink-muted">本任务暂无按模型计量数据。</div>
+                          ) : (
+                            <table className="w-full text-left border-collapse">
+                              <thead className="bg-subtle text-ink-muted border-b border-line">
+                                <tr>
+                                  <th className="p-2.5">Model</th>
+                                  <th className="p-2.5">调用次数</th>
+                                  <th className="p-2.5">Input</th>
+                                  <th className="p-2.5">Cache Read</th>
+                                  <th className="p-2.5">Cache Write</th>
+                                  <th className="p-2.5">Output</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-line font-mono tabular-nums">
+                                {taskLlm.by_model.map((m) => (
+                                  <tr key={m.model}>
+                                    <td className="p-2.5 font-medium text-ink">{m.model}</td>
+                                    <td className="p-2.5">{m.calls}</td>
+                                    <td className="p-2.5">{m.input_tokens.toLocaleString()}</td>
+                                    <td className="p-2.5">{m.cache_read_tokens.toLocaleString()}</td>
+                                    <td className="p-2.5">{m.cache_write_tokens.toLocaleString()}</td>
+                                    <td className="p-2.5">{m.output_tokens.toLocaleString()}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* Sub-Tab 4: Strict Task-Isolated Outcomes & Credentials */}
+                {taskViewTab === 'task_intel' && (
+                  <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-sm text-ink">
+                        任务 #{activeTask.taskId} 独立战果与提取凭据（不含同节点其他任务）
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <a
+                          href={withTokenQuery(
+                            `/api/sessions/credentials/export?node_id=${encodeURIComponent(activeTask.nodeId)}&task_id=${encodeURIComponent(activeTask.taskId)}&format=csv`,
+                          )}
+                          className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                        >
+                          <Download className="w-3.5 h-3.5" /> 导出本任务凭据 CSV
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => void loadTaskIntel(activeTask.nodeId, activeTask.taskId)}
+                          className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${taskIntelLoading ? 'animate-spin' : ''}`} /> 刷新
+                        </button>
+                      </div>
+                    </div>
+
+                    {taskIntelLoading && !taskIntel ? (
+                      <div className="py-12 text-center text-ink-muted">正在加载本任务聚合情报...</div>
+                    ) : (
+                      <>
+                        {taskIntel && taskIntel.credentials.length > 0 && (
+                          <div className="bg-surface border border-line rounded-xl overflow-hidden">
+                            <div className="px-4 py-2.5 border-b border-line bg-subtle/50 flex items-center justify-between">
+                              <span className="font-semibold text-ink">
+                                本任务凭据与 Key ({taskIntel.credentials.length})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setRevealSecrets((v) => !v)}
+                                className="text-brand-fg hover:underline inline-flex items-center gap-1"
+                              >
+                                {revealSecrets ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                                {revealSecrets ? '脱敏' : '显示明文'}
+                              </button>
+                            </div>
+                            <table className="w-full text-left border-collapse">
+                              <thead className="bg-subtle text-ink-muted border-b border-line">
+                                <tr>
+                                  <th className="p-2.5">类型</th>
+                                  <th className="p-2.5">域名 / 用户</th>
+                                  <th className="p-2.5">Secret / Key</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-line font-mono">
+                                {taskIntel.credentials.map((c) => (
+                                  <tr key={c.id}>
+                                    <td className="p-2.5 text-ink">{c.label}</td>
+                                    <td className="p-2.5 text-ink-secondary">
+                                      {c.domain || '-'} / {c.username || '-'}
+                                    </td>
+                                    <td className="p-2.5 flex items-center gap-2">
+                                      <span>{revealSecrets ? c.secret : maskSecretValue(c.secret)}</span>
+                                      {c.secret && <CopyButton text={c.secret} label="复制" />}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        {taskIntel && taskIntel.highlights.length > 0 ? (
+                          <div className="space-y-3">
+                            {taskIntel.highlights.map((hl) => (
+                              <div key={hl.id} className="bg-surface border border-line rounded-xl overflow-hidden">
+                                <div className="px-4 py-2 border-b border-line bg-subtle/50 flex items-center justify-between">
+                                  <span className="font-semibold text-ink">{hl.title}</span>
+                                  <CopyButton text={hl.content} label="复制 MD" />
+                                </div>
+                                <div className="p-4">
+                                  <MarkdownContent content={hl.content} />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          (!taskIntel || taskIntel.credentials.length === 0) && (
+                            <div className="py-12 text-center text-ink-muted border border-dashed border-line rounded-xl bg-surface/50">
+                              本任务暂无已提取战果或凭据（可点击右上角「收集全集群会话」更新索引）。
+                            </div>
+                          )
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
               </>
             )}
           </div>
         </div>
       )}
 
-      {/* Tab 2: Important Highlights Aggregation */}
+      {/* Tab 2: Global Important Highlights Aggregation */}
       {tab === 'highlights' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1373,9 +2395,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               <input type="checkbox" checked={onlyTables} onChange={(e) => setOnlyTables(e.target.checked)} />
               仅显示包含结构化 Markdown 表格的汇总成果
             </label>
-            <span className="text-ink-muted">
-              当前展示 {filteredHighlights.length} 条主 Agent 汇总成果
-            </span>
+            <span className="text-ink-muted">当前展示 {filteredHighlights.length} 条主 Agent 汇总成果</span>
           </div>
 
           {filteredHighlights.length === 0 ? (
@@ -1411,6 +2431,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         type="button"
                         onClick={() => {
                           setActiveTask({ nodeId: hl.node_id, taskId: hl.task_id, taskName: hl.task_name });
+                          setTaskViewTab('chat');
                           setTab('chat');
                         }}
                         className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
@@ -1464,7 +2485,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         </div>
       )}
 
-      {/* Tab 3: Deduplicated Credentials & Keys Pool */}
+      {/* Tab 3: Global Deduplicated Credentials Pool */}
       {tab === 'credentials' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1565,7 +2586,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         </div>
       )}
 
-      {/* Tab 4: Cluster Archive Full-Text Search */}
+      {/* Tab 4: Archive Full-Text Search (with optional Task Isolation filter) */}
       {tab === 'archive' && (
         <div className="space-y-4">
           <div className="bg-surface border border-line rounded-xl p-4 flex flex-wrap gap-3 items-center">
@@ -1577,10 +2598,24 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void handleArchiveSearch();
                 }}
-                placeholder="跨全集群检索已归档对话、Key、漏洞结论或工具输出..."
+                placeholder="跨全集群或单任务检索已归档对话、Key、漏洞结论或工具输出..."
                 className={`${INPUT_CLS} pl-9 text-xs`}
               />
             </div>
+            {activeTask && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={onlyActiveTaskArchive}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setOnlyActiveTaskArchive(checked);
+                    void handleArchiveSearch(checked);
+                  }}
+                />
+                <span>仅限当前任务 (#{activeTask.taskId})</span>
+              </label>
+            )}
             <button
               type="button"
               disabled={searchingArchive}
@@ -1619,6 +2654,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         onClick={() => {
                           setDataSource('archive');
                           setActiveTask({ nodeId: item.node_id, taskId: item.task_id });
+                          setTaskViewTab('chat');
                           setTab('chat');
                         }}
                         className="text-brand-fg hover:underline"
@@ -1646,6 +2682,16 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           )}
         </div>
       )}
+
+      <ConfirmModal
+        open={clearLlmRecConfirmOpen}
+        onClose={() => setClearLlmRecConfirmOpen(false)}
+        onConfirm={() => void handleClearTaskLlmRecords()}
+        busy={clearingLlmRecs}
+        title="清空当前任务的 LLM 调用记录"
+        message={`确定只删除节点「${activeNodeName}」任务 #${activeTask?.taskId || ''} 的 LLM 原始请求记录吗？同节点其他任务的记录不受任何影响。`}
+        confirmLabel="确认删除"
+      />
     </div>
   );
 };

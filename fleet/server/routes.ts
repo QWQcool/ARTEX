@@ -52,9 +52,11 @@ import {
 import type { TunnelManager } from './tunnel.js';
 import type {
   BatchDispatchParams,
+  BatchTaskLLMUpdateResult,
   BroadcastTarget,
   ClusterReportSummaryItem,
   ClusterTaskCategoryItem,
+  ClusterTaskLLMRow,
   DeployParams,
   FileBatchDedupSummary,
   FileDispatchBatchConfig,
@@ -66,6 +68,8 @@ import type {
   RemoteNodeTaskTemplate,
   ScopeKindMode,
   TargetGateMode,
+  TaskLLMProfileOption,
+  TaskLLMStateResponse,
   TaskReportRecord,
   TaskTemplateInput,
 } from './types.js';
@@ -2544,10 +2548,11 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   app.get('/api/sessions/highlights', (req, res) => {
     const nodeId = typeof req.query.node_id === 'string' && req.query.node_id ? req.query.node_id : undefined;
+    const taskId = typeof req.query.task_id === 'string' && req.query.task_id.trim() ? req.query.task_id.trim() : undefined;
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
-    const sessions = db.listSessionIndex({ nodeId });
+    const sessions = db.listSessionIndex({ nodeId, taskId });
     const sessionMetaMap = new Map(sessions.map((s) => [`${s.node_id}:${s.task_id}`, s]));
-    const activities = db.listRecentActivitiesForIntel({ nodeId, limit: 500 });
+    const activities = db.listRecentActivitiesForIntel({ nodeId, taskId, limit: 500 });
 
     let highlights = extractImportantHighlights(activities, sessionMetaMap);
     let credentials = extractCredentialsAndKeys(sessions, activities);
@@ -2598,24 +2603,26 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   app.get('/api/sessions/credentials/export', (req, res) => {
     const nodeId = typeof req.query.node_id === 'string' && req.query.node_id ? req.query.node_id : undefined;
+    const taskId = typeof req.query.task_id === 'string' && req.query.task_id.trim() ? req.query.task_id.trim() : undefined;
     const rawFormat = String(req.query.format || 'csv').toLowerCase();
     const format: 'csv' | 'md' | 'json' =
       rawFormat === 'json' ? 'json' : rawFormat === 'md' || rawFormat === 'markdown' ? 'md' : 'csv';
 
-    const sessions = db.listSessionIndex({ nodeId });
-    const activities = db.listRecentActivitiesForIntel({ nodeId, limit: 500 });
+    const sessions = db.listSessionIndex({ nodeId, taskId });
+    const activities = db.listRecentActivitiesForIntel({ nodeId, taskId, limit: 500 });
     const credentials = extractCredentialsAndKeys(sessions, activities);
     const output = renderCredentialsExport(credentials, format);
+    const suffix = taskId ? `-task-${sanitizeReportFilePart(taskId)}` : '';
 
     if (format === 'json') {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="artex-cluster-credentials.json"');
+      res.setHeader('Content-Disposition', `attachment; filename="artex-cluster-credentials${suffix}.json"`);
     } else if (format === 'md') {
       res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="artex-cluster-credentials.md"');
+      res.setHeader('Content-Disposition', `attachment; filename="artex-cluster-credentials${suffix}.md"`);
     } else {
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="artex-cluster-credentials.csv"');
+      res.setHeader('Content-Disposition', `attachment; filename="artex-cluster-credentials${suffix}.csv"`);
     }
     res.send(output);
   });
@@ -2794,6 +2801,25 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
 
     try {
+      if (session === 'audit') {
+        const allActs = await artexClient.listTaskActivities(node, taskId, 0, 500);
+        const auditKinds = new Set(['llm_switch', 'llm_failover', 'intercept_request']);
+        let auditItems = allActs.items.filter((a) => auditKinds.has(String(a.kind || '')));
+        if (before > 0) {
+          auditItems = auditItems.filter((a) => Number(a.seq || 0) < before);
+        }
+        const slice = auditItems.slice(-limit);
+        const seqs = slice.map((a) => Number(a.seq || 0)).filter((n) => Number.isFinite(n));
+        res.json({
+          source: 'live',
+          items: slice,
+          snapshot_cursor: allActs.cursor || (seqs[seqs.length - 1] ?? 0),
+          earliest_cursor: seqs[0] ?? 0,
+          has_more: auditItems.length > limit,
+        });
+        return;
+      }
+
       const hist = await artexClient.getActivityHistory(node, taskId, session, before, limit);
       const histSeqs = hist.items.map((a) => Number(a.seq || 0));
       const existingMap = db.getArchivedDetailsMap(node.id, taskId, histSeqs);
@@ -2995,6 +3021,249 @@ export function createApiApp(deps: RouterDeps): express.Express {
       }
     },
   );
+
+  // ── Per-Task LLM Isolation, Hot-Switch & Raw LLM Call Records ─────────────
+  const buildTaskLLMResponse = async (
+    node: ReturnType<typeof db.getNode> & {},
+    taskId: string,
+  ): Promise<TaskLLMStateResponse> => {
+    const [taskRes, profRes, modelStatsRes, ctxRes] = await Promise.allSettled([
+      artexClient.getTask(node, taskId),
+      artexClient.listLLMProfiles(node),
+      artexClient.getTaskTokenByModel(node, taskId),
+      artexClient.getTaskLLMContextSummary(node, taskId, 30),
+    ]);
+    if (taskRes.status === 'rejected') {
+      throw taskRes.reason;
+    }
+    const taskObj = taskRes.value;
+    const rawIds = Array.isArray(taskObj.llm_profile_ids)
+      ? (taskObj.llm_profile_ids as Array<number | string>)
+      : [];
+    const llmProfileIds = rawIds
+      .map((x) => Number(x))
+      .filter((n) => Number.isSafeInteger(n) && n > 0);
+    const activeRaw = Number(taskObj.active_llm_profile_id ?? 0);
+    const activeId = Number.isSafeInteger(activeRaw) && activeRaw > 0 ? activeRaw : null;
+
+    const rawProfiles = profRes.status === 'fulfilled' ? profRes.value : [];
+    const availableProfiles: TaskLLMProfileOption[] = rawProfiles
+      .map((p) => ({
+        id: Number(p.id),
+        name: String(p.name || ''),
+        model: String(p.model || ''),
+        format: String(p.format || ''),
+        is_default: Boolean(p.is_default),
+        priority: typeof p.priority === 'number' ? p.priority : Number(p.priority || 0),
+      }))
+      .filter((p) => Number.isSafeInteger(p.id) && p.id > 0);
+
+    return {
+      node_id: node.id,
+      node_name: node.name,
+      task_id: taskId,
+      task_name: String(taskObj.name || taskObj.description || `Task #${taskId}`),
+      task_status: String(taskObj.status || ''),
+      llm_profile_ids: llmProfileIds,
+      active_llm_profile_id: activeId,
+      llm_rotate: Boolean(taskObj.llm_rotate),
+      llm_failover_state: String(taskObj.llm_failover_state || ''),
+      llm_failover_reason: String(taskObj.llm_failover_reason || ''),
+      available_profiles: availableProfiles,
+      by_model: modelStatsRes.status === 'fulfilled' ? modelStatsRes.value : [],
+      context_summary:
+        ctxRes.status === 'fulfilled'
+          ? ctxRes.value
+          : { enabled: false, by_worker_model: [], top_tasks: [] },
+    };
+  };
+
+  const patchCachedSnapshotTaskLlm = (
+    nodeId: string,
+    taskId: string,
+    patch: { llm_profile_ids: number[]; active_llm_profile_id: number | null; llm_rotate?: boolean },
+  ) => {
+    const snap = db.listSnapshots().find((s) => s.node_id === nodeId);
+    if (!snap || !Array.isArray(snap.tasks)) return;
+    let touched = false;
+    const nextTasks = snap.tasks.map((t) => {
+      if (String(t.id ?? '') !== String(taskId)) return t;
+      touched = true;
+      return {
+        ...t,
+        llm_profile_ids: patch.llm_profile_ids,
+        active_llm_profile_id: patch.active_llm_profile_id,
+        ...(patch.llm_rotate !== undefined ? { llm_rotate: patch.llm_rotate } : {}),
+      };
+    });
+    if (touched) {
+      db.upsertSnapshot({ ...snap, tasks: nextTasks });
+    }
+  };
+
+  app.get('/api/nodes/:id/tasks/:taskId/llm', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    try {
+      const state = await buildTaskLLMResponse(node, req.params.taskId);
+      res.json(state);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.put('/api/nodes/:id/tasks/:taskId/llm', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const taskId = req.params.taskId;
+    try {
+      const body = (req.body || {}) as {
+        llm_profile_ids?: Array<number | string>;
+        llm_template_ids?: string[];
+        active_llm_profile_id?: number | string | null;
+        llm_rotate?: boolean;
+        auto_sync_missing_llm?: boolean;
+      };
+
+      let profileIds: number[] = [];
+      if (Array.isArray(body.llm_template_ids) && body.llm_template_ids.length > 0) {
+        profileIds = await orchestrator.resolveRemoteLlmProfileIds(
+          node,
+          body.llm_template_ids,
+          body.auto_sync_missing_llm !== false,
+        );
+      } else if (Array.isArray(body.llm_profile_ids)) {
+        profileIds = body.llm_profile_ids
+          .map((x) => Number(x))
+          .filter((n) => Number.isSafeInteger(n) && n > 0);
+      }
+
+      const activeRaw =
+        body.active_llm_profile_id !== undefined && body.active_llm_profile_id !== null
+          ? Number(body.active_llm_profile_id)
+          : undefined;
+      const activeProfileId =
+        activeRaw !== undefined && Number.isSafeInteger(activeRaw) && activeRaw > 0
+          ? activeRaw
+          : undefined;
+
+      const updated = await artexClient.updateTaskLLMProfiles(node, taskId, {
+        llm_profile_ids: profileIds,
+        active_llm_profile_id: activeProfileId,
+        llm_rotate: body.llm_rotate,
+      });
+
+      const patchedIds = Array.isArray(updated.llm_profile_ids)
+        ? (updated.llm_profile_ids as Array<number | string>).map((x) => Number(x)).filter((n) => Number.isSafeInteger(n) && n > 0)
+        : profileIds;
+      const patchedActiveRaw = Number(updated.active_llm_profile_id ?? activeProfileId ?? 0);
+      patchCachedSnapshotTaskLlm(node.id, taskId, {
+        llm_profile_ids: patchedIds,
+        active_llm_profile_id: Number.isSafeInteger(patchedActiveRaw) && patchedActiveRaw > 0 ? patchedActiveRaw : null,
+        llm_rotate: typeof updated.llm_rotate === 'boolean' ? updated.llm_rotate : body.llm_rotate,
+      });
+
+      db.addLog({
+        level: 'info',
+        category: 'llm',
+        node_id: node.id,
+        node_name: node.name,
+        title: `切换任务 #${taskId} 独立 LLM 模型链`,
+        detail: `profiles=[${patchedIds.join(',')}] active=${activeProfileId ?? 'auto'} rotate=${Boolean(updated.llm_rotate)}`,
+      });
+      void orchestrator.syncClusterQuiet([node.id]);
+
+      const state = await buildTaskLLMResponse(node, taskId);
+      res.json(state);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/nodes/:id/tasks/:taskId/llm-records', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const taskId = req.params.taskId;
+    const session = typeof req.query.session === 'string' ? req.query.session.trim() : '';
+    const model = typeof req.query.model === 'string' ? req.query.model.trim() : '';
+    const page = Math.max(0, Number(req.query.page) || 0);
+    const size = Math.max(1, Math.min(100, Number(req.query.size) || 30));
+    try {
+      const out = await artexClient.listLLMRecords(node, {
+        task: taskId,
+        session,
+        model,
+        page,
+        size,
+      });
+      res.json({
+        node_id: node.id,
+        task_id: taskId,
+        records: out.records,
+        total: out.total,
+        page,
+        size,
+      });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/nodes/:id/tasks/:taskId/llm-records/:recordId', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const recId = Number(req.params.recordId);
+    if (!Number.isSafeInteger(recId) || recId <= 0) {
+      res.status(400).json({ error: '无效的 LLM 记录 ID' });
+      return;
+    }
+    try {
+      const record = await artexClient.getLLMRecordDetail(node, recId);
+      // Enforce strict per-task isolation (prevent cross-task IDOR reads)
+      if (record.task_id && String(record.task_id) !== String(req.params.taskId)) {
+        res.status(404).json({ error: '该 LLM 记录不属于当前任务' });
+        return;
+      }
+      res.json({ record });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/nodes/:id/tasks/:taskId/llm-records', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const taskId = req.params.taskId;
+    try {
+      const out = await artexClient.deleteTaskLLMRecords(node, taskId);
+      db.addLog({
+        level: 'info',
+        category: 'llm',
+        node_id: node.id,
+        node_name: node.name,
+        title: `清空任务 #${taskId} 的 LLM 原始调用记录`,
+        detail: `deleted=${out.deleted}`,
+      });
+      res.json({ ok: true, deleted: out.deleted });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
 
   // ── Cluster Aggregation & Export ──────────────────────────────────────────
   const buildClusterState = () => {
@@ -3430,6 +3699,191 @@ export function createApiApp(deps: RouterDeps): express.Express {
   app.delete('/api/logs/events', (_req, res) => {
     const cleared = db.clearLogs();
     res.json({ ok: true, cleared });
+  });
+
+  app.get('/api/cluster/task-llm', (req, res) => {
+    const filterNodeId = typeof req.query.node_id === 'string' ? req.query.node_id.trim() : '';
+    const nodes = db.listNodes();
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    const snapshots = db.listSnapshots();
+    const rows: ClusterTaskLLMRow[] = [];
+
+    for (const snap of snapshots) {
+      if (filterNodeId && snap.node_id !== filterNodeId) continue;
+      const node = nodeMap.get(snap.node_id);
+      const nodeName = node?.name || snap.node_id;
+      const poolChain = Array.isArray((snap.llm_pool as { chain?: unknown })?.chain)
+        ? ((snap.llm_pool as { chain: Array<Record<string, unknown>> }).chain)
+        : [];
+      const availableProfiles: TaskLLMProfileOption[] = poolChain
+        .map((c) => ({
+          id: Number(c.profile_id ?? c.id ?? 0),
+          name: String(c.name || ''),
+          model: String(c.model || ''),
+          format: String(c.format || ''),
+          is_default: Boolean(c.active),
+          priority: Number(c.priority ?? 0),
+        }))
+        .filter((p) => Number.isSafeInteger(p.id) && p.id > 0);
+      const profileById = new Map(availableProfiles.map((p) => [p.id, p]));
+
+      for (const t of snap.tasks || []) {
+        const taskId = String(t.id ?? '');
+        if (!taskId) continue;
+        const rawIds = Array.isArray(t.llm_profile_ids)
+          ? (t.llm_profile_ids as Array<number | string>)
+          : [];
+        const llmProfileIds = rawIds
+          .map((x) => Number(x))
+          .filter((n) => Number.isSafeInteger(n) && n > 0);
+        const activeRaw = Number(t.active_llm_profile_id ?? t.llm_profile_id ?? 0);
+        const activeId = Number.isSafeInteger(activeRaw) && activeRaw > 0 ? activeRaw : null;
+        const matchedProfile =
+          (activeId ? profileById.get(activeId) : undefined) ||
+          (llmProfileIds[0] ? profileById.get(llmProfileIds[0]) : undefined) ||
+          availableProfiles.find((p) => p.is_default) ||
+          null;
+        const tok = (t.tokens || {}) as Record<string, unknown>;
+
+        rows.push({
+          node_id: snap.node_id,
+          node_name: nodeName,
+          task_id: taskId,
+          task_name: String(t.name || t.description || `Task #${taskId}`),
+          task_status: String(t.status || ''),
+          llm_profile_ids: llmProfileIds,
+          active_llm_profile_id: activeId,
+          active_profile_name: matchedProfile?.name || (llmProfileIds.length === 0 ? '节点默认池' : `#${llmProfileIds[0]}`),
+          active_model: matchedProfile?.model || '-',
+          llm_rotate: Boolean(t.llm_rotate),
+          llm_failover_state: String(t.llm_failover_state || ''),
+          input_tokens: Number(tok.input_tokens || 0),
+          output_tokens: Number(tok.output_tokens || 0),
+          cache_read_tokens: Number(tok.cache_read_tokens || 0),
+          available_profiles: availableProfiles,
+        });
+      }
+    }
+
+    rows.sort((a, b) => {
+      const aActive = ['running', 'paused', 'queued'].includes(a.task_status.toLowerCase()) ? 1 : 0;
+      const bActive = ['running', 'paused', 'queued'].includes(b.task_status.toLowerCase()) ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      return b.task_id.localeCompare(a.task_id, undefined, { numeric: true });
+    });
+
+    res.json({ tasks: rows });
+  });
+
+  app.post('/api/cluster/task-llm/batch-update', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        targets?: Array<{ node_id: string; task_id: string }>;
+        llm_template_ids?: string[];
+        llm_profile_ids?: Array<number | string>;
+        active_llm_profile_id?: number;
+        llm_rotate?: boolean;
+        auto_sync_missing_llm?: boolean;
+      };
+      const targets = Array.isArray(body.targets)
+        ? body.targets.filter((t) => t && t.node_id && t.task_id)
+        : [];
+      if (targets.length === 0) {
+        res.status(400).json({ error: '请至少选择一个目标任务' });
+        return;
+      }
+
+      const tplIds = Array.isArray(body.llm_template_ids)
+        ? body.llm_template_ids.filter((id) => typeof id === 'string' && id.trim() !== '')
+        : [];
+      const explicitProfileIds = Array.isArray(body.llm_profile_ids)
+        ? body.llm_profile_ids.map((x) => Number(x)).filter((n) => Number.isSafeInteger(n) && n > 0)
+        : [];
+
+      const results: BatchTaskLLMUpdateResult[] = [];
+      const touchedNodes = new Set<string>();
+      const nodeProfilePromiseCache = new Map<string, Promise<number[]>>();
+
+      await runWithConcurrency(targets, 4, async (target) => {
+        const node = db.getNode(target.node_id);
+        if (!node) {
+          results.push({
+            node_id: target.node_id,
+            node_name: target.node_id,
+            task_id: target.task_id,
+            ok: false,
+            error: '节点不存在',
+          });
+          return;
+        }
+        try {
+          let resolvedIds = explicitProfileIds;
+          if (tplIds.length > 0) {
+            let p = nodeProfilePromiseCache.get(node.id);
+            if (!p) {
+              p = orchestrator
+                .resolveRemoteLlmProfileIds(node, tplIds, body.auto_sync_missing_llm !== false)
+                .catch((err) => {
+                  nodeProfilePromiseCache.delete(node.id);
+                  throw err;
+                });
+              nodeProfilePromiseCache.set(node.id, p);
+            }
+            resolvedIds = await p;
+          }
+          const out = await artexClient.updateTaskLLMProfiles(node, target.task_id, {
+            llm_profile_ids: resolvedIds,
+            active_llm_profile_id:
+              typeof body.active_llm_profile_id === 'number' && body.active_llm_profile_id > 0
+                ? body.active_llm_profile_id
+                : undefined,
+            llm_rotate: body.llm_rotate,
+          });
+          const nextIds = Array.isArray(out.llm_profile_ids)
+            ? (out.llm_profile_ids as number[])
+            : resolvedIds;
+          const nextActive = typeof out.active_llm_profile_id === 'number' ? out.active_llm_profile_id : null;
+          const nextRotate = typeof out.llm_rotate === 'boolean' ? out.llm_rotate : body.llm_rotate;
+          patchCachedSnapshotTaskLlm(node.id, target.task_id, {
+            llm_profile_ids: nextIds,
+            active_llm_profile_id: nextActive,
+            llm_rotate: nextRotate,
+          });
+          touchedNodes.add(node.id);
+          results.push({
+            node_id: node.id,
+            node_name: node.name,
+            task_id: target.task_id,
+            ok: true,
+            llm_profile_ids: nextIds,
+            active_llm_profile_id: nextActive,
+            llm_rotate: nextRotate,
+          });
+        } catch (err) {
+          results.push({
+            node_id: node.id,
+            node_name: node.name,
+            task_id: target.task_id,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
+
+      const okCount = results.filter((r) => r.ok).length;
+      db.addLog({
+        level: okCount === results.length ? 'info' : 'warn',
+        category: 'llm',
+        title: `批量切换 ${results.length} 个任务独立 LLM 模型`,
+        detail: `成功 ${okCount}/${results.length}`,
+      });
+      if (touchedNodes.size > 0) {
+        void orchestrator.syncClusterQuiet(Array.from(touchedNodes));
+      }
+      res.json({ results });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // ── Serve Built Frontend SPA ──────────────────────────────────────────────

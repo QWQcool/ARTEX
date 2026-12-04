@@ -5,6 +5,8 @@ import type {
   DirectProbeResult,
   LLMTemplatePublic,
   NodePublic,
+  TaskLLMRecordItem,
+  TaskModelTokenStat,
 } from './types.js';
 
 export interface NormalizedArtexUrl {
@@ -412,6 +414,172 @@ export class ArtexClient {
     if (status !== 200) {
       throw new Error(`下发 LLM Profile 失败 (${status}): ${data?.error || JSON.stringify(data)}`);
     }
+  }
+
+  async getTask(node: NodePublic, taskId: string): Promise<Record<string, unknown>> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<Record<string, unknown>>(
+      node,
+      'GET',
+      `/api/tasks/${encodeURIComponent(taskId)}`,
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/tasks/${taskId} 失败 (${status}): ${String(data?.error || '')}`);
+    }
+    return data;
+  }
+
+  async updateTaskLLMProfiles(
+    node: NodePublic,
+    taskId: string,
+    payload: {
+      llm_profile_ids: number[];
+      active_llm_profile_id?: number;
+      llm_rotate?: boolean;
+    },
+  ): Promise<Record<string, unknown>> {
+    const token = await this.ensureJWT(node);
+    const body: Record<string, unknown> = {
+      llm_profile_ids: payload.llm_profile_ids,
+    };
+    if (payload.active_llm_profile_id !== undefined && payload.active_llm_profile_id > 0) {
+      body.active_llm_profile_id = payload.active_llm_profile_id;
+    }
+    if (payload.llm_rotate !== undefined) {
+      body.llm_rotate = payload.llm_rotate;
+    }
+    const { status, data } = await this.request<Record<string, unknown>>(
+      node,
+      'PUT',
+      `/api/tasks/${encodeURIComponent(taskId)}/llm`,
+      { token, body },
+    );
+    if (status < 200 || status >= 300) {
+      throw new Error(`PUT /api/tasks/${taskId}/llm 失败 (${status}): ${String(data?.error || '')}`);
+    }
+    return data;
+  }
+
+  async listLLMRecords(
+    node: NodePublic,
+    opts: { task: string; session?: string; model?: string; page?: number; size?: number },
+  ): Promise<{ records: TaskLLMRecordItem[]; total: number }> {
+    const token = await this.ensureJWT(node);
+    const q = new URLSearchParams({
+      task: opts.task,
+      page: String(Math.max(0, Number(opts.page) || 0)),
+      size: String(Math.max(1, Math.min(100, Number(opts.size) || 30))),
+    });
+    if (opts.session?.trim()) q.set('session', opts.session.trim());
+    if (opts.model?.trim()) q.set('model', opts.model.trim());
+    const { status, data } = await this.request<{
+      records?: TaskLLMRecordItem[];
+      total?: number;
+      error?: string;
+    }>(node, 'GET', `/api/llm/records?${q.toString()}`, { token, timeoutMs: 25000 });
+    if (status !== 200) {
+      throw new Error(`GET /api/llm/records 失败 (${status}): ${data?.error || ''}`);
+    }
+    return {
+      records: Array.isArray(data.records) ? data.records : [],
+      total: Number(data.total || 0),
+    };
+  }
+
+  async getLLMRecordDetail(node: NodePublic, recordId: number): Promise<TaskLLMRecordItem> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<TaskLLMRecordItem & { error?: string }>(
+      node,
+      'GET',
+      `/api/llm/records/${recordId}`,
+      { token, timeoutMs: 25000 },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/llm/records/${recordId} 失败 (${status}): ${data?.error || ''}`);
+    }
+    return data;
+  }
+
+  async deleteTaskLLMRecords(node: NodePublic, taskId: string): Promise<{ deleted: number }> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{ deleted?: number; error?: string }>(
+      node,
+      'DELETE',
+      `/api/llm/records?task=${encodeURIComponent(taskId)}`,
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`DELETE /api/llm/records 失败 (${status}): ${data?.error || ''}`);
+    }
+    return { deleted: Number(data.deleted || 0) };
+  }
+
+  async getTaskTokenByModel(node: NodePublic, taskId: string): Promise<TaskModelTokenStat[]> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{ models?: TaskModelTokenStat[]; error?: string }>(
+      node,
+      'GET',
+      `/api/llm/records/by-model?task=${encodeURIComponent(taskId)}`,
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/llm/records/by-model 失败 (${status}): ${data?.error || ''}`);
+    }
+    return Array.isArray(data.models) ? data.models : [];
+  }
+
+  async getTaskLLMContextSummary(
+    node: NodePublic,
+    taskId: string,
+    days = 30,
+  ): Promise<{ enabled: boolean; by_worker_model: Array<Record<string, unknown>>; top_tasks: Array<Record<string, unknown>> }> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{
+      enabled?: boolean;
+      by_worker_model?: Array<Record<string, unknown>>;
+      top_tasks?: Array<Record<string, unknown>>;
+      error?: string;
+    }>(
+      node,
+      'GET',
+      `/api/llm/context/summary?days=${Math.max(1, days)}&task=${encodeURIComponent(taskId)}`,
+      { token },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/llm/context/summary 失败 (${status}): ${data?.error || ''}`);
+    }
+    return {
+      enabled: Boolean(data.enabled),
+      by_worker_model: Array.isArray(data.by_worker_model) ? data.by_worker_model : [],
+      top_tasks: Array.isArray(data.top_tasks) ? data.top_tasks : [],
+    };
+  }
+
+  async listTaskActivities(
+    node: NodePublic,
+    taskId: string,
+    since = 0,
+    limit = 500,
+  ): Promise<{ items: Array<Record<string, unknown>>; cursor: number }> {
+    const token = await this.ensureJWT(node);
+    const { status, data } = await this.request<{
+      items?: Array<Record<string, unknown>>;
+      cursor?: number;
+      error?: string;
+    }>(
+      node,
+      'GET',
+      `/api/exploration/activity?task=${encodeURIComponent(taskId)}&since=${since}&limit=${limit}`,
+      { token, timeoutMs: 25000 },
+    );
+    if (status !== 200) {
+      throw new Error(`GET /api/exploration/activity 失败 (${status}): ${data?.error || ''}`);
+    }
+    return {
+      items: Array.isArray(data.items) ? data.items : [],
+      cursor: Number(data.cursor ?? 0),
+    };
   }
 
   async getStats(node: NodePublic): Promise<Record<string, unknown>> {

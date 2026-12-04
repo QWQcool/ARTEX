@@ -890,3 +890,91 @@ export interface TunnelInfo {
   url: string;
   createdAt: string;
 }
+
+export interface TaskLLMRecordItem {
+  id: number;
+  ts: string;
+  model: string;
+  profile_name: string;
+  session_id: string;
+  task_id: string;
+  worker: string;
+  latency_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read: number;
+  cache_write: number;
+  status: string;
+  error?: string;
+  request_body?: string;
+  response_body?: string;
+  raw_request?: string;
+  raw_response?: string;
+}
+
+export interface TaskModelTokenStat {
+  model: string;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+export interface TaskLLMProfileOption {
+  id: number;
+  name: string;
+  model: string;
+  format: string;
+  is_default?: boolean;
+  priority?: number;
+}
+
+export interface TaskLLMStateResponse {
+  node_id: string;
+  node_name: string;
+  task_id: string;
+  task_name: string;
+  task_status: string;
+  llm_profile_ids: number[];
+  active_llm_profile_id: number | null;
+  llm_rotate: boolean;
+  llm_failover_state: string;
+  llm_failover_reason: string;
+  available_profiles: TaskLLMProfileOption[];
+  by_model: TaskModelTokenStat[];
+  context_summary: {
+    enabled: boolean;
+    by_worker_model: Array<Record<string, unknown>>;
+    top_tasks: Array<Record<string, unknown>>;
+  };
+}
+
+export interface ClusterTaskLLMRow {
+  node_id: string;
+  node_name: string;
+  task_id: string;
+  task_name: string;
+  task_status: string;
+  llm_profile_ids: number[];
+  active_llm_profile_id: number | null;
+  active_profile_name: string;
+  active_model: string;
+  llm_rotate: boolean;
+  llm_failover_state: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  available_profiles: TaskLLMProfileOption[];
+}
+
+export interface BatchTaskLLMUpdateResult {
+  node_id: string;
+  node_name: string;
+  task_id: string;
+  ok: boolean;
+  llm_profile_ids?: number[];
+  active_llm_profile_id?: number | null;
+  llm_rotate?: boolean;
+  error?: string;
+}
