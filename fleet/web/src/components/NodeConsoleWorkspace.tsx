@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ExternalLink, KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { NodePublic, SsoSessionInfo } from '../types';
 import { BTN_PRIMARY, BTN_SECONDARY, SELECT_CLS } from './ui';
@@ -23,14 +23,42 @@ export const NodeConsoleWorkspace: React.FC<NodeConsoleWorkspaceProps> = ({
   onOpenCredsModal,
 }) => {
   const [currentPath, setCurrentPath] = useState(
-    taskId ? `/function/tasks/detail/?id=${encodeURIComponent(taskId)}&tab=sessions` : '/',
+    taskId ? `/function/tasks/detail/?id=${encodeURIComponent(taskId)}&tab=sessions` : '/function/tasks/',
   );
   const [iframeLoaded, setIframeLoaded] = useState(false);
+  const [slowLoad, setSlowLoad] = useState(false);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
   const currentNode = nodes.find((n) => n.id === session.node_id) || null;
 
   useEffect(() => {
     setIframeLoaded(false);
+    setSlowLoad(false);
   }, [session.sso_url]);
+
+  useEffect(() => {
+    if (loading || iframeLoaded) {
+      setSlowLoad(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSlowLoad(true);
+    }, 10_000);
+    return () => window.clearTimeout(timer);
+  }, [loading, iframeLoaded, session.sso_url]);
+
+  const handleIframeLoad = () => {
+    try {
+      const locPath = iframeRef.current?.contentWindow?.location?.pathname || '';
+      if (locPath.startsWith('/__fleet_node_sso')) {
+        // Keep the loading overlay active until the post-SSO target route finishes loading.
+        return;
+      }
+    } catch {
+      // Cross-origin fallback: treat load as ready.
+    }
+    setIframeLoaded(true);
+    setSlowLoad(false);
+  };
 
   const quickSections: Array<{ label: string; path: string }> = [
     ...(taskId
@@ -68,8 +96,8 @@ export const NodeConsoleWorkspace: React.FC<NodeConsoleWorkspaceProps> = ({
               <select
                 value={session.node_id}
                 onChange={(e) => {
-                  setCurrentPath('/');
-                  onSwitchNode(e.target.value, '/');
+                  setCurrentPath('/function/tasks/');
+                  onSwitchNode(e.target.value, '/function/tasks/');
                 }}
                 disabled={loading}
                 className={`${SELECT_CLS} h-7 text-xs px-2`}
@@ -103,7 +131,7 @@ export const NodeConsoleWorkspace: React.FC<NodeConsoleWorkspaceProps> = ({
 
         <div className="flex items-center gap-2 shrink-0">
           <span
-            title={session.sso_error || undefined}
+            title={session.sso_error || `已通过同端口 :${session.proxy_port} 反代接入（无需额外放行高位端口）`}
             className={`hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] ${
               session.auto_logged_in
                 ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30'
@@ -144,7 +172,7 @@ export const NodeConsoleWorkspace: React.FC<NodeConsoleWorkspaceProps> = ({
             target="_blank"
             rel="noreferrer"
             className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-            title="在新标签页中打开此子节点原生面板"
+            title="在同源新标签页中打开此子节点原生面板"
           >
             <ExternalLink className="w-3.5 h-3.5" /> 新标签页
           </a>
@@ -154,14 +182,37 @@ export const NodeConsoleWorkspace: React.FC<NodeConsoleWorkspaceProps> = ({
       {/* Embedded Native ARTEX UI */}
       <div className="relative flex-1 min-h-0 bg-canvas">
         {(loading || !iframeLoaded) && (
-          <div className="absolute inset-0 z-10 bg-canvas/85 backdrop-blur-[1px] flex items-center justify-center text-xs text-ink-muted">
-            {loading ? '正在打通节点反代并注入免密凭据...' : '正在加载子节点原生 WebUI 资源...'}
+          <div className="absolute inset-0 z-10 bg-canvas/85 backdrop-blur-[1px] flex flex-col items-center justify-center gap-3 px-4 text-xs text-ink-muted">
+            <div>
+              {loading ? '正在打通节点同端口反代并注入免密凭据...' : '正在加载子节点原生 WebUI 资源...'}
+            </div>
+            {slowLoad && !loading && (
+              <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-ink-secondary">
+                <span>加载耗时较长（跨机转发中），可继续等待或尝试：</span>
+                <button
+                  type="button"
+                  onClick={() => onSwitchNode(session.node_id, currentPath)}
+                  className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                >
+                  <RefreshCw className="w-3 h-3" /> 重新加载
+                </button>
+                <a
+                  href={session.direct_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                >
+                  <ExternalLink className="w-3 h-3" /> 新标签页打开
+                </a>
+              </div>
+            )}
           </div>
         )}
         <iframe
+          ref={iframeRef}
           key={`${session.node_id}:${session.sso_url}`}
           src={session.sso_url}
-          onLoad={() => setIframeLoaded(true)}
+          onLoad={handleIframeLoad}
           title={`ARTEX 子面板 · ${session.node_name}`}
           className="w-full h-full border-0 bg-surface"
         />

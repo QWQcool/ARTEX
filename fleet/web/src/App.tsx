@@ -263,7 +263,7 @@ export const App: React.FC = () => {
       if (!nodeId) return;
       const defaultPath =
         nextPath ||
-        (taskId ? `/function/tasks/detail/?id=${encodeURIComponent(taskId)}&tab=sessions` : '/');
+        (taskId ? `/function/tasks/detail/?id=${encodeURIComponent(taskId)}&tab=sessions` : '/function/tasks/');
       setSsoLoading(true);
       try {
         const session = await apiFetch<SsoSessionInfo>(`/api/nodes/${nodeId}/sso-session`, {

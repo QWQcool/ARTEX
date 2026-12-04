@@ -6,12 +6,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import zlib from 'node:zlib';
+import { ArtexClient } from '../artex-client.js';
+import type { FleetConfig } from '../config.js';
 import { FleetDB } from '../db.js';
-import { hydrateLazyActivityDetails } from '../deployer.js';
+import { FleetOrchestrator, hydrateLazyActivityDetails } from '../deployer.js';
 import {
   NodeProxyManager,
+  PROXY_NODE_COOKIE,
+  isArtexSubpanelPath,
+  isFleetExclusiveApiPath,
+  normalizeSubpanelEntryPath,
+  parseCookies,
   renderSsoBootstrapHtml,
   sanitizeNextPath,
+  stripCookieFromHeader,
   stripFramingHeaders,
 } from '../node-proxy.js';
 import {
@@ -20,6 +29,8 @@ import {
   renderCredentialsExport,
 } from '../phase3.js';
 import { parseArtexHealthJson } from '../preflight.js';
+import { createApiApp } from '../routes.js';
+import { TunnelManager } from '../tunnel.js';
 import type { ArchivedActivityRecord, SessionIndexRecord } from '../types.js';
 
 function makeSession(overrides: Partial<SessionIndexRecord> = {}): SessionIndexRecord {
@@ -423,6 +434,276 @@ test('getArchivedDetailsMap and hydrateLazyActivityDetails backfill lazy empty d
     assert.equal(after.get(10), 'full-detail-10');
     assert.equal(after.get(11), 'already cached table');
   } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function rawHttpGet(
+  urlStr: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const req = http.request(
+      {
+        hostname: u.hostname,
+        port: Number(u.port || 80),
+        path: `${u.pathname}${u.search}`,
+        method: 'GET',
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode || 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('same-port proxy path helpers, cookie signing, and token cleanup behave safely', () => {
+  assert.equal(normalizeSubpanelEntryPath('/'), '/function/tasks/');
+  assert.equal(normalizeSubpanelEntryPath(''), '/function/tasks/');
+  assert.equal(normalizeSubpanelEntryPath('https://evil.test/x'), '/function/tasks/');
+  assert.equal(normalizeSubpanelEntryPath('/system/llm/'), '/system/llm/');
+
+  assert.equal(isFleetExclusiveApiPath('/api/nodes'), true);
+  assert.equal(isFleetExclusiveApiPath('/api/nodes/123/sso-session'), true);
+  assert.equal(isFleetExclusiveApiPath('/api/intercepts/pending'), true);
+  assert.equal(isFleetExclusiveApiPath('/api/intercept/pending'), false);
+  assert.equal(isFleetExclusiveApiPath('/api/health'), false);
+  assert.equal(isFleetExclusiveApiPath('/api/task-templates'), false);
+  assert.equal(isFleetExclusiveApiPath('/api/tasks'), false);
+
+  assert.equal(isArtexSubpanelPath('/_next/static/chunks/main.js'), true);
+  assert.equal(isArtexSubpanelPath('/function/tasks/'), true);
+  assert.equal(isArtexSubpanelPath('/system/llm/'), true);
+  assert.equal(isArtexSubpanelPath('/'), false);
+  assert.equal(isArtexSubpanelPath('/', 'iframe'), true);
+  assert.equal(isArtexSubpanelPath('/api/health'), false);
+
+  const parsed = parseCookies('foo=bar%20baz; __fleet_proxy_node=node-1.sig; theme=dark');
+  assert.equal(parsed.foo, 'bar baz');
+  assert.equal(parsed.__fleet_proxy_node, 'node-1.sig');
+  assert.equal(
+    stripCookieFromHeader('foo=1; __fleet_proxy_node=node-1.sig; theme=dark', PROXY_NODE_COOKIE),
+    'foo=1; theme=dark',
+  );
+  assert.equal(stripCookieFromHeader('__fleet_proxy_node=node-1.sig', PROXY_NODE_COOKIE), undefined);
+
+  const mgr = new NodeProxyManager('127.0.0.1', 'unit-test-secret');
+  const setCookie = mgr.buildProxySetCookieHeader('node-1');
+  const cookiePair = setCookie.split(';')[0];
+  assert.equal(mgr.verifyProxyCookie(cookiePair), 'node-1');
+  assert.equal(mgr.verifyProxyCookie(`${PROXY_NODE_COOKIE}=node-1.tampered`), null);
+
+  const emptyJwtHtml = renderSsoBootstrapHtml('', '/login');
+  assert.ok(emptyJwtHtml.includes('localStorage.removeItem("artex_token")'));
+  assert.ok(emptyJwtHtml.includes('document.cookie = "artex_token=; path=/; max-age=0;'));
+
+  const validJwtHtml = renderSsoBootstrapHtml('jwt-abc', '/function/tasks/');
+  assert.ok(validJwtHtml.includes('localStorage.setItem("artex_token", token)'));
+  assert.ok(validJwtHtml.includes('artex_token=1; path=/; max-age=604800; SameSite=Lax'));
+});
+
+test('createApiApp proxies subpanels over the main port with gzip, caching, API disambiguation, and self-healing retry', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-sameport-'));
+  const masterKey = crypto.randomBytes(32);
+  const db = new FleetDB(path.join(dir, 'fleet.db'), masterKey);
+
+  const largeJs = `console.log("artex chunk ok");\n${'/* filler */\n'.repeat(250)}`;
+  let seenUpstreamCookie = '';
+  const mockArtex = http.createServer((req, res) => {
+    seenUpstreamCookie = req.headers.cookie || '';
+    if (req.url === '/api/auth/login' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: 'upstream-artex-jwt' }));
+      return;
+    }
+    if (req.url === '/api/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, service: 'artex', version: 'upstream-mock' }));
+      return;
+    }
+    if (req.url === '/api/task-templates') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ source: 'upstream-artex-templates', items: [] }));
+      return;
+    }
+    if (req.url === '/api/tasks') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ source: 'upstream-artex-tasks', tasks: [{ id: 1 }] }));
+      return;
+    }
+    if (req.url === '/_next/static/chunks/main.js') {
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'X-Frame-Options': 'DENY',
+        'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'",
+      });
+      res.end(largeJs);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<html><body>ARTEX Mock Page</body></html>');
+  });
+  await new Promise<void>((resolve) => mockArtex.listen(0, '127.0.0.1', resolve));
+  const mockAddr = mockArtex.address();
+  assert.ok(mockAddr && typeof mockAddr !== 'string');
+  const mockUrl = `http://127.0.0.1:${mockAddr.port}`;
+
+  const node = db.createNode({
+    name: 'mock-node',
+    host: '127.0.0.1',
+    access_mode: 'direct',
+    artex_port: mockAddr.port,
+    artex_password: 'mock-password',
+  });
+
+  const config: FleetConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    fleetRoot: dir,
+    webDistDir: path.join(dir, 'nonexistent-web-dist'),
+    dataDir: dir,
+    backupsDir: path.join(dir, 'backups'),
+    attachmentsDir: path.join(dir, 'attachments'),
+    masterKey: '',
+    adminPassword: '',
+    defaultSkillsDir: '',
+    defaultImagePrefix: 'ghcr.io/qwqcool/artex',
+    defaultGitRepo: 'https://github.com/QWQcool/ARTEX.git',
+    defaultGitBranch: 'main',
+  };
+
+  const tunnels = new TunnelManager(db);
+  const proxySecret = crypto.createHmac('sha256', masterKey).update('test-proxy').digest('hex');
+  const nodeProxies = new NodeProxyManager('127.0.0.1', proxySecret);
+  const artexClient = new ArtexClient(db, tunnels);
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+  const app = createApiApp({
+    config,
+    db,
+    masterKey,
+    tunnels,
+    nodeProxies,
+    artexClient,
+    orchestrator,
+  });
+
+  const fleetServer = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => fleetServer.once('listening', resolve));
+  const fleetAddr = fleetServer.address();
+  assert.ok(fleetAddr && typeof fleetAddr !== 'string');
+  const fleetBaseUrl = `http://127.0.0.1:${fleetAddr.port}`;
+  config.port = fleetAddr.port;
+
+  try {
+    const ssoRes = await fetch(`${fleetBaseUrl}/api/nodes/${node.id}/sso-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({ next_path: '/' }),
+    });
+    assert.equal(ssoRes.status, 200);
+    const setCookieHeader = ssoRes.headers.get('set-cookie') || '';
+    assert.ok(setCookieHeader.includes(`${PROXY_NODE_COOKIE}=`));
+    const cookiePair = setCookieHeader.split(';')[0];
+
+    const ssoJson = (await ssoRes.json()) as {
+      proxy_port: number;
+      auto_logged_in: boolean;
+      sso_url: string;
+      direct_url: string;
+    };
+    assert.equal(ssoJson.proxy_port, fleetAddr.port);
+    assert.equal(ssoJson.auto_logged_in, true);
+    assert.ok(ssoJson.sso_url.startsWith(`/__fleet_node_sso/${node.id}?ticket=`));
+    assert.equal(ssoJson.direct_url, '/function/tasks/');
+
+    // Redeem SSO bootstrap ticket once (replay must return 410)
+    const bootRes = await rawHttpGet(`${fleetBaseUrl}${ssoJson.sso_url}`);
+    assert.equal(bootRes.status, 200);
+    assert.ok(bootRes.body.toString('utf8').includes('upstream-artex-jwt'));
+    const replayRes = await rawHttpGet(`${fleetBaseUrl}${ssoJson.sso_url}`);
+    assert.equal(replayRes.status, 410);
+
+    // Subpanel iframe root redirects directly to /function/tasks/
+    const iframeRootRes = await rawHttpGet(`${fleetBaseUrl}/`, {
+      Cookie: cookiePair,
+      'Sec-Fetch-Dest': 'iframe',
+    });
+    assert.equal(iframeRootRes.status, 302);
+    assert.equal(iframeRootRes.headers.location, '/function/tasks/');
+
+    // Static chunk uses gzip + immutable caching + strips framing headers + strips proxy cookie
+    const chunkRes = await rawHttpGet(`${fleetBaseUrl}/_next/static/chunks/main.js`, {
+      Cookie: `${cookiePair}; artex_token=1`,
+      'Accept-Encoding': 'gzip, deflate',
+    });
+    assert.equal(chunkRes.status, 200);
+    assert.equal(chunkRes.headers['content-encoding'], 'gzip');
+    assert.equal(chunkRes.headers['cache-control'], 'public, max-age=31536000, immutable');
+    assert.equal(chunkRes.headers['x-frame-options'], undefined);
+    assert.ok(!String(chunkRes.headers['content-security-policy'] || '').includes('frame-ancestors'));
+    assert.equal(zlib.gunzipSync(chunkRes.body).toString('utf8'), largeJs);
+    assert.ok(!seenUpstreamCookie.includes(PROXY_NODE_COOKIE));
+    assert.ok(seenUpstreamCookie.includes('artex_token=1'));
+
+    // Shared /api/health & /api/task-templates disambiguation even with proxy cookie present
+    const fleetHealth = await rawHttpGet(`${fleetBaseUrl}/api/health`, {
+      Cookie: cookiePair,
+      'X-Fleet-API': '1',
+    });
+    assert.equal(fleetHealth.status, 200);
+    const fleetHealthBody = JSON.parse(fleetHealth.body.toString('utf8')) as {
+      ok?: boolean;
+      total_nodes?: number;
+      service?: string;
+    };
+    assert.equal(fleetHealthBody.ok, true);
+    assert.equal(fleetHealthBody.total_nodes, 1);
+    assert.equal(fleetHealthBody.service, undefined);
+
+    const artexHealth = await rawHttpGet(`${fleetBaseUrl}/api/health`, {
+      Cookie: cookiePair,
+    });
+    assert.equal(artexHealth.status, 200);
+    assert.equal(JSON.parse(artexHealth.body.toString('utf8')).version, 'upstream-mock');
+
+    const fleetTpls = await rawHttpGet(`${fleetBaseUrl}/api/task-templates`, {
+      Cookie: cookiePair,
+      'X-Fleet-API': '1',
+    });
+    assert.equal(fleetTpls.status, 200);
+    assert.ok(Array.isArray(JSON.parse(fleetTpls.body.toString('utf8')).templates));
+
+    const artexTpls = await rawHttpGet(`${fleetBaseUrl}/api/task-templates`, {
+      Cookie: cookiePair,
+    });
+    assert.equal(artexTpls.status, 200);
+    assert.equal(JSON.parse(artexTpls.body.toString('utf8')).source, 'upstream-artex-templates');
+
+    // Self-healing retry when cached target URL becomes unreachable
+    nodeProxies.registerTarget(node.id, 'http://127.0.0.1:1', async () => mockUrl);
+    const healedTasks = await rawHttpGet(`${fleetBaseUrl}/api/tasks`, { Cookie: cookiePair });
+    assert.equal(healedTasks.status, 200);
+    assert.equal(JSON.parse(healedTasks.body.toString('utf8')).source, 'upstream-artex-tasks');
+  } finally {
+    nodeProxies.closeAll();
+    tunnels.closeAll();
+    fleetServer.close();
+    fleetServer.closeAllConnections?.();
+    mockArtex.close();
+    mockArtex.closeAllConnections?.();
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }

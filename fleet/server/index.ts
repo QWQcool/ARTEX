@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ArtexClient } from './artex-client.js';
@@ -20,7 +21,11 @@ function main(): void {
   const dbPath = path.join(config.dataDir, 'fleet.db');
   const db = new FleetDB(dbPath, masterKey);
   const tunnels = new TunnelManager(db);
-  const nodeProxies = new NodeProxyManager(config.host);
+  const proxyCookieSecret = crypto
+    .createHmac('sha256', masterKey)
+    .update('artex-fleet-node-proxy-v1')
+    .digest('hex');
+  const nodeProxies = new NodeProxyManager(config.host, proxyCookieSecret);
   const artexClient = new ArtexClient(db, tunnels);
   const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
   const scheduler = new AutoSyncScheduler(db, orchestrator);
@@ -45,6 +50,8 @@ function main(): void {
     }
     scheduler.start();
   });
+
+  nodeProxies.attachUpgradeHandler(server);
 
   const shutdown = () => {
     console.log('\n[ArtexFleet] Shutting down...');

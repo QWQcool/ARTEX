@@ -18,7 +18,12 @@ import {
   renderCredentialsExport,
   renderSessionArchiveMarkdown,
 } from './phase3.js';
-import type { NodeProxyManager } from './node-proxy.js';
+import {
+  isArtexSubpanelPath,
+  isFleetExclusiveApiPath,
+  normalizeSubpanelEntryPath,
+  type NodeProxyManager,
+} from './node-proxy.js';
 import { runPreflight } from './preflight.js';
 import { SSHConnection, shellQuote } from './ssh.js';
 import type { AutoSyncScheduler } from './scheduler.js';
@@ -85,7 +90,6 @@ export interface RouterDeps {
 export function createApiApp(deps: RouterDeps): express.Express {
   const { config, db, masterKey, tunnels, nodeProxies, artexClient, orchestrator, scheduler } = deps;
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
 
   const panelSecret = crypto
     .createHmac('sha256', masterKey)
@@ -93,6 +97,62 @@ export function createApiApp(deps: RouterDeps): express.Express {
     .digest('hex');
 
   const panelAuthEnabled = config.adminPassword !== '';
+
+  // Mount same-port ARTEX subpanel reverse proxy BEFORE express.json() so streamed
+  // POST/PUT/PATCH bodies and SSE streams pass straight through unmodified.
+  if (nodeProxies) {
+    nodeProxies.setFallbackResolver(async (nodeId) => {
+      const node = db.getNode(nodeId);
+      if (!node) return null;
+      return artexClient.resolveBaseUrl(node);
+    });
+
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      const ssoMatch = /^\/__fleet_node_sso\/([^/]+)$/.exec(req.path);
+      if (ssoMatch) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          res.status(405).send('Method Not Allowed');
+          return;
+        }
+        nodeProxies.handleSsoBootstrap(req, res, decodeURIComponent(ssoMatch[1]), true);
+        return;
+      }
+
+      const proxiedNodeId = nodeProxies.verifyProxyCookie(req.headers.cookie);
+      if (!proxiedNodeId) {
+        next();
+        return;
+      }
+
+      const reqPath = req.path;
+      const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+      if (reqPath === '/' && secFetchDest === 'iframe') {
+        res.redirect(302, '/function/tasks/');
+        return;
+      }
+
+      if (isArtexSubpanelPath(reqPath, secFetchDest)) {
+        void nodeProxies.proxyHttpRequest(req, res, proxiedNodeId);
+        return;
+      }
+
+      if (reqPath.startsWith('/api/')) {
+        const isExplicitFleet = req.headers['x-fleet-api'] === '1';
+        const isExclusive = isFleetExclusiveApiPath(reqPath);
+        const authHeader = req.headers.authorization || '';
+        const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const hasFleetPanelToken = bearer !== '' && verifyPanelToken(bearer, panelSecret);
+        if (!isExplicitFleet && !isExclusive && !hasFleetPanelToken) {
+          void nodeProxies.proxyHttpRequest(req, res, proxiedNodeId);
+          return;
+        }
+      }
+
+      next();
+    });
+  }
+
+  app.use(express.json({ limit: '10mb' }));
 
   // Panel auth middleware (only active when FLEET_ADMIN_PASSWORD is set)
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
@@ -362,6 +422,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   app.delete('/api/nodes/:id/tunnel', (req, res) => {
     nodeProxies?.closeProxy(req.params.id);
+    nodeProxies?.unregisterTarget(req.params.id);
     const closed = tunnels.closeTunnel(req.params.id);
     res.json({ ok: closed });
   });
@@ -376,7 +437,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
       res.status(404).json({ error: '节点不存在' });
       return;
     }
-    const nextPath = typeof req.body?.next_path === 'string' ? req.body.next_path : '/';
+    const rawNextPath = typeof req.body?.next_path === 'string' ? req.body.next_path : '/function/tasks/';
+    const cleanPath = normalizeSubpanelEntryPath(rawNextPath);
     try {
       const targetBaseUrl = await artexClient.resolveBaseUrl(node);
       let jwt = '';
@@ -386,23 +448,20 @@ export function createApiApp(deps: RouterDeps): express.Express {
       } catch (e) {
         ssoError = e instanceof Error ? e.message : String(e);
       }
-      const proxy = await nodeProxies.ensureProxy(node.id, targetBaseUrl);
-      const ticket = nodeProxies.issueSsoTicket(node.id, jwt, nextPath);
-
-      const rawHost = req.hostname || '127.0.0.1';
-      const formattedHost = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
-      const proxyOrigin = `http://${formattedHost}:${proxy.port}`;
-      const cleanPath = nextPath.startsWith('/') && !nextPath.startsWith('//') ? nextPath : '/';
+      nodeProxies.registerTarget(node.id, targetBaseUrl, () => artexClient.resolveBaseUrl(node));
+      const ticket = nodeProxies.issueSsoTicket(node.id, jwt, cleanPath);
+      const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
+      res.setHeader('Set-Cookie', nodeProxies.buildProxySetCookieHeader(node.id, isSecure));
 
       res.json({
         node_id: node.id,
         node_name: node.name,
-        proxy_port: proxy.port,
+        proxy_port: config.port,
         auto_logged_in: jwt !== '',
         has_saved_password: node.has_artex_password,
         sso_error: ssoError,
-        sso_url: `${proxyOrigin}/__fleet_sso?ticket=${encodeURIComponent(ticket)}`,
-        direct_url: `${proxyOrigin}${cleanPath}`,
+        sso_url: `/__fleet_node_sso/${encodeURIComponent(node.id)}?ticket=${encodeURIComponent(ticket)}`,
+        direct_url: cleanPath,
       });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : String(err) });

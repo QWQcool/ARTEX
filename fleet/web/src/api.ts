@@ -18,6 +18,7 @@ export function onUnauthorized(fn: () => void): void {
 
 export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
+  headers.set('X-Fleet-API', '1');
   const tok = getPanelToken();
   if (tok) {
     headers.set('Authorization', `Bearer ${tok}`);
@@ -51,6 +52,7 @@ export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<
 export async function apiUploadRawFile<T>(url: string, file: File): Promise<T> {
   const headers = new Headers({
     'Content-Type': 'application/octet-stream',
+    'X-Fleet-API': '1',
     'X-File-Name': encodeURIComponent(file.name),
     'X-File-Mime': file.type || 'application/octet-stream',
   });
