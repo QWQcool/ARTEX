@@ -3,7 +3,7 @@ import { ChevronDown, ChevronUp, WrapText } from 'lucide-react';
 import { SEVERITY_META, normalizeReportSeverity } from '../reportParser';
 import { CopyButton } from './CopyButton';
 
-function renderInline(text: string): React.ReactNode[] {
+export function renderInline(text: string): React.ReactNode[] {
   const tokens: React.ReactNode[] = [];
   const regex =
     /(`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\))/g;

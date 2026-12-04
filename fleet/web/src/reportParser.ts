@@ -186,7 +186,10 @@ export function parseArtexReportMarkdown(markdown: string): ParsedArtexReport {
 
     const goalMatch = /^-\s*\*\*(?:任务目标|Task goal)\*\*[：:]\s*(.*)$/i.exec(trimmed);
     if (goalMatch) {
-      goal = goalMatch[1].trim();
+      goal = goalMatch[1]
+        .trim()
+        .replace(/^(?:-\s*)?\*\*(?:任务目标|Task goal)\*\*[：:]\s*/i, '')
+        .trim();
       headerMode = 'goal';
       continue;
     }

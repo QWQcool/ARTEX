@@ -16,7 +16,7 @@ import {
   type ParsedArtexReport,
   type ReportSeverity,
 } from '../reportParser';
-import { MarkdownContent } from './MarkdownContent';
+import { MarkdownContent, renderInline } from './MarkdownContent';
 
 interface StructuredReportViewProps {
   parsed: ParsedArtexReport;
@@ -118,7 +118,7 @@ export const StructuredReportView: React.FC<StructuredReportViewProps> = ({ pars
             <Target className="w-4 h-4 text-brand-fg shrink-0 mt-0.5" />
             <div className="min-w-0 leading-relaxed whitespace-pre-wrap break-words">
               <span className="font-semibold text-ink">任务目标：</span>
-              {parsed.goal}
+              {renderInline(parsed.goal)}
             </div>
           </div>
         )}
