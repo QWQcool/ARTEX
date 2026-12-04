@@ -71,6 +71,16 @@ export async function runWithConcurrency<T>(
   await Promise.all(loops);
 }
 
+const INFRA_JOB_KINDS = new Set<JobKind>([
+  'deploy',
+  'preflight',
+  'start',
+  'stop',
+  'restart',
+  'upgrade',
+  'uninstall',
+]);
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -233,10 +243,17 @@ export class FleetOrchestrator {
           error: msg,
           finished_at: nowIso(),
         });
-        this.db.updateNodeRuntime(node.id, {
-          status: 'error',
-          last_error: msg,
-        });
+        const jobKind = this.db.getJob(jobId)?.kind;
+        if (!jobKind || INFRA_JOB_KINDS.has(jobKind)) {
+          this.db.updateNodeRuntime(node.id, {
+            status: 'error',
+            last_error: msg,
+          });
+        } else {
+          this.db.updateNodeRuntime(node.id, {
+            last_error: msg,
+          });
+        }
       }
 
       const finalNodeRec = this.db.getJobNode(jobId, node.id);

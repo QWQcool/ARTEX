@@ -379,7 +379,13 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const nextPath = typeof req.body?.next_path === 'string' ? req.body.next_path : '/';
     try {
       const targetBaseUrl = await artexClient.resolveBaseUrl(node);
-      const jwt = await artexClient.ensureJWT(node).catch(() => '');
+      let jwt = '';
+      let ssoError = '';
+      try {
+        jwt = await artexClient.ensureJWT(node);
+      } catch (e) {
+        ssoError = e instanceof Error ? e.message : String(e);
+      }
       const proxy = await nodeProxies.ensureProxy(node.id, targetBaseUrl);
       const ticket = nodeProxies.issueSsoTicket(node.id, jwt, nextPath);
 
@@ -393,6 +399,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
         node_name: node.name,
         proxy_port: proxy.port,
         auto_logged_in: jwt !== '',
+        has_saved_password: node.has_artex_password,
+        sso_error: ssoError,
         sso_url: `${proxyOrigin}/__fleet_sso?ticket=${encodeURIComponent(ticket)}`,
         direct_url: `${proxyOrigin}${cleanPath}`,
       });

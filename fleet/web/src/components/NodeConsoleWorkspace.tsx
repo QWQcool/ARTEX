@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowLeft, ExternalLink, KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { NodePublic, SsoSessionInfo } from '../types';
 import { BTN_PRIMARY, BTN_SECONDARY, SELECT_CLS } from './ui';
@@ -25,7 +25,12 @@ export const NodeConsoleWorkspace: React.FC<NodeConsoleWorkspaceProps> = ({
   const [currentPath, setCurrentPath] = useState(
     taskId ? `/function/tasks/detail/?id=${encodeURIComponent(taskId)}&tab=sessions` : '/',
   );
+  const [iframeLoaded, setIframeLoaded] = useState(false);
   const currentNode = nodes.find((n) => n.id === session.node_id) || null;
+
+  useEffect(() => {
+    setIframeLoaded(false);
+  }, [session.sso_url]);
 
   const quickSections: Array<{ label: string; path: string }> = [
     ...(taskId
@@ -98,6 +103,7 @@ export const NodeConsoleWorkspace: React.FC<NodeConsoleWorkspaceProps> = ({
 
         <div className="flex items-center gap-2 shrink-0">
           <span
+            title={session.sso_error || undefined}
             className={`hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] ${
               session.auto_logged_in
                 ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30'
@@ -105,7 +111,11 @@ export const NodeConsoleWorkspace: React.FC<NodeConsoleWorkspaceProps> = ({
             }`}
           >
             <ShieldCheck className="w-3 h-3" />
-            {session.auto_logged_in ? '免密 SSO 已注入' : '未存密码，需手动登录'}
+            {session.auto_logged_in
+              ? '免密 SSO 已注入'
+              : session.has_saved_password
+                ? '自动登录失败，请手动登录'
+                : '未存密码，需手动登录'}
           </span>
 
           {currentNode && (
@@ -143,14 +153,15 @@ export const NodeConsoleWorkspace: React.FC<NodeConsoleWorkspaceProps> = ({
 
       {/* Embedded Native ARTEX UI */}
       <div className="relative flex-1 min-h-0 bg-canvas">
-        {loading && (
-          <div className="absolute inset-0 z-10 bg-canvas/80 backdrop-blur-[1px] flex items-center justify-center text-xs text-ink-muted">
-            正在打通节点反代并注入免密凭据...
+        {(loading || !iframeLoaded) && (
+          <div className="absolute inset-0 z-10 bg-canvas/85 backdrop-blur-[1px] flex items-center justify-center text-xs text-ink-muted">
+            {loading ? '正在打通节点反代并注入免密凭据...' : '正在加载子节点原生 WebUI 资源...'}
           </div>
         )}
         <iframe
           key={`${session.node_id}:${session.sso_url}`}
           src={session.sso_url}
+          onLoad={() => setIframeLoaded(true)}
           title={`ARTEX 子面板 · ${session.node_name}`}
           className="w-full h-full border-0 bg-surface"
         />

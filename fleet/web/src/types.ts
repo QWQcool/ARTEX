@@ -327,6 +327,8 @@ export interface SsoSessionInfo {
   node_name: string;
   proxy_port: number;
   auto_logged_in: boolean;
+  has_saved_password?: boolean;
+  sso_error?: string;
   sso_url: string;
   direct_url: string;
 }

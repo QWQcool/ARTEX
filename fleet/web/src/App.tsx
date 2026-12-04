@@ -275,7 +275,14 @@ export const App: React.FC = () => {
           taskId: taskId !== undefined ? taskId : prev?.session.node_id === nodeId ? prev.taskId : undefined,
         }));
         if (!session.auto_logged_in) {
-          notify('success', '已打开子面板反代（该节点未保存管理员密码，需手动输入密码登录）');
+          if (session.has_saved_password || session.sso_error) {
+            notify(
+              'error',
+              `已打开子面板反代，但自动登录失败（${session.sso_error || '请检查 ARTEX 管理员密码'}），请手动登录`,
+            );
+          } else {
+            notify('success', '已打开子面板反代（该节点未保存管理员密码，需手动输入密码登录）');
+          }
         }
         void refreshAll();
       } catch (err) {
