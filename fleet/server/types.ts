@@ -480,6 +480,14 @@ export interface BroadcastResultItem {
   error?: string;
 }
 
+export interface BroadcastTemplateRecord {
+  id: string;
+  name: string;
+  content: string;
+  is_default: boolean;
+  updated_at: string;
+}
+
 export type FleetLogLevel = 'info' | 'warn' | 'error';
 export type FleetLogCategory =
   | 'dispatch'

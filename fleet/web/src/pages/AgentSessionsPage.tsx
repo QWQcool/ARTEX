@@ -36,6 +36,7 @@ import type {
   AgentActivityItem,
   ArchivedSearchItem,
   BroadcastResultItem,
+  BroadcastTemplateRecord,
   ClusterHighlightsResponse,
   ClusterSummary,
   LLMTemplatePublic,
@@ -253,6 +254,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const sendingChat = Boolean(sendingTasks[activeTaskKey]);
   const [broadcastSending, setBroadcastSending] = useState(false);
   const [broadcastResults, setBroadcastResults] = useState<BroadcastResultItem[] | null>(null);
+  const [broadcastModalOpen, setBroadcastModalOpen] = useState(false);
+  const [broadcastTemplates, setBroadcastTemplates] = useState<BroadcastTemplateRecord[]>([]);
+  const [selectedBroadcastTplId, setSelectedBroadcastTplId] = useState('');
+  const [broadcastTplNameInput, setBroadcastTplNameInput] = useState('');
+  const [broadcastTplIsDefault, setBroadcastTplIsDefault] = useState(false);
+  const [editingBroadcastTpl, setEditingBroadcastTpl] = useState(false);
+  const [savingBroadcastTpl, setSavingBroadcastTpl] = useState(false);
   const chatFileRef = useRef<HTMLInputElement>(null);
   const broadcastFileRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -315,6 +323,17 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
   useEffect(() => {
     void refreshIndex();
+    void apiFetch<{ templates: BroadcastTemplateRecord[] }>('/api/sessions/broadcast-templates')
+      .then((res) => {
+        const list = res.templates || [];
+        setBroadcastTemplates(list);
+        const def = list.find((t) => t.is_default) || list[0];
+        if (def) {
+          setSelectedBroadcastTplId(def.id);
+          setBroadcastText((cur) => cur || def.content);
+        }
+      })
+      .catch(() => {});
     const timer = window.setInterval(() => {
       setNow(Date.now());
       if (!document.hidden) void refreshIndex();
@@ -1044,33 +1063,100 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   };
 
-  const prepareSummaryBroadcast = () => {
-    const existingChecked = Object.values(checkedTargets);
-    if (existingChecked.length === 0) {
-      const pool = filteredSessions
-        .filter((s) => ['running', 'paused', 'queued'].includes(s.task_status.toLowerCase()))
-        .concat(
-          filteredSessions.filter((s) => !['running', 'paused', 'queued'].includes(s.task_status.toLowerCase())),
-        )
-        .slice(0, 20);
-      if (pool.length === 0) {
-        notify('error', '请先点击「收集全集群会话」获取远端节点任务列表');
-        return;
-      }
-      const next: typeof checkedTargets = {};
-      for (const s of pool) {
-        next[`${s.node_id}:${s.task_id}`] = {
-          nodeId: s.node_id,
-          taskId: s.task_id,
-          label: `${s.node_name} #${s.task_id}`,
-        };
-      }
-      setCheckedTargets(next);
+  const selectBroadcastPool = (mode: 'running' | 'active' | 'all') => {
+    const pool =
+      mode === 'running'
+        ? filteredSessions.filter((s) => s.task_status.toLowerCase() === 'running')
+        : mode === 'active'
+          ? filteredSessions.filter((s) => ['running', 'paused', 'queued'].includes(s.task_status.toLowerCase()))
+          : filteredSessions;
+    const next: typeof checkedTargets = {};
+    for (const s of pool) {
+      next[`${s.node_id}:${s.task_id}`] = {
+        nodeId: s.node_id,
+        taskId: s.task_id,
+        label: `${s.node_name} · ${s.task_name || `#${s.task_id}`}`,
+      };
     }
-    setTab('chat');
-    setTaskViewTab('chat');
-    setBroadcastText(DEFAULT_REPORT_PROMPT);
-    window.setTimeout(() => composerRef.current?.focus(), 60);
+    setCheckedTargets(next);
+  };
+
+  const openBroadcastModal = () => {
+    if (sessionsIndex.length === 0) {
+      notify('error', '请先点击「收集全集群会话」获取远端节点任务列表');
+      return;
+    }
+    if (Object.keys(checkedTargets).length === 0) {
+      const runningOnly = filteredSessions.filter((s) => s.task_status.toLowerCase() === 'running');
+      if (runningOnly.length > 0) {
+        selectBroadcastPool('running');
+      } else {
+        selectBroadcastPool('active');
+      }
+    }
+    const def =
+      broadcastTemplates.find((t) => t.id === selectedBroadcastTplId) ||
+      broadcastTemplates.find((t) => t.is_default) ||
+      broadcastTemplates[0];
+    if (!broadcastText.trim()) {
+      setBroadcastText(def?.content || DEFAULT_REPORT_PROMPT);
+    }
+    setBroadcastModalOpen(true);
+  };
+
+  const applyBroadcastTemplate = (tpl: BroadcastTemplateRecord) => {
+    setSelectedBroadcastTplId(tpl.id);
+    setBroadcastText(tpl.content);
+    setBroadcastTplNameInput(tpl.name);
+    setBroadcastTplIsDefault(tpl.is_default);
+  };
+
+  const handleSaveBroadcastTemplate = async (asNew: boolean) => {
+    const name = broadcastTplNameInput.trim();
+    const content = broadcastText.trim();
+    if (!name || !content) {
+      notify('error', '请填写模板名称并在下方输入群发信息内容');
+      return;
+    }
+    setSavingBroadcastTpl(true);
+    try {
+      const res = await apiFetch<{ template: BroadcastTemplateRecord; templates: BroadcastTemplateRecord[] }>(
+        '/api/sessions/broadcast-templates',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            id: asNew ? undefined : selectedBroadcastTplId || undefined,
+            name,
+            content,
+            is_default: broadcastTplIsDefault,
+          }),
+        },
+      );
+      setBroadcastTemplates(res.templates || []);
+      setSelectedBroadcastTplId(res.template.id);
+      setEditingBroadcastTpl(false);
+      notify('success', `已保存群发模板「${res.template.name}」`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingBroadcastTpl(false);
+    }
+  };
+
+  const handleDeleteBroadcastTemplate = async (id: string) => {
+    try {
+      const res = await apiFetch<{ templates: BroadcastTemplateRecord[] }>(
+        `/api/sessions/broadcast-templates/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+      );
+      const list = res.templates || [];
+      setBroadcastTemplates(list);
+      const nextDef = list.find((t) => t.is_default) || list[0];
+      setSelectedBroadcastTplId(nextDef?.id || '');
+      notify('success', '已删除群发模板');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
   };
 
   useLayoutEffect(() => {
@@ -1359,10 +1445,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           <button
             type="button"
             disabled={sessionsIndex.length === 0}
-            onClick={prepareSummaryBroadcast}
+            onClick={openBroadcastModal}
             className={`px-3.5 py-2 flex items-center gap-1.5 ${BTN_ACCENT}`}
           >
-            <Megaphone className="w-3.5 h-3.5" /> 群发进度询问
+            <Megaphone className="w-3.5 h-3.5" /> 群发信息
           </button>
         </div>
       </div>
@@ -1471,9 +1557,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
       {/* Tab 1 (Default): Node -> Task Grouped Workbench */}
       {tab === 'chat' && (
-        <div className="bg-surface border border-line rounded-xl overflow-hidden grid grid-cols-1 lg:grid-cols-12 lg:h-[calc(100vh-340px)] lg:min-h-[480px]">
+        <div className="bg-surface border border-line rounded-xl overflow-hidden grid grid-cols-1 md:grid-cols-12 md:h-[calc(100vh-320px)] md:min-h-[500px]">
           {/* Left Pane: Node -> Task Directory */}
-          <div className="lg:col-span-4 xl:col-span-3 border-b lg:border-b-0 lg:border-r border-line flex flex-col min-h-0">
+          <div className="md:col-span-4 lg:col-span-4 xl:col-span-3 border-b md:border-b-0 md:border-r border-line flex flex-col min-h-0">
             <div className="p-2.5 border-b border-line bg-subtle/40 space-y-2 shrink-0 text-xs">
               <div className="grid grid-cols-3 gap-1">
                 {nodePicker}
@@ -1709,7 +1795,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           </div>
 
           {/* Right Pane: Strictly Isolated Single-Task Workspace */}
-          <div className="lg:col-span-8 xl:col-span-9 flex flex-col min-w-0 min-h-0 max-lg:h-[75vh] bg-canvas/30">
+          <div className="md:col-span-8 lg:col-span-8 xl:col-span-9 flex flex-col min-w-0 min-h-0 max-md:h-[75vh] bg-canvas/30">
             {!activeTask ? (
               <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-xs text-ink-muted space-y-2">
                 <MessageSquare className="w-8 h-8 opacity-40" />
@@ -2041,13 +2127,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             <div className="flex items-center gap-2 shrink-0">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setBroadcastText(DEFAULT_REPORT_PROMPT);
-                                  composerRef.current?.focus();
-                                }}
-                                className="text-brand-fg hover:underline"
+                                onClick={openBroadcastModal}
+                                className="text-brand-fg hover:underline font-medium"
                               >
-                                填入进度询问
+                                管理群发模板
                               </button>
                               <button
                                 type="button"
@@ -2058,6 +2141,29 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                               </button>
                             </div>
                           </div>
+
+                          {broadcastTemplates.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {broadcastTemplates.map((tpl) => (
+                                <button
+                                  key={tpl.id}
+                                  type="button"
+                                  onClick={() => {
+                                    applyBroadcastTemplate(tpl);
+                                    composerRef.current?.focus();
+                                  }}
+                                  className={`px-2.5 py-0.5 rounded-full border text-[11px] transition-colors ${
+                                    selectedBroadcastTplId === tpl.id
+                                      ? 'bg-brand-soft border-brand/40 text-brand-fg font-medium'
+                                      : 'bg-subtle border-line text-ink-secondary hover:text-ink'
+                                  }`}
+                                  title={tpl.content}
+                                >
+                                  {tpl.name}
+                                </button>
+                              ))}
+                            </div>
+                          )}
 
                           {broadcastAttachments.length > 0 && (
                             <div className="flex flex-wrap gap-1.5">
@@ -3233,6 +3339,259 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         message={`确定只删除节点「${activeNodeName}」任务 #${activeTask?.taskId || ''} 的 LLM 原始请求记录吗？同节点其他任务的记录不受任何影响。`}
         confirmLabel="确认删除"
       />
+
+      {/* Dedicated Broadcast Message & Custom Templates Modal */}
+      <Modal
+        open={broadcastModalOpen}
+        onClose={() => setBroadcastModalOpen(false)}
+        maxWidth="max-w-3xl"
+        title="群发信息与模板管理"
+        subtitle="选择接收任务与可自定义的群发信息模板，一键向多台节点任务主 Agent 并发发送指令"
+      >
+        <div className="p-5 space-y-4 text-xs">
+          {/* 1. Target Tasks Quick Selector */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-ink">
+                1. 接收群发的任务（已选 {checkedList.length} / {filteredSessions.length}）
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => selectBroadcastPool('running')}
+                  className={`px-2.5 py-1 text-[11px] ${BTN_SECONDARY}`}
+                >
+                  仅选运行中 ({filteredSessions.filter((s) => s.task_status.toLowerCase() === 'running').length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectBroadcastPool('active')}
+                  className={`px-2.5 py-1 text-[11px] ${BTN_SECONDARY}`}
+                >
+                  运行中 + 已暂停 (
+                  {filteredSessions.filter((s) => ['running', 'paused', 'queued'].includes(s.task_status.toLowerCase())).length}
+                  )
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectBroadcastPool('all')}
+                  className={`px-2.5 py-1 text-[11px] ${BTN_SECONDARY}`}
+                >
+                  全选 ({filteredSessions.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCheckedTargets({})}
+                  className="px-2 py-1 text-[11px] text-ink-muted hover:text-ink"
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-line bg-subtle/40 p-2.5 max-h-28 overflow-y-auto flex flex-wrap gap-1.5">
+              {checkedList.length === 0 ? (
+                <span className="text-ink-muted">尚未勾选接收任务，可点击上方按钮快速选择或在左侧会话列表勾选。</span>
+              ) : (
+                checkedList.map((t) => (
+                  <span
+                    key={`${t.nodeId}:${t.taskId}`}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface border border-line text-[11px] text-ink"
+                  >
+                    {t.label}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCheckedTargets((prev) => {
+                          const next = { ...prev };
+                          delete next[`${t.nodeId}:${t.taskId}`];
+                          return next;
+                        })
+                      }
+                      className="text-ink-muted hover:text-rose-500"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* 2. Customizable Broadcast Message Templates */}
+          <div className="space-y-2 pt-2 border-t border-line">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-ink">2. 选择或自定义群发信息模板</span>
+              <button
+                type="button"
+                onClick={() => {
+                  const cur = broadcastTemplates.find((t) => t.id === selectedBroadcastTplId);
+                  setBroadcastTplNameInput(cur?.name || '');
+                  setBroadcastTplIsDefault(Boolean(cur?.is_default));
+                  setEditingBroadcastTpl((v) => !v);
+                }}
+                className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+              >
+                <Plus className="w-3 h-3" />
+                {editingBroadcastTpl ? '收起模板保存栏' : '新建 / 保存模板'}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {broadcastTemplates.map((tpl) => {
+                const active = selectedBroadcastTplId === tpl.id;
+                return (
+                  <span
+                    key={tpl.id}
+                    className={`inline-flex items-center rounded-lg border text-xs transition-colors ${
+                      active
+                        ? 'bg-brand-soft border-brand text-brand-fg font-semibold'
+                        : 'bg-subtle border-line text-ink-secondary hover:text-ink'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => applyBroadcastTemplate(tpl)}
+                      className="px-3 py-1.5 text-left"
+                    >
+                      {tpl.name}
+                      {tpl.is_default ? ' [默认]' : ''}
+                    </button>
+                    {broadcastTemplates.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteBroadcastTemplate(tpl.id)}
+                        className="pr-2 pl-0.5 text-ink-muted hover:text-rose-500"
+                        title="删除该群发模板"
+                      >
+                        ×
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
+            </div>
+
+            {editingBroadcastTpl && (
+              <div className="rounded-lg border border-line bg-subtle/40 p-3 flex flex-wrap items-center gap-2">
+                <input
+                  value={broadcastTplNameInput}
+                  onChange={(e) => setBroadcastTplNameInput(e.target.value)}
+                  placeholder="输入群发模板名称（如：催收尾出报告）..."
+                  className={`${INPUT_CLS} h-8 text-xs flex-1 min-w-[180px]`}
+                />
+                <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={broadcastTplIsDefault}
+                    onChange={(e) => setBroadcastTplIsDefault(e.target.checked)}
+                  />
+                  <span>设为默认</span>
+                </label>
+                {selectedBroadcastTplId && (
+                  <button
+                    type="button"
+                    disabled={savingBroadcastTpl}
+                    onClick={() => void handleSaveBroadcastTemplate(false)}
+                    className={`px-3 h-8 text-xs ${BTN_SECONDARY}`}
+                  >
+                    覆盖更新当前模板
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={savingBroadcastTpl}
+                  onClick={() => void handleSaveBroadcastTemplate(true)}
+                  className={`px-3 h-8 text-xs ${BTN_PRIMARY}`}
+                >
+                  另存为新模板
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* 3. Message Body & Attachments */}
+          <div className="space-y-2 pt-2 border-t border-line">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-ink">3. 群发信息正文</span>
+              <button
+                type="button"
+                disabled={uploadingChat}
+                onClick={() => broadcastFileRef.current?.click()}
+                className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+              >
+                <Paperclip className="w-3 h-3" />
+                {uploadingChat ? '上传中…' : '添加群发公共附件'}
+              </button>
+            </div>
+
+            {broadcastAttachments.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {broadcastAttachments.map((att) => (
+                  <span
+                    key={att.id}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-[11px]"
+                  >
+                    <Paperclip className="w-3 h-3" /> {att.original_name} ({formatBytes(att.size_bytes)})
+                    <button
+                      type="button"
+                      onClick={() => setBroadcastAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <textarea
+              rows={5}
+              value={broadcastText}
+              onChange={(e) => setBroadcastText(e.target.value)}
+              placeholder="输入要并发发送给所选任务主 Agent 的消息内容..."
+              className={`${TEXTAREA_CLS} text-xs`}
+            />
+          </div>
+
+          {/* Results feedback inside modal */}
+          {broadcastResults && (
+            <div className="rounded-lg border border-line bg-subtle/30 max-h-36 overflow-y-auto divide-y divide-line">
+              {broadcastResults.map((r, i) => (
+                <div key={i} className="px-3 py-2 flex items-center justify-between gap-2">
+                  <span className="truncate text-ink">
+                    {r.node_name} · #{r.task_id} {r.error ? `— ${r.error}` : ''}
+                  </span>
+                  <StatusBadge status={r.ok ? 'success' : 'failed'} label={r.ok ? '已送达' : '失败'} />
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-line">
+            <button
+              type="button"
+              onClick={() => setBroadcastModalOpen(false)}
+              className={`px-3.5 py-2 ${BTN_SECONDARY}`}
+            >
+              关闭
+            </button>
+            <button
+              type="button"
+              disabled={
+                broadcastSending ||
+                uploadingChat ||
+                checkedList.length === 0 ||
+                (!broadcastText.trim() && broadcastAttachments.length === 0)
+              }
+              onClick={() => void handleSendBroadcast()}
+              className={`px-4 py-2 inline-flex items-center gap-1.5 font-semibold ${BTN_ACCENT}`}
+            >
+              <Megaphone className="w-3.5 h-3.5" />
+              {broadcastSending ? '正在并发群发…' : `立即群发 (${checkedList.length} 个任务)`}
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 };

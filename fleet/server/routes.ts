@@ -2897,6 +2897,34 @@ export function createApiApp(deps: RouterDeps): express.Express {
     res.send(output);
   });
 
+  app.get('/api/sessions/broadcast-templates', (_req, res) => {
+    res.json({ templates: db.listBroadcastTemplates() });
+  });
+
+  app.post('/api/sessions/broadcast-templates', (req, res) => {
+    const body = (req.body || {}) as { id?: string; name?: string; content?: string; is_default?: boolean };
+    if (!body.name?.trim() || !body.content?.trim()) {
+      res.status(400).json({ error: '群发模板名称与内容不能为空' });
+      return;
+    }
+    const saved = db.upsertBroadcastTemplate({
+      id: body.id,
+      name: body.name,
+      content: body.content,
+      is_default: body.is_default,
+    });
+    res.status(body.id ? 200 : 201).json({ template: saved, templates: db.listBroadcastTemplates() });
+  });
+
+  app.delete('/api/sessions/broadcast-templates/:id', (req, res) => {
+    const ok = db.deleteBroadcastTemplate(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: '群发模板不存在' });
+      return;
+    }
+    res.json({ ok: true, templates: db.listBroadcastTemplates() });
+  });
+
   app.post('/api/sessions/collect', async (req, res) => {
     try {
       const nodeIds = Array.isArray(req.body?.node_ids) ? (req.body.node_ids as string[]) : undefined;

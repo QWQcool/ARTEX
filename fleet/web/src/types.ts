@@ -667,6 +667,14 @@ export interface BroadcastResultItem {
   error?: string;
 }
 
+export interface BroadcastTemplateRecord {
+  id: string;
+  name: string;
+  content: string;
+  is_default: boolean;
+  updated_at: string;
+}
+
 export interface ArchivedSearchItem {
   node_id: string;
   task_id: string;

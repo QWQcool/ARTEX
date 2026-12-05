@@ -15,6 +15,7 @@ import type {
   AssetPoolSummary,
   AuthType,
   BackupRecord,
+  BroadcastTemplateRecord,
   DeployMode,
   DispatchRecord,
   DispatchedAssetTargetRecord,
@@ -3494,5 +3495,94 @@ export class FleetDB {
   clearHarvestedCredentials(): number {
     const info = this.db.prepare('DELETE FROM harvested_credentials').run();
     return Number(info.changes);
+  }
+
+  listBroadcastTemplates(): BroadcastTemplateRecord[] {
+    const row = this.db
+      .prepare("SELECT value FROM settings WHERE key = 'broadcast_templates'")
+      .get() as { value?: string } | undefined;
+    const ts = nowIso();
+    const defaults: BroadcastTemplateRecord[] = [
+      {
+        id: 'builtin-progress',
+        name: '阶段进度汇总',
+        content: '请简要汇报当前任务的最新进展、已验证结论、当前阻塞原因以及需要人工确认的问题。',
+        is_default: true,
+        updated_at: ts,
+      },
+      {
+        id: 'builtin-wrapup',
+        name: '收敛收口总结',
+        content: '请停止低收益长尾支线探索，在 15 分钟内完成收尾并输出结构化阶段总结报告。',
+        is_default: false,
+        updated_at: ts,
+      },
+      {
+        id: 'builtin-findings',
+        name: '有效成果清点',
+        content: '请按类别清晰汇总本任务目前已确认有效的全部关键成果与对应验证状态。',
+        is_default: false,
+        updated_at: ts,
+      },
+    ];
+    if (!row?.value) {
+      this.saveBroadcastTemplatesList(defaults);
+      return defaults;
+    }
+    const parsed = parseJsonObject<BroadcastTemplateRecord[]>(row.value, []);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : defaults;
+  }
+
+  private saveBroadcastTemplatesList(list: BroadcastTemplateRecord[]): void {
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES ('broadcast_templates', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(JSON.stringify(list), nowIso());
+  }
+
+  upsertBroadcastTemplate(input: {
+    id?: string;
+    name: string;
+    content: string;
+    is_default?: boolean;
+  }): BroadcastTemplateRecord {
+    const list = this.listBroadcastTemplates();
+    const ts = nowIso();
+    const id = input.id?.trim() || crypto.randomUUID();
+    const existingIdx = list.findIndex((t) => t.id === id);
+    const makeDefault = Boolean(input.is_default) || (existingIdx >= 0 && list[existingIdx].is_default && input.is_default !== false);
+    if (makeDefault) {
+      for (const item of list) item.is_default = false;
+    }
+    const record: BroadcastTemplateRecord = {
+      id,
+      name: input.name.trim(),
+      content: input.content.trim(),
+      is_default: makeDefault,
+      updated_at: ts,
+    };
+    if (existingIdx >= 0) {
+      list[existingIdx] = record;
+    } else {
+      list.push(record);
+    }
+    if (!list.some((t) => t.is_default) && list.length > 0) {
+      list[0].is_default = true;
+    }
+    this.saveBroadcastTemplatesList(list);
+    return record;
+  }
+
+  deleteBroadcastTemplate(id: string): boolean {
+    const list = this.listBroadcastTemplates();
+    const next = list.filter((t) => t.id !== id);
+    if (next.length === list.length) return false;
+    if (next.length > 0 && !next.some((t) => t.is_default)) {
+      next[0].is_default = true;
+    }
+    this.saveBroadcastTemplatesList(next);
+    return true;
   }
 }
