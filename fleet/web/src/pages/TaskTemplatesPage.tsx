@@ -59,12 +59,26 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
   const [search, setSearch] = useState('');
   const [catFilter, setCatFilter] = useState('');
 
+  const defaultLlmId = useMemo(
+    () => llmTemplates.find((l) => l.is_default)?.id || (llmTemplates.length === 1 ? llmTemplates[0].id : ''),
+    [llmTemplates],
+  );
+  const buildNewTemplateDraft = useCallback((): TaskTemplateDraft => {
+    const d = emptyTemplateDraft();
+    if (defaultLlmId) d.llm_template_ids = [defaultLlmId];
+    return d;
+  }, [defaultLlmId]);
+
   // Split-pane selection state
   const [selectedId, setSelectedId] = useState<string | null>(() => templates[0]?.id ?? null);
   const [isCreatingNew, setIsCreatingNew] = useState<boolean>(false);
-  const [draft, setDraft] = useState<TaskTemplateDraft>(() =>
-    templates[0] ? templateToDraft(templates[0]) : emptyTemplateDraft(),
-  );
+  const [draft, setDraft] = useState<TaskTemplateDraft>(() => {
+    if (templates[0]) return templateToDraft(templates[0]);
+    const d = emptyTemplateDraft();
+    const defId = llmTemplates.find((l) => l.is_default)?.id || (llmTemplates.length === 1 ? llmTemplates[0].id : '');
+    if (defId) d.llm_template_ids = [defId];
+    return d;
+  });
   const [saving, setSaving] = useState(false);
 
   // Unified multi-node categories
@@ -121,7 +135,7 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
           setDraft(templateToDraft(templates[0]));
         } else {
           setSelectedId(null);
-          setDraft(emptyTemplateDraft());
+          setDraft(buildNewTemplateDraft());
         }
       }
       return;
@@ -130,7 +144,7 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
       setSelectedId(templates[0].id);
       setDraft(templateToDraft(templates[0]));
     }
-  }, [templates, selectedId, isCreatingNew]);
+  }, [templates, selectedId, isCreatingNew, buildNewTemplateDraft]);
 
   const readyNodes = useMemo(
     () =>
@@ -196,7 +210,7 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
   const handleCreateNew = () => {
     setIsCreatingNew(true);
     setSelectedId(null);
-    setDraft(emptyTemplateDraft());
+    setDraft(buildNewTemplateDraft());
   };
 
   const handleClone = (t: TaskTemplateRecord) => {
@@ -258,7 +272,7 @@ export const TaskTemplatesPage: React.FC<TaskTemplatesPageProps> = ({
           setDraft(templateToDraft(remaining[0]));
         } else {
           setSelectedId(null);
-          setDraft(emptyTemplateDraft());
+          setDraft(buildNewTemplateDraft());
         }
       }
       await onRefresh();

@@ -7,7 +7,6 @@ import {
   ChevronRight,
   Copy,
   Eye,
-  FileSpreadsheet,
   History,
   Layers,
   MessageSquare,
@@ -20,7 +19,6 @@ import {
 } from 'lucide-react';
 import { apiFetch, openJobStream } from '../api';
 import { Drawer } from '../components/Drawer';
-import { FileDispatchPanel } from '../components/FileDispatchPanel';
 import { Modal } from '../components/Modal';
 import { SimpleDispatchPanel } from '../components/SimpleDispatchPanel';
 import { StatusBadge } from '../components/StatusBadge';
@@ -164,7 +162,7 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
     return Array.from(s).sort();
   }, [taskTemplates]);
 
-  const [dispatchMode, setDispatchMode] = useState<'simple' | 'files' | 'targets'>('simple');
+  const [dispatchMode, setDispatchMode] = useState<'simple' | 'targets'>('simple');
   const [clusterCategories, setClusterCategories] = useState<ClusterTaskCategoryItem[]>([]);
   const [loadingCategories, setLoadingCategories] = useState(false);
 
@@ -467,16 +465,7 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
                 dispatchMode === 'simple' ? 'bg-primary text-primary-ink' : 'text-ink-muted hover:text-ink'
               }`}
             >
-              <Sparkles className="w-3.5 h-3.5" /> 一键极简分发
-            </button>
-            <button
-              type="button"
-              onClick={() => setDispatchMode('files')}
-              className={`px-3 py-1 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
-                dispatchMode === 'files' ? 'bg-primary text-primary-ink' : 'text-ink-muted hover:text-ink'
-              }`}
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5" /> 附件队列与去重池
+              <Sparkles className="w-3.5 h-3.5" /> 一键分发 · 弹药库
             </button>
             <button
               type="button"
@@ -531,17 +520,6 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
 
       {dispatchMode === 'simple' ? (
         <SimpleDispatchPanel
-          nodes={nodes}
-          taskTemplates={taskTemplates}
-          llmTemplates={llmTemplates}
-          preselectedTemplateId={preselectedTemplateId}
-          onClearPreselectedTemplate={onClearPreselectedTemplate}
-          onOpenSession={onOpenSession}
-          onRefresh={onRefresh}
-          notify={notify}
-        />
-      ) : dispatchMode === 'files' ? (
-        <FileDispatchPanel
           nodes={nodes}
           taskTemplates={taskTemplates}
           llmTemplates={llmTemplates}

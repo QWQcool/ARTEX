@@ -91,6 +91,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
   const [adminKeyInput, setAdminKeyInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [clientKeyInput, setClientKeyInput] = useState('');
+  const [autoImportDefault, setAutoImportDefault] = useState(true);
   const [savingConfig, setSavingConfig] = useState(false);
   const [testing, setTesting] = useState(false);
 
@@ -139,6 +140,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
       const res = await apiFetch<{
         config: Sub2ApiConfigPublic;
         overview: Sub2ApiOverview | null;
+        auto_imported_template?: LLMTemplatePublic | null;
       }>('/api/sub2api/overview');
       setConfig(res.config);
       setGatewayTypeInput(res.config.gateway_type || 'auto');
@@ -146,6 +148,13 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
       setBaseUrlInput(res.config.base_url);
       setEmailInput(res.config.email);
       setOverview(res.overview);
+      if (res.auto_imported_template) {
+        await onImported();
+        notify(
+          'success',
+          `已自动从网关导入默认模型「${res.auto_imported_template.name} (${res.auto_imported_template.model})」`,
+        );
+      }
 
       if (res.overview) {
         if (res.overview.connected) {
@@ -170,7 +179,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [notify, syncDraftsFromModels]);
+  }, [notify, onImported, syncDraftsFromModels]);
 
   useEffect(() => {
     void loadOverview();
@@ -205,7 +214,11 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
       if (overrides?.clearClientKey) payload.client_api_key = '';
       else if (clientKeyInput.trim()) payload.client_api_key = clientKeyInput.trim();
 
-      const res = await apiFetch<{ config: Sub2ApiConfigPublic }>('/api/sub2api/config', {
+      payload.auto_import_default_llm = autoImportDefault;
+      const res = await apiFetch<{
+        config: Sub2ApiConfigPublic;
+        auto_imported_template?: LLMTemplatePublic | null;
+      }>('/api/sub2api/config', {
         method: 'PUT',
         body: JSON.stringify(payload),
       });
@@ -213,7 +226,15 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
       setAdminKeyInput('');
       setPasswordInput('');
       setClientKeyInput('');
-      notify('success', '中转网关连接配置已保存');
+      if (res.auto_imported_template) {
+        await onImported();
+        notify(
+          'success',
+          `配置已保存，并已自动导入默认模型「${res.auto_imported_template.name} (${res.auto_imported_template.model})」`,
+        );
+      } else {
+        notify('success', '中转网关连接配置已保存');
+      }
       await loadOverview();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
@@ -230,12 +251,17 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
         user_id: userIdInput.trim(),
         base_url: baseUrlInput.trim(),
         email: emailInput.trim(),
+        auto_import_default_llm: autoImportDefault,
       };
       if (adminKeyInput.trim()) payload.admin_api_key = adminKeyInput.trim();
       if (passwordInput) payload.password = passwordInput;
       if (clientKeyInput.trim()) payload.client_api_key = clientKeyInput.trim();
 
-      const res = await apiFetch<{ ok: boolean; overview: Sub2ApiOverview }>('/api/sub2api/test', {
+      const res = await apiFetch<{
+        ok: boolean;
+        overview: Sub2ApiOverview;
+        auto_imported_template?: LLMTemplatePublic | null;
+      }>('/api/sub2api/test', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
@@ -243,7 +269,17 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
       syncDraftsFromModels(res.overview.models || [], res.overview.base_url);
       if (res.ok) {
         const gwName = res.overview.system_name || (res.overview.gateway_type === 'new-api' ? 'New API' : 'Sub2API');
-        notify('success', `${gwName} 连通成功（模式: ${formatModeLabel(res.overview.mode)}）`);
+        if (res.auto_imported_template) {
+          await onImported();
+        }
+        notify(
+          'success',
+          `${gwName} 连通成功（模式: ${formatModeLabel(res.overview.mode)}）${
+            res.auto_imported_template
+              ? ` · 已自动设为默认 LLM「${res.auto_imported_template.name}」`
+              : ''
+          }`,
+        );
       } else {
         notify('error', res.overview.error || '网关连通失败');
       }
@@ -554,12 +590,22 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-line">
-              <span className="text-ink-muted">
-                导入至 ARTEX 时自动匹配端点规则：<code className="font-mono text-ink">anthropic</code> 不带{' '}
-                <code className="font-mono text-ink">/v1</code>，<code className="font-mono text-ink">openai</code> 自动补{' '}
-                <code className="font-mono text-ink">/v1</code>
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-line">
+              <div className="space-y-1">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer text-ink-secondary">
+                  <input
+                    type="checkbox"
+                    checked={autoImportDefault}
+                    onChange={(e) => setAutoImportDefault(e.target.checked)}
+                  />
+                  <span>首次连通后自动将首个可用模型导入为默认 LLM 模板（模型模板库为空时生效）</span>
+                </label>
+                <div className="text-ink-muted">
+                  导入至 ARTEX 时自动匹配端点规则：<code className="font-mono text-ink">anthropic</code> 不带{' '}
+                  <code className="font-mono text-ink">/v1</code>，<code className="font-mono text-ink">openai</code> 自动补{' '}
+                  <code className="font-mono text-ink">/v1</code>
+                </div>
+              </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"

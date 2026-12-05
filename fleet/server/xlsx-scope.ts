@@ -5,6 +5,7 @@ import type {
   AttachmentScopeItem,
   AttachmentScopeParseResult,
   ScopeKindMode,
+  TaskCredentialInput,
 } from './types.js';
 
 const MAX_ZIP_ENTRIES = 200;
@@ -224,28 +225,282 @@ export interface CanonicalExtractResult {
   note: string;
 }
 
-function textTableCells(fileName: string, buf: Buffer): string[] {
-  const text = buf.toString('utf8').replace(/^\uFEFF/, '');
-  if (!fileName.endsWith('.csv')) return text.split(/\r?\n/);
-  const cells: string[] = [];
+function columnLettersToIndex(letters: string): number {
+  let idx = 0;
+  const upper = letters.toUpperCase();
+  for (let i = 0; i < upper.length; i++) {
+    idx = idx * 26 + (upper.charCodeAt(i) - 64);
+  }
+  return Math.max(0, idx - 1);
+}
+
+function parseSharedStringsTable(byLowerName: Map<string, Buffer>): string[] {
+  const sharedStrings: string[] = [];
+  const ssBuf = byLowerName.get('xl/sharedstrings.xml');
+  if (ssBuf) {
+    const ssXml = ssBuf.toString('utf8');
+    const siRe = /<si(?:\s[^>]*)?>([\s\S]*?)<\/si>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = siRe.exec(ssXml)) !== null) {
+      sharedStrings.push(extractTextTags(m[1]).trim());
+    }
+  }
+  return sharedStrings;
+}
+
+function resolveCellValue(attrs: string, body: string, sharedStrings: string[]): string {
+  const typeMatch = /\bt\s*=\s*["']([^"']+)["']/i.exec(attrs);
+  const cellType = typeMatch ? typeMatch[1] : '';
+  if (cellType === 'inlineStr' || /<is\b/i.test(body)) {
+    return extractTextTags(body).trim();
+  }
+  const vMatch = /<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/i.exec(body);
+  if (!vMatch) {
+    const formulaMatch = /<f(?:\s[^>]*)?>([\s\S]*?)<\/f>/i.exec(body);
+    return formulaMatch?.[1] ? decodeXmlEntities(formulaMatch[1]).trim() : '';
+  }
+  const rawVal = decodeXmlEntities(vMatch[1]).trim();
+  if (!rawVal) return '';
+  if (cellType === 's') {
+    const idx = Number.parseInt(rawVal, 10);
+    return Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length ? (sharedStrings[idx] || '') : '';
+  }
+  return rawVal;
+}
+
+function parseCsvRows(text: string): string[][] {
+  const rows: string[][] = [];
+  let currentRow: string[] = [];
   let value = '';
   let quoted = false;
+
+  const pushCell = () => {
+    currentRow.push(value.trim());
+    value = '';
+  };
+  const pushRow = () => {
+    if (currentRow.some((c) => c !== '')) {
+      rows.push(currentRow);
+    }
+    currentRow = [];
+  };
+
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
-    if (ch === '"' && quoted && text[i + 1] === '"') {
-      value += '"';
-      i++;
-    } else if (ch === '"' && (quoted || !value)) {
-      quoted = !quoted;
-    } else if (!quoted && (ch === ',' || ch === '\n' || ch === '\r')) {
-      if (value) cells.push(value);
-      value = '';
+    if (quoted) {
+      if (ch === '"' && text[i + 1] === '"') {
+        value += '"';
+        i++;
+      } else if (ch === '"') {
+        quoted = false;
+      } else {
+        value += ch;
+      }
+      continue;
+    }
+    if (ch === '"' && value === '') {
+      quoted = true;
+    } else if (ch === ',') {
+      pushCell();
+    } else if (ch === '\r') {
+      if (text[i + 1] === '\n') i++;
+      pushCell();
+      pushRow();
+    } else if (ch === '\n') {
+      pushCell();
+      pushRow();
     } else {
       value += ch;
     }
   }
-  if (value) cells.push(value);
-  return cells;
+  if (value !== '' || currentRow.length > 0) {
+    pushCell();
+    pushRow();
+  }
+  return rows;
+}
+
+/** Extract column-aligned 2D rows from an .xlsx/.xlsm, .csv, or .tsv buffer. */
+export function extractTableRowsFromBuffer(fileName: string, buf: Buffer): string[][] {
+  const lower = fileName.trim().toLowerCase();
+  const isZipMagic = buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm') || isZipMagic) {
+    const zip = readZipEntries(buf);
+    const byLowerName = new Map<string, Buffer>();
+    for (const [k, v] of zip.entries()) {
+      byLowerName.set(k.replace(/\\/g, '/').toLowerCase(), v);
+    }
+    const sharedStrings = parseSharedStringsTable(byLowerName);
+    const sheetNames = Array.from(byLowerName.keys())
+      .filter((k) => /^xl\/worksheets\/[^/]+\.xml$/i.test(k))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+    const rows: string[][] = [];
+    for (const name of sheetNames) {
+      const xml = byLowerName.get(name)!.toString('utf8');
+      const rowRe = /<row\b[^>]*>([\s\S]*?)<\/row>/gi;
+      let rm: RegExpExecArray | null;
+      while ((rm = rowRe.exec(xml)) !== null) {
+        const rowBody = rm[1];
+        const rowCells: string[] = [];
+        let fallbackCol = 0;
+        const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi;
+        let cm: RegExpExecArray | null;
+        while ((cm = cellRe.exec(rowBody)) !== null) {
+          const attrs = cm[1] || '';
+          const body = cm[2] || '';
+          const refMatch = /\br\s*=\s*["']([A-Z]+)\d+["']/i.exec(attrs);
+          const colIdx = refMatch ? columnLettersToIndex(refMatch[1]) : fallbackCol;
+          fallbackCol = colIdx + 1;
+          while (rowCells.length <= colIdx) rowCells.push('');
+          rowCells[colIdx] = resolveCellValue(attrs, body, sharedStrings);
+        }
+        if (rowCells.some((c) => c.trim() !== '')) {
+          rows.push(rowCells);
+        }
+      }
+    }
+    return rows;
+  }
+
+  const text = buf.toString('utf8').replace(/^\uFEFF/, '');
+  if (lower.endsWith('.csv')) return parseCsvRows(text);
+  if (lower.endsWith('.tsv')) {
+    return text
+      .split(/\r?\n/)
+      .map((line) => line.split('\t').map((c) => c.trim()))
+      .filter((r) => r.some((c) => c !== ''));
+  }
+  return [];
+}
+
+const PLACEHOLDER_CRED_RE = /^(?:-+|n\/a|na|none|null|nil|无|空|暂无|\*+)$/i;
+const CRED_USER_ALIASES = new Set([
+  'username', 'user', 'account', 'login', 'loginuser', 'email', 'uname',
+  '用户名', '账号', '帐号', '登录名', '登录账号', '测试账号', '测试用户名',
+]);
+const CRED_PASS_ALIASES = new Set([
+  'password', 'passwd', 'pass', 'pwd', 'secret', 'token', 'cookie', 'apikey',
+  '密码', '口令', '测试密码', '登录密码', '凭据',
+]);
+const CRED_DOMAIN_ALIASES = new Set([
+  'domain', 'url', 'target', 'host', 'ip', 'endpoint', 'site', 'asset', 'service',
+  '目标', '域名', '网址', '地址', '资产', '站点', '服务',
+]);
+const CRED_NOTE_ALIASES = new Set([
+  'note', 'remark', 'comment', 'role', 'desc', 'description',
+  '备注', '说明', '角色', '用途',
+]);
+
+function normalizeHeaderToken(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[\s_:\-()（）/]+/g, '');
+}
+
+function normalizeCredentialDomain(raw: string): string {
+  const s = raw.trim();
+  if (!s || PLACEHOLDER_CRED_RE.test(s)) return '';
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      return u.port ? `${u.hostname}:${u.port}` : u.hostname;
+    } catch {
+      return s;
+    }
+  }
+  return canonicalizeAssetTarget(s)?.scope_value || s;
+}
+
+/** Extract structured credentials from .xlsx/.csv/.tsv files that declare username & password header columns. */
+export function extractCredentialsFromBuffer(fileName: string, buf: Buffer): TaskCredentialInput[] {
+  let rows: string[][];
+  try {
+    rows = extractTableRowsFromBuffer(fileName, buf);
+  } catch {
+    return [];
+  }
+  if (rows.length < 2) return [];
+
+  let headerRowIdx = -1;
+  let userCol = -1;
+  let passCol = -1;
+  let domainCol = -1;
+  let noteCol = -1;
+
+  for (let r = 0; r < Math.min(5, rows.length); r++) {
+    let u = -1;
+    let p = -1;
+    let d = -1;
+    let n = -1;
+    rows[r].forEach((cell, idx) => {
+      const key = normalizeHeaderToken(cell);
+      if (!key) return;
+      if (u < 0 && CRED_USER_ALIASES.has(key)) u = idx;
+      else if (p < 0 && CRED_PASS_ALIASES.has(key)) p = idx;
+      else if (d < 0 && CRED_DOMAIN_ALIASES.has(key)) d = idx;
+      else if (n < 0 && CRED_NOTE_ALIASES.has(key)) n = idx;
+    });
+    if (u >= 0 && p >= 0 && u !== p) {
+      headerRowIdx = r;
+      userCol = u;
+      passCol = p;
+      domainCol = d;
+      noteCol = n;
+      break;
+    }
+  }
+  if (headerRowIdx < 0) return [];
+
+  let fallbackTarget = '';
+  try {
+    const canon = extractCanonicalTargetsFromBuffer(fileName, buf, 'auto');
+    if (canon.targets.length > 0) {
+      fallbackTarget = normalizeCredentialDomain(canon.targets[0].display) || canon.targets[0].scope_value;
+    }
+  } catch {
+    // ignore
+  }
+  if (!fallbackTarget) {
+    fallbackTarget = fileName.replace(/\.[^.]+$/, '').trim();
+  }
+
+  const out: TaskCredentialInput[] = [];
+  const seen = new Set<string>();
+  for (let r = headerRowIdx + 1; r < rows.length; r++) {
+    const row = rows[r];
+    const username = (row[userCol] || '').trim();
+    const password = (row[passCol] || '').trim();
+    if (!username || !password || PLACEHOLDER_CRED_RE.test(username) || PLACEHOLDER_CRED_RE.test(password)) {
+      continue;
+    }
+
+    let domain = domainCol >= 0 ? normalizeCredentialDomain(row[domainCol] || '') : '';
+    if (!domain) {
+      for (let c = 0; c < row.length; c++) {
+        if (c === userCol || c === passCol || c === noteCol) continue;
+        const cand = canonicalizeAssetTarget(row[c] || '');
+        if (cand) {
+          domain = normalizeCredentialDomain(cand.display) || cand.scope_value;
+          break;
+        }
+      }
+    }
+    if (!domain) domain = fallbackTarget;
+
+    const rawNote = noteCol >= 0 ? (row[noteCol] || '').trim() : '';
+    const note = rawNote && !PLACEHOLDER_CRED_RE.test(rawNote) ? rawNote : '';
+    const key = `${domain.toLowerCase()}::${username}::${password}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ domain, username, password, note });
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+function textTableCells(fileName: string, buf: Buffer): string[] {
+  const text = buf.toString('utf8').replace(/^\uFEFF/, '');
+  if (!fileName.endsWith('.csv')) return text.split(/\r?\n/);
+  return parseCsvRows(text).flat().filter(Boolean);
 }
 
 /** Keep repeated cells so deduplication can report and remove duplicates inside one file. */
@@ -294,8 +549,8 @@ function extractRawTargetCandidates(texts: string[]): string[] {
       }
     }
 
-    // 4. Domains (filter out common file extensions & XML namespaces)
-    const domainRe = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,15}\b/gi;
+    // 4. Domains (filter out emails, common file extensions & XML namespaces)
+    const domainRe = /(?<![@.a-z0-9_-])\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,15}\b/gi;
     while ((m = domainRe.exec(withoutCidrs)) !== null) {
       const dom = m[0].toLowerCase();
       if (IGNORED_XML_HOSTS.has(dom)) continue;
@@ -628,25 +883,68 @@ export function buildSimpleXlsxBuffer(
   ]);
 }
 
+function credentialMatchesTarget(credDomain: string, t: CanonicalAssetTarget): boolean {
+  const cd = credDomain.trim().toLowerCase().replace(/:\d+$/, '');
+  if (!cd) return false;
+  const sv = t.scope_value.toLowerCase();
+  const dispHost = normalizeCredentialDomain(t.display).toLowerCase().replace(/:\d+$/, '');
+  return cd === sv || cd === dispHost || dispHost.endsWith(`.${cd}`) || cd.endsWith(`.${sv}`);
+}
+
 export function buildDeduplicatedAssetFile(
   originalName: string,
   targets: CanonicalAssetTarget[],
+  credentials: TaskCredentialInput[] = [],
 ): { fileName: string; buffer: Buffer; mimeType: string } {
   const cleanName = originalName.trim() || 'assets.xlsx';
   const lower = cleanName.toLowerCase();
   const base = cleanName.replace(/\.[^.]+$/, '') || 'assets';
-  const rows = targets.map((t) => [t.display, t.scope_kind]);
+  const hasCreds = credentials.length > 0;
+  const headers = hasCreds ? ['target', 'scope_kind', 'username', 'password', 'note'] : ['target', 'scope_kind'];
+
+  let rows: string[][];
+  if (!hasCreds) {
+    rows = targets.map((t) => [t.display, t.scope_kind]);
+  } else {
+    rows = [];
+    const matchedCredIdxs = new Set<number>();
+    for (const t of targets) {
+      const hits: number[] = [];
+      credentials.forEach((c, idx) => {
+        if (credentialMatchesTarget(c.domain, t)) hits.push(idx);
+      });
+      if (hits.length === 0) {
+        rows.push([t.display, t.scope_kind, '', '', '']);
+      } else {
+        for (const idx of hits) {
+          matchedCredIdxs.add(idx);
+          const c = credentials[idx];
+          rows.push([t.display, t.scope_kind, c.username, c.password, c.note || '']);
+        }
+      }
+    }
+    const baseLower = base.toLowerCase();
+    credentials.forEach((c, idx) => {
+      if (matchedCredIdxs.has(idx)) return;
+      const cd = c.domain.trim().toLowerCase();
+      // Preserve file-level or non-host-specific credentials without pulling back filtered duplicate hosts
+      const isGeneric = !cd || cd === baseLower || !canonicalizeAssetTarget(cd);
+      if (isGeneric) {
+        rows.push(['', '', c.username, c.password, c.note || '']);
+      }
+    });
+  }
 
   if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm')) {
     return {
       fileName: `${base}_dedup.xlsx`,
-      buffer: buildSimpleXlsxBuffer('Assets', ['target', 'scope_kind'], rows),
+      buffer: buildSimpleXlsxBuffer('Assets', headers, rows),
       mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     };
   }
 
   const csvLines = [
-    'target,scope_kind',
+    headers.join(','),
     ...rows.map((r) => r.map(csvEscape).join(',')),
   ];
   return {

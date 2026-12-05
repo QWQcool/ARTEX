@@ -760,6 +760,8 @@ export interface AttachmentScopeParseResult {
   new_targets_count?: number;
   duplicate_targets_count?: number;
   duplicate_samples?: string[];
+  extracted_credentials_count?: number;
+  sample_credentials?: Array<{ domain: string; username: string; note?: string }>;
 }
 
 export interface DispatchedAssetTargetRecord {
@@ -824,6 +826,7 @@ export interface FileDispatchBatchConfig {
   auto_sync_missing_llm: boolean;
   scope_mode: ScopeKindMode;
   parse_scope_from_file: boolean;
+  extract_credentials_from_file?: boolean;
   timeout_seconds: number;
   plan_heartbeat_seconds: number;
   target_gate: boolean;

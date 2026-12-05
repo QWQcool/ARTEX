@@ -43,8 +43,13 @@ import type {
   NodeSecrets,
   SessionIndexRecord,
   TargetGateMode,
+  TaskCredentialInput,
 } from './types.js';
-import { ensureGoalPassesArtexGate, extractScopesFromAttachmentBuffer } from './xlsx-scope.js';
+import {
+  ensureGoalPassesArtexGate,
+  extractCredentialsFromBuffer,
+  extractScopesFromAttachmentBuffer,
+} from './xlsx-scope.js';
 
 export type JobStreamEvent =
   | { type: 'snapshot'; job: JobRecord }
@@ -2278,6 +2283,10 @@ export class FleetOrchestrator {
                 fallback_to_agent: true,
                 note: '已关闭 Scope 解析，直接由 Agent 读取附件',
               };
+          const fileCredentials =
+            batch.config.extract_credentials_from_file !== false
+              ? extractCredentialsFromBuffer(item.file_name, file.buffer)
+              : [];
 
           const extraIds = (batch.config.template_attachment_ids || []).filter(
             (id) => Boolean(id) && id !== item.attachment_id,
@@ -2338,8 +2347,25 @@ export class FleetOrchestrator {
           if (batch.config.intercept_rules.length > 0) {
             body.intercept_rules = batch.config.intercept_rules.filter((r) => r.pattern && r.pattern.trim() !== '');
           }
-          if (batch.config.credentials.length > 0) {
-            body.credentials = batch.config.credentials.filter((c) => c.domain.trim() && c.username.trim());
+          const mergedCredentials: TaskCredentialInput[] = [];
+          const seenCredKeys = new Set<string>();
+          for (const c of [...(batch.config.credentials || []), ...fileCredentials]) {
+            const domain = (c.domain || '').trim() || targetAnchor;
+            const username = (c.username || '').trim();
+            const password = c.password || '';
+            if (!domain || !username) continue;
+            const credKey = `${domain.toLowerCase()}::${username}::${password}`;
+            if (seenCredKeys.has(credKey)) continue;
+            seenCredKeys.add(credKey);
+            mergedCredentials.push({
+              domain,
+              username,
+              password,
+              note: (c.note || '').trim(),
+            });
+          }
+          if (mergedCredentials.length > 0) {
+            body.credentials = mergedCredentials;
           }
           if (batch.config.source_task_ids.length > 0) {
             body.source_task_ids = batch.config.source_task_ids;

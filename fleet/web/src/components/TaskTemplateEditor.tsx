@@ -289,6 +289,10 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
     });
 
   const llmMap = useMemo(() => new Map(llmTemplates.map((lt) => [lt.id, lt])), [llmTemplates]);
+  const defaultLlm = useMemo(
+    () => llmTemplates.find((lt) => lt.is_default) || null,
+    [llmTemplates],
+  );
 
   const moveLlm = (index: number, delta: number) => {
     const targetIdx = index + delta;
@@ -601,9 +605,26 @@ export const TaskTemplateEditor: React.FC<TaskTemplateEditorProps> = ({
 
               <div className="border border-line rounded-lg p-2.5 bg-surface/70 space-y-2">
                 {draft.llm_template_ids.length === 0 ? (
-                  <div className="text-[11px] text-ink-muted">
-                    未绑定（默认跟随目标节点激活配置）；可点击下方模型按优先级加入配置链。
-                  </div>
+                  llmTemplates.length === 0 ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-600 dark:text-amber-400">
+                      <span>尚未同步任何 LLM 模板，请先去「LLM 模型中心」一键接入 New API / Sub2API。</span>
+                      {onNavigate && (
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('llm')}
+                          className="underline font-medium shrink-0"
+                        >
+                          立即同步 →
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-ink-muted">
+                      未单独绑定（默认跟随目标节点激活配置
+                      {defaultLlm ? `，或点击下方加入默认模型「${defaultLlm.name} (${defaultLlm.model})」` : ''}
+                      ）；可点击下方模型按优先级加入配置链。
+                    </div>
+                  )
                 ) : (
                   <div className="space-y-1.5">
                     {draft.llm_template_ids.map((id, idx) => {

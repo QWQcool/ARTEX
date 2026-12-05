@@ -68,6 +68,8 @@ import type {
   NodeInput,
   RemoteNodeTaskTemplate,
   ScopeKindMode,
+  Sub2ApiDiscoveredModel,
+  Sub2ApiOverview,
   TargetGateMode,
   TaskLLMProfileOption,
   TaskLLMStateResponse,
@@ -78,6 +80,7 @@ import {
   buildDeduplicatedAssetFile,
   buildSimpleXlsxBuffer,
   extractCanonicalTargetsFromBuffer,
+  extractCredentialsFromBuffer,
   extractScopesFromAttachmentBuffer,
   type CanonicalAssetTarget,
 } from './xlsx-scope.js';
@@ -952,12 +955,73 @@ export function createApiApp(deps: RouterDeps): express.Express {
     res.json({ ok: true });
   });
 
+  const pickPreferredModel = (models: Sub2ApiDiscoveredModel[]): Sub2ApiDiscoveredModel | null => {
+    if (!models || models.length === 0) return null;
+    const chat = models.find((m) => !/embed|whisper|tts|dall-e|moderation|rerank/i.test(m.id));
+    return chat || models[0];
+  };
+
+  const resolveGatewayAutoKey = (
+    secrets: ReturnType<typeof db.getSub2ApiSecrets>,
+    overview: Sub2ApiOverview,
+    rawKeysById: Map<string, string>,
+  ): string => {
+    if (secrets.client_api_key.trim()) return secrets.client_api_key.trim();
+    for (const k of overview.api_keys || []) {
+      if (k.status.toLowerCase() === 'active') {
+        const raw = rawKeysById.get(k.id);
+        if (raw && raw.trim()) return raw.trim();
+      }
+    }
+    for (const raw of rawKeysById.values()) {
+      if (raw && raw.trim()) return raw.trim();
+    }
+    return '';
+  };
+
+  const autoImportDefaultLlmFromGateway = (
+    secrets: ReturnType<typeof db.getSub2ApiSecrets>,
+    overview: Sub2ApiOverview,
+    rawKeysById: Map<string, string>,
+  ) => {
+    if (!overview.connected) return null;
+    if (db.listLLMTemplates().length > 0) return null;
+    const modelObj = pickPreferredModel(overview.models || []);
+    const apiKey = resolveGatewayAutoKey(secrets, overview, rawKeysById);
+    if (!modelObj || !apiKey) return null;
+
+    const base = overview.base_url || secrets.base_url;
+    const derived = deriveArtexTemplateFromSub2Api(base, modelObj.id, {
+      format: modelObj.suggested_format,
+    });
+    const out = db.upsertLLMTemplateByName({
+      name: derived.name,
+      format: derived.format,
+      base_url: derived.base_url,
+      proxy: '',
+      model: modelObj.id,
+      api_key: apiKey,
+      is_default: true,
+      priority: 10,
+      streaming: true,
+      context_window_k: derived.context_window_k,
+      max_tokens: 0,
+    });
+    db.addLog({
+      level: 'info',
+      category: 'sub2api',
+      title: `自动从 ${overview.system_name || overview.gateway_type || '中转网关'} 导入默认模型「${out.template.name}」`,
+      detail: `model=${out.template.model} format=${out.template.format} base_url=${out.template.base_url}`,
+    });
+    return out.template;
+  };
+
   // ── Wei-Shaw/sub2api Gateway Integration ──────────────────────────────────
   app.get('/api/sub2api/config', (_req, res) => {
     res.json({ config: db.getSub2ApiConfig() });
   });
 
-  app.put('/api/sub2api/config', (req, res) => {
+  app.put('/api/sub2api/config', async (req, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       const rawGw = typeof body.gateway_type === 'string' ? body.gateway_type.trim() : undefined;
@@ -980,7 +1044,21 @@ export function createApiApp(deps: RouterDeps): express.Express {
       };
       const saved = db.saveSub2ApiConfig(patch);
       sub2apiKeyCache.clear();
-      res.json({ config: saved });
+
+      let autoImportedTemplate = null;
+      const autoImportFlag = body.auto_import_default_llm !== false;
+      const savedSecrets = db.getSub2ApiSecrets();
+      if (autoImportFlag && savedSecrets.base_url && db.listLLMTemplates().length === 0) {
+        try {
+          const { overview, rawKeysById } = await fetchSub2ApiOverviewInternal(savedSecrets);
+          cacheSub2ApiKeys(rawKeysById);
+          autoImportedTemplate = autoImportDefaultLlmFromGateway(savedSecrets, overview, rawKeysById);
+        } catch {
+          // Saving config must succeed even when gateway probe is unreachable
+        }
+      }
+
+      res.json({ config: saved, auto_imported_template: autoImportedTemplate });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -1029,7 +1107,11 @@ export function createApiApp(deps: RouterDeps): express.Express {
       if (secrets.base_url === saved.base_url || !saved.base_url) {
         cacheSub2ApiKeys(rawKeysById);
       }
-      res.json({ ok: overview.connected, overview });
+      const autoImportedTemplate =
+        body.auto_import_default_llm !== false
+          ? autoImportDefaultLlmFromGateway(secrets, overview, rawKeysById)
+          : null;
+      res.json({ ok: overview.connected, overview, auto_imported_template: autoImportedTemplate });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -1040,12 +1122,13 @@ export function createApiApp(deps: RouterDeps): express.Express {
       const configPub = db.getSub2ApiConfig();
       const secrets = db.getSub2ApiSecrets();
       if (!secrets.base_url) {
-        res.json({ config: configPub, overview: null });
+        res.json({ config: configPub, overview: null, auto_imported_template: null });
         return;
       }
       const { overview, rawKeysById } = await fetchSub2ApiOverviewInternal(secrets);
       cacheSub2ApiKeys(rawKeysById);
-      res.json({ config: configPub, overview });
+      const autoImportedTemplate = autoImportDefaultLlmFromGateway(secrets, overview, rawKeysById);
+      res.json({ config: configPub, overview, auto_imported_template: autoImportedTemplate });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -1353,6 +1436,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
     attIds: string[];
     scopeMode: ScopeKindMode;
     parseScopeFromFile: boolean;
+    extractCredentialsFromFile?: boolean;
     dedupTargets: boolean;
     maxPendingQueue?: number;
   }, generatedFiles: string[]) => {
@@ -1403,7 +1487,11 @@ export function createApiApp(deps: RouterDeps): express.Express {
           }
 
           if (dupCount > 0) {
-            const generated = buildDeduplicatedAssetFile(att.original_name, fresh);
+            const fileCreds =
+              opts.extractCredentialsFromFile !== false
+                ? extractCredentialsFromBuffer(att.original_name, buf)
+                : [];
+            const generated = buildDeduplicatedAssetFile(att.original_name, fresh, fileCreds);
             const newId = crypto.randomUUID();
             const dir = path.join(config.attachmentsDir, newId);
             fs.mkdirSync(dir);
@@ -1558,6 +1646,15 @@ export function createApiApp(deps: RouterDeps): express.Express {
         }
         const buf = fs.readFileSync(resolved);
         const baseRes = extractScopesFromAttachmentBuffer(att.original_name, buf, scopeMode);
+        const fileCreds = extractCredentialsFromBuffer(att.original_name, buf);
+        if (fileCreds.length > 0) {
+          baseRes.extracted_credentials_count = fileCreds.length;
+          baseRes.sample_credentials = fileCreds.slice(0, 5).map((c) => ({
+            domain: c.domain,
+            username: c.username,
+            note: c.note || undefined,
+          }));
+        }
         if (checkDedup) {
           const canon = extractCanonicalTargetsFromBuffer(att.original_name, buf, scopeMode);
           if (canon.parsed && canon.targets.length > 0) {
@@ -1654,6 +1751,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
         auto_sync_missing_llm: rawCfg.auto_sync_missing_llm !== false,
         scope_mode: rawCfg.scope_mode ?? tpl?.scope_mode ?? 'auto',
         parse_scope_from_file: rawCfg.parse_scope_from_file !== false,
+        extract_credentials_from_file: rawCfg.extract_credentials_from_file !== false,
         timeout_seconds: rawCfg.timeout_seconds ?? tpl?.timeout_seconds ?? 0,
         plan_heartbeat_seconds: normalizeHeartbeatSeconds(
           rawCfg.plan_heartbeat_seconds ?? tpl?.plan_heartbeat_seconds,
@@ -1672,6 +1770,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
         attIds,
         scopeMode: configBatch.scope_mode,
         parseScopeFromFile: configBatch.parse_scope_from_file,
+        extractCredentialsFromFile: configBatch.extract_credentials_from_file,
         dedupTargets,
         maxPendingQueue: body.max_pending_queue,
       }, (items) => db.createFileDispatchBatch({
@@ -1749,6 +1848,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
         attIds,
         scopeMode: existingBatch.config.scope_mode,
         parseScopeFromFile: existingBatch.config.parse_scope_from_file,
+        extractCredentialsFromFile: existingBatch.config.extract_credentials_from_file !== false,
         dedupTargets,
         maxPendingQueue: body.max_pending_queue,
       }, (items) => {

@@ -2037,6 +2037,7 @@ export class FleetDB {
       auto_sync_missing_llm: rawCfg.auto_sync_missing_llm !== false,
       scope_mode: rawCfg.scope_mode || 'auto',
       parse_scope_from_file: rawCfg.parse_scope_from_file !== false,
+      extract_credentials_from_file: rawCfg.extract_credentials_from_file !== false,
       timeout_seconds: rawCfg.timeout_seconds ?? 0,
       plan_heartbeat_seconds: normalizeHeartbeatSeconds(rawCfg.plan_heartbeat_seconds),
       target_gate: normalizeTargetGatePair(rawCfg.target_gate_mode, rawCfg.target_gate).target_gate,
