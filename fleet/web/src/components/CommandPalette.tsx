@@ -14,10 +14,12 @@ import {
   Search,
   Server,
   Settings,
+  Sliders,
+  Sparkles,
   Sun,
   Terminal,
 } from 'lucide-react';
-import type { FleetEnabledModules, NavTab, NodePublic, TaskTemplateRecord } from '../types';
+import type { FleetEnabledModules, FleetUiMode, NavTab, NodePublic, TaskTemplateRecord } from '../types';
 import { StatusBadge } from './StatusBadge';
 
 export interface CommandItem {
@@ -36,6 +38,7 @@ interface CommandPaletteProps {
   nodes: NodePublic[];
   taskTemplates: TaskTemplateRecord[];
   theme: 'dark' | 'light';
+  uiMode?: FleetUiMode;
   enabledModules?: FleetEnabledModules;
   onNavigate: (tab: NavTab) => void;
   onOpenSession: (nodeId: string, taskId?: string) => void;
@@ -46,6 +49,7 @@ interface CommandPaletteProps {
   onCollectSessions: () => void;
   onOpenTunnels: () => void;
   onOpenSettings?: () => void;
+  onToggleUiMode?: () => void;
   onToggleTheme: () => void;
 }
 
@@ -55,6 +59,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   nodes,
   taskTemplates,
   theme,
+  uiMode = 'simple',
   enabledModules,
   onNavigate,
   onOpenSession,
@@ -65,6 +70,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onCollectSessions,
   onOpenTunnels,
   onOpenSettings,
+  onToggleUiMode,
   onToggleTheme,
 }) => {
   const [query, setQuery] = useState('');
@@ -115,6 +121,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               subtitle: '按需开启/隐藏侧边栏模块、配置自动巡检与告警 Webhook',
               icon: Settings,
               run: onOpenSettings,
+            },
+          ]
+        : []),
+      ...(onToggleUiMode
+        ? [
+            {
+              id: 'act:ui-mode',
+              group: '集群快捷动作' as const,
+              title: uiMode === 'simple' ? '切换到专业完整模式' : '切换到极简傻瓜模式',
+              subtitle:
+                uiMode === 'simple'
+                  ? '展开全部分组导航、多组编排与详细控制选项'
+                  : '收拢侧边栏仅保留高频 6 项，突出极简一键开火流程',
+              icon: uiMode === 'simple' ? Sliders : Sparkles,
+              run: onToggleUiMode,
             },
           ]
         : []),
@@ -172,6 +193,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     nodes,
     taskTemplates,
     theme,
+    uiMode,
     enabledModules,
     onNavigate,
     onOpenSession,
@@ -182,6 +204,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onCollectSessions,
     onOpenTunnels,
     onOpenSettings,
+    onToggleUiMode,
     onToggleTheme,
   ]);
 

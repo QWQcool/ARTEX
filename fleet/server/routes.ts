@@ -1352,7 +1352,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       level: 'info',
       category: 'system',
       title: '更新系统设置与模块开关',
-      detail: `自动巡检=${settings.auto_sync_enabled ? `${settings.auto_sync_interval_sec}s` : '关闭'} · 审批监控=${settings.enabled_modules.command ? '开' : '关'} · 日志=${settings.enabled_modules.logs ? '开' : '关'}`,
+      detail: `自动巡检=${settings.auto_sync_enabled ? `${settings.auto_sync_interval_sec}s` : '关闭'} · 界面模式=${settings.ui_mode === 'pro' ? '专业' : '极简'} · 审批监控=${settings.enabled_modules.command ? '开' : '关'} · 日志=${settings.enabled_modules.logs ? '开' : '关'}`,
     });
     res.json({
       settings,

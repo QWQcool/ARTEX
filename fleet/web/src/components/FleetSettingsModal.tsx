@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, Sliders, Webhook } from 'lucide-react';
+import { Bell, Layers, Sliders, Sparkles, Webhook } from 'lucide-react';
 import { apiFetch } from '../api';
 import { Modal } from './Modal';
 import { BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS } from './ui';
-import type { AutoSyncStatus, FleetEnabledModules, FleetSettings } from '../types';
+import type { AutoSyncStatus, FleetEnabledModules, FleetSettings, FleetUiMode } from '../types';
 
 export const DEFAULT_ENABLED_MODULES: FleetEnabledModules = {
   command: true,
@@ -42,6 +42,7 @@ export const FleetSettingsModal: React.FC<FleetSettingsModalProps> = ({
   onSaved,
   notify,
 }) => {
+  const [uiMode, setUiMode] = useState<FleetUiMode>(settings.ui_mode === 'pro' ? 'pro' : 'simple');
   const [modules, setModules] = useState<FleetEnabledModules>({
     ...DEFAULT_ENABLED_MODULES,
     ...(settings.enabled_modules || {}),
@@ -53,6 +54,7 @@ export const FleetSettingsModal: React.FC<FleetSettingsModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    setUiMode(settings.ui_mode === 'pro' ? 'pro' : 'simple');
     setModules({ ...DEFAULT_ENABLED_MODULES, ...(settings.enabled_modules || {}) });
     setAutoSyncEnabled(settings.auto_sync_enabled);
     setIntervalSec(settings.auto_sync_interval_sec || 30);
@@ -65,13 +67,14 @@ export const FleetSettingsModal: React.FC<FleetSettingsModalProps> = ({
       const res = await apiFetch<{ settings: FleetSettings }>('/api/settings/fleet', {
         method: 'PUT',
         body: JSON.stringify({
+          ui_mode: uiMode,
           auto_sync_enabled: autoSyncEnabled,
           auto_sync_interval_sec: Math.max(10, Math.min(3600, Math.round(Number(intervalSec) || 30))),
           notify_webhook_url: webhookUrl.trim(),
           enabled_modules: modules,
         }),
       });
-      notify('success', '系统设置与功能开关已保存');
+      notify('success', '系统设置与界面模式已保存');
       onSaved(res.settings);
       onClose();
     } catch (err) {
@@ -85,13 +88,72 @@ export const FleetSettingsModal: React.FC<FleetSettingsModalProps> = ({
     <Modal
       open={open}
       onClose={onClose}
-      title="系统设置与模块开关"
-      subtitle="按需精简侧边栏导航功能，并管理集群后台自动巡检与告警 Webhook"
+      title="系统设置与界面模式"
+      subtitle="切换极简傻瓜 / 专业完整界面，按需精简侧边栏模块，并管理自动巡检与告警 Webhook"
       maxWidth="max-w-2xl"
     >
       <div className="space-y-5 text-xs">
-        {/* Module toggles */}
+        {/* UI Mode Switcher */}
         <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-sm text-ink flex items-center gap-1.5">
+              <Sparkles className="w-4 h-4 text-brand-fg" />
+              界面使用模式
+            </span>
+            <span className="text-[11px] text-ink-muted">默认极简傻瓜式，需要完整功能可随时切回专业模式</span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => setUiMode('simple')}
+              className={`text-left p-3 rounded-xl border transition-colors ${
+                uiMode === 'simple'
+                  ? 'border-brand bg-brand-soft/35 text-ink'
+                  : 'border-line bg-subtle/40 text-ink-secondary hover:border-line-strong'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-ink flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-brand-fg" />
+                  极简傻瓜模式
+                </span>
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/15 text-emerald-600 dark:text-emerald-300">
+                  默认推荐
+                </span>
+              </div>
+              <p className="text-[11px] text-ink-muted leading-snug mt-1">
+                侧栏仅常驻高频 6 项（其余收入「高级管理」折叠菜单）；一键开火首屏聚焦拖表/填目标与单选切模型，自动隐藏底层工程参数。
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setUiMode('pro')}
+              className={`text-left p-3 rounded-xl border transition-colors ${
+                uiMode === 'pro'
+                  ? 'border-brand bg-brand-soft/35 text-ink'
+                  : 'border-line bg-subtle/40 text-ink-secondary hover:border-line-strong'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-ink flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-brand-fg" />
+                  专业完整模式
+                </span>
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-subtle border border-line text-ink-muted">
+                  全功能展开
+                </span>
+              </div>
+              <p className="text-[11px] text-ink-muted leading-snug mt-1">
+                展开全部 3 组侧边栏导航、仪表盘全量快捷入口，适合多组并发编排、自定义模板库与精细化集群运维。
+              </p>
+            </button>
+          </div>
+        </div>
+
+        {/* Module toggles */}
+        <div className="space-y-2.5 border-t border-line pt-4">
           <div className="flex items-center justify-between gap-2">
             <span className="font-semibold text-sm text-ink flex items-center gap-1.5">
               <Sliders className="w-4 h-4 text-brand-fg" />
@@ -106,7 +168,7 @@ export const FleetSettingsModal: React.FC<FleetSettingsModalProps> = ({
             </button>
           </div>
           <p className="text-[11px] text-ink-muted">
-            关闭后对应菜单会从左侧栏和快捷键导航隐藏（例如不走人工逐条审批时可关闭「审批与监控」）；核心模块（总览 / 接入 / 节点 / LLM / 模板库 / 任务分发）常驻可用。
+            关闭后对应菜单会从极简/专业两种模式的侧栏与快捷键中彻底隐藏；核心模块（总览 / 接入 / LLM / 模板库 / 任务分发 / 节点管理）常驻可用。
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

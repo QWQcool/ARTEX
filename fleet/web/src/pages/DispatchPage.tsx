@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   BookmarkPlus,
   CheckCircle2,
   ChevronDown,
@@ -38,6 +39,7 @@ import type {
   DispatchPreview,
   DispatchRecord,
   DispatchStrategy,
+  FleetUiMode,
   JobRecord,
   LLMTemplatePublic,
   NavTab,
@@ -49,6 +51,7 @@ interface DispatchPageProps {
   nodes: NodePublic[];
   taskTemplates: TaskTemplateRecord[];
   llmTemplates: LLMTemplatePublic[];
+  uiMode?: FleetUiMode;
   preselectedTemplateId: string | null;
   onClearPreselectedTemplate: () => void;
   onNavigate: (tab: NavTab) => void;
@@ -133,6 +136,7 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
   nodes,
   taskTemplates,
   llmTemplates,
+  uiMode = 'simple',
   preselectedTemplateId,
   onClearPreselectedTemplate,
   onNavigate,
@@ -456,27 +460,47 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
-          <h2 className="text-base font-semibold text-ink">批量任务分发</h2>
-          <div className="inline-flex rounded-lg bg-surface border border-line p-1 text-xs">
-            <button
-              type="button"
-              onClick={() => setDispatchMode('simple')}
-              className={`px-3 py-1 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
-                dispatchMode === 'simple' ? 'bg-primary text-primary-ink' : 'text-ink-muted hover:text-ink'
-              }`}
-            >
-              <Sparkles className="w-3.5 h-3.5" /> 一键分发 · 弹药库
-            </button>
-            <button
-              type="button"
-              onClick={() => setDispatchMode('targets')}
-              className={`px-3 py-1 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
-                dispatchMode === 'targets' ? 'bg-primary text-primary-ink' : 'text-ink-muted hover:text-ink'
-              }`}
-            >
-              <Layers className="w-3.5 h-3.5" /> 高级多组编排
-            </button>
-          </div>
+          {uiMode === 'pro' ? (
+            <>
+              <h2 className="text-base font-semibold text-ink">批量任务分发</h2>
+              <div className="inline-flex rounded-lg bg-surface border border-line p-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setDispatchMode('simple')}
+                  className={`px-3 py-1 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
+                    dispatchMode === 'simple' ? 'bg-primary text-primary-ink' : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" /> 一键分发 · 弹药库
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDispatchMode('targets')}
+                  className={`px-3 py-1 rounded-md font-medium inline-flex items-center gap-1.5 transition-colors ${
+                    dispatchMode === 'targets' ? 'bg-primary text-primary-ink' : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5" /> 高级多组编排
+                </button>
+              </div>
+            </>
+          ) : dispatchMode === 'simple' ? (
+            <h2 className="text-base font-semibold text-ink flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-brand-fg" />
+              <span>一键开火 · 弹药库</span>
+            </h2>
+          ) : (
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setDispatchMode('simple')}
+                className={`px-2.5 py-1.5 text-xs inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+              >
+                <ArrowLeft className="w-3.5 h-3.5" /> 返回一键开火
+              </button>
+              <h2 className="text-base font-semibold text-ink">高级多组编排</h2>
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -503,13 +527,24 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
             <History className="w-3.5 h-3.5" />
             分发历史 {history.length > 0 && <span className="font-mono text-brand-fg">({history.length})</span>}
           </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('templates')}
-            className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
-          >
-            <Settings2 className="w-3.5 h-3.5" /> 管理模板库 ({taskTemplates.length})
-          </button>
+          {(uiMode === 'pro' || dispatchMode === 'targets') && (
+            <button
+              type="button"
+              onClick={() => onNavigate('templates')}
+              className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+            >
+              <Settings2 className="w-3.5 h-3.5" /> 管理模板库 ({taskTemplates.length})
+            </button>
+          )}
+          {uiMode !== 'pro' && dispatchMode === 'simple' && (
+            <button
+              type="button"
+              onClick={() => setDispatchMode('targets')}
+              className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+            >
+              <Layers className="w-3.5 h-3.5" /> 高级多组编排
+            </button>
+          )}
           {dispatchMode === 'targets' && (
             <button type="button" onClick={addGroup} className={`px-3.5 py-2 text-xs flex items-center gap-1.5 ${BTN_PRIMARY}`}>
               <Plus className="w-3.5 h-3.5" /> 添加分发组

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -19,11 +20,12 @@ import {
   Shield,
   SlidersHorizontal,
   Sparkles,
+  Target,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import { apiFetch, apiUploadRawFile, withTokenQuery } from '../api';
+import { apiFetch, apiUploadRawFile, openJobStream, withTokenQuery } from '../api';
 import { formatBytes, validateGoalGate } from '../taskTemplates';
 import { ConfirmModal } from './ConfirmModal';
 import { StatusBadge } from './StatusBadge';
@@ -35,13 +37,15 @@ import {
   templateToDraft,
   type TaskTemplateDraft,
 } from './TaskTemplateEditor';
-import { BTN_ACCENT, BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS, TEXTAREA_CLS } from './ui';
+import { BTN_ACCENT, BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from './ui';
 import type {
   AssetPoolSummary,
   AttachmentScopeParseResult,
   ClusterTaskCategoryItem,
+  DispatchRecord,
   FileBatchDedupSummary,
   FileDispatchBatchRecord,
+  JobRecord,
   LLMTemplatePublic,
   NavTab,
   NodeIdleStatus,
@@ -69,6 +73,22 @@ interface SimpleDispatchPanelProps {
 interface StagedFileItem {
   attachment: TemplateAttachmentRecord;
   inspect?: AttachmentScopeParseResult;
+}
+
+interface LastDispatchItem {
+  key: string;
+  label: string;
+  nodeId: string;
+  nodeName: string;
+  taskId?: string;
+  status: 'dispatched' | 'pending' | 'failed';
+  error?: string;
+}
+
+interface LastDispatchSummary {
+  at: string;
+  summary: string;
+  items: LastDispatchItem[];
 }
 
 const DEFAULT_SIMPLE_DESCRIPTION =
@@ -142,6 +162,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
   const queueCap = 10;
 
   const [stagedFiles, setStagedFiles] = useState<StagedFileItem[]>([]);
+  const [directTarget, setDirectTarget] = useState('');
   const [uploading, setUploading] = useState(false);
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -152,6 +173,12 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
   const [nodeStatuses, setNodeStatuses] = useState<NodeIdleStatus[]>([]);
   const [probingIdle, setProbingIdle] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [lastDispatchResult, setLastDispatchResult] = useState<LastDispatchSummary | null>(null);
+  const jobStreamCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    jobStreamCleanupRef.current?.();
+  }, []);
 
   const [batches, setBatches] = useState<FileDispatchBatchRecord[]>([]);
   const [poolSummary, setPoolSummary] = useState<AssetPoolSummary | null>(null);
@@ -391,14 +418,27 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
   };
 
   const idleNodes = useMemo(() => nodeStatuses.filter((n) => n.is_idle), [nodeStatuses]);
+  const pausedOnlyNodes = useMemo(
+    () =>
+      nodeStatuses.filter(
+        (n) => n.reachable && !n.is_idle && n.running_count === 0 && n.queued_count === 0 && n.paused_count > 0,
+      ),
+    [nodeStatuses],
+  );
+  const fallbackTextTarget = useMemo(
+    () => extractFirstTargetFromText(`${draft.goal}\n${draft.description}`),
+    [draft.goal, draft.description],
+  );
+  const effectiveDirectTarget = directTarget.trim() || fallbackTextTarget;
+  const canDispatch = stagedFiles.length > 0 || (Boolean(effectiveDirectTarget) && idleNodes.length > 0);
   const goalGatePreview = useMemo(() => {
     const sampleAnchor =
-      stagedFiles[0]?.inspect?.sample_targets?.[0] || '/work/uploads/assets.xlsx';
+      stagedFiles[0]?.inspect?.sample_targets?.[0] || effectiveDirectTarget || '/work/uploads/assets.xlsx';
     const expanded = draft.goal
       .replace(/\{file_path\}/g, '/work/uploads/assets.xlsx')
       .replace(/\{target\}/g, sampleAnchor);
     return validateGoalGate(expanded);
-  }, [draft.goal, stagedFiles]);
+  }, [draft.goal, stagedFiles, effectiveDirectTarget]);
 
   const activeRulesCount = useMemo(
     () => draft.intercept_rules.filter((r) => r.enabled !== false && r.pattern.trim() !== '').length,
@@ -470,16 +510,30 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
         });
         if (res.node_statuses?.length > 0) setNodeStatuses(res.node_statuses);
         setStagedFiles([]);
-        await Promise.all([loadQueueAndPool(), onRefresh()]);
         const dupNote =
           res.dedup_summary && res.dedup_summary.skipped_targets > 0
             ? `，已自动去重 ${res.dedup_summary.skipped_targets} 条重复目标`
             : '';
+        const summaryMsg = `已向空闲节点下发 ${res.dispatched_now} 份${
+          res.skipped_pending > 0 ? `，剩余 ${res.skipped_pending} 份已进入等待弹夹` : ''
+        }${dupNote}${res.batch.counts.failed ? `，失败 ${res.batch.counts.failed} 份` : ''}`;
+        setLastDispatchResult({
+          at: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          summary: summaryMsg,
+          items: (res.batch.items || []).map((it) => ({
+            key: it.id,
+            label: it.file_name,
+            nodeId: it.assigned_node_id,
+            nodeName: it.assigned_node_name,
+            taskId: it.remote_task_id || undefined,
+            status: it.status === 'dispatched' ? 'dispatched' : it.status === 'failed' ? 'failed' : 'pending',
+            error: it.error || undefined,
+          })),
+        });
+        await Promise.all([loadQueueAndPool(), onRefresh()]);
         notify(
           res.batch.counts.failed ? 'error' : 'success',
-          `已向空闲节点下发 ${res.dispatched_now} 份${
-            res.skipped_pending > 0 ? `，剩余 ${res.skipped_pending} 份已进入等待弹夹` : ''
-          }${dupNote}${res.batch.counts.failed ? `，失败 ${res.batch.counts.failed} 份，请查看下方队列` : ''}`,
+          `${summaryMsg}${res.batch.counts.failed ? '，请查看下方队列' : ''}`,
         );
       } catch (err) {
         notify('error', err instanceof Error ? err.message : String(err));
@@ -494,15 +548,15 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
       notify('error', '当前无空闲 ARTEX 节点，可先上传 .xlsx 清单加入弹药库等待队列');
       return;
     }
-    const target = extractFirstTargetFromText(`${draft.goal}\n${draft.description}`);
+    const target = effectiveDirectTarget;
     if (!target) {
-      notify('error', '请上传 .xlsx/.csv 目标文件，或在描述/目标中填入域名、IP 或 URL');
+      notify('error', '请先拖入 .xlsx/.csv 目标表格，或在输入框填入目标 URL / 域名 / IP');
       return;
     }
     setSubmitting(true);
     try {
       const targetNode = idleNodes[0];
-      await apiFetch('/api/jobs/dispatch', {
+      const dispatchRes = await apiFetch<{ job: JobRecord }>('/api/jobs/dispatch', {
         method: 'POST',
         body: JSON.stringify({
           targets_text: target,
@@ -527,6 +581,56 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
           llm_rotate: payloadBase.llm_rotate,
           coverage_enabled: payloadBase.coverage_enabled,
         }),
+      });
+      setDirectTarget('');
+      setLastDispatchResult({
+        at: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+        summary: `正在向空闲节点「${targetNode.node_name}」开火目标：${target}`,
+        items: [
+          {
+            key: dispatchRes.job.id,
+            label: target,
+            nodeId: targetNode.node_id,
+            nodeName: targetNode.node_name,
+            status: 'pending',
+          },
+        ],
+      });
+      jobStreamCleanupRef.current?.();
+      jobStreamCleanupRef.current = openJobStream(dispatchRes.job.id, (ev) => {
+        if ((ev.type === 'snapshot' || ev.type === 'job') && ev.job.status !== 'running') {
+          jobStreamCleanupRef.current?.();
+          jobStreamCleanupRef.current = null;
+          void (async () => {
+            try {
+              const hist = await apiFetch<{ records: DispatchRecord[] }>('/api/dispatch/history?limit=15');
+              const rec = (hist.records || []).find((r) => r.job_id === dispatchRes.job.id);
+              if (rec) {
+                setLastDispatchResult({
+                  at: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+                  summary:
+                    rec.status === 'success'
+                      ? `已向「${rec.node_name}」下发任务 #${rec.remote_task_id}`
+                      : `节点「${rec.node_name}」开火失败`,
+                  items: [
+                    {
+                      key: rec.id,
+                      label: rec.target || target,
+                      nodeId: rec.node_id,
+                      nodeName: rec.node_name,
+                      taskId: rec.remote_task_id || undefined,
+                      status: rec.status === 'success' ? 'dispatched' : 'failed',
+                      error: rec.error || undefined,
+                    },
+                  ],
+                });
+              }
+            } catch {
+              // ignore feedback lookup failure
+            }
+            await Promise.all([probeIdleNodes(pausedAsIdle), onRefresh()]);
+          })();
+        }
       });
       await Promise.all([probeIdleNodes(pausedAsIdle), onRefresh()]);
       notify('success', `已向空闲节点「${targetNode.node_name}」下发任务：${target}`);
@@ -622,13 +726,11 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
 
       {/* Primary Ammo-Depot Dispatch Composer */}
       <div className="bg-surface border border-line rounded-xl p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-line text-xs">
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-sm text-ink">
-              <Sparkles className="w-4 h-4 text-brand-fg" /> 一键分发 · 弹药库
-            </span>
+        {/* Top Row: Idle Node Breakdown & Quick Actions */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-line text-xs">
+          <div className="flex flex-wrap items-center gap-2">
             <span
-              className={`px-2 py-0.5 rounded-full border font-medium ${
+              className={`px-2.5 py-1 rounded-full border font-medium ${
                 idleNodes.length > 0
                   ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
                   : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30'
@@ -636,81 +738,68 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
             >
               仅派发空闲节点：{idleNodes.length} / {readyNodes.length} 空闲
             </span>
+
+            {nodeStatuses.map((n) => {
+              const isPausedOnly = n.reachable && !n.is_idle && n.running_count === 0 && n.queued_count === 0 && n.paused_count > 0;
+              const dotCls = n.is_idle
+                ? 'bg-emerald-500'
+                : !n.reachable
+                  ? 'bg-rose-500'
+                  : isPausedOnly
+                    ? 'bg-amber-500'
+                    : 'bg-sky-500';
+              const statusText = n.is_idle
+                ? '空闲'
+                : !n.reachable
+                  ? '离线'
+                  : isPausedOnly
+                    ? `暂停中(${n.paused_count})`
+                    : `运行中(${n.running_count + n.queued_count})`;
+              return (
+                <span
+                  key={n.node_id}
+                  title={n.reason || n.error || statusText}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-subtle border border-line text-[11px] text-ink-secondary"
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${dotCls}`} />
+                  <span className="font-medium text-ink">{n.node_name}</span>
+                  <span className="text-ink-muted">{statusText}</span>
+                </span>
+              );
+            })}
+
+            {pausedOnlyNodes.length > 0 && !pausedAsIdle && (
+              <button
+                type="button"
+                onClick={() => setPausedAsIdle(true)}
+                className="px-2 py-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300 hover:bg-amber-500/20 text-[11px] font-medium"
+              >
+                将 {pausedOnlyNodes.length} 台暂停节点也视为空闲
+              </button>
+            )}
+            {pausedAsIdle && (
+              <button
+                type="button"
+                onClick={() => setPausedAsIdle(false)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-brand/40 bg-brand-soft text-brand-fg text-[11px]"
+                title="点击恢复严格仅派发 0 运行且 0 暂停节点"
+              >
+                已含暂停节点 <X className="w-3 h-3" />
+              </button>
+            )}
+
             <button
               type="button"
               disabled={probingIdle}
               onClick={() => void probeIdleNodes(pausedAsIdle)}
-              className="inline-flex items-center gap-1 text-ink-muted hover:text-ink"
+              className="inline-flex items-center gap-1 text-ink-muted hover:text-ink px-1"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${probingIdle ? 'animate-spin' : ''}`} /> 刷新空闲
+              <RefreshCw className={`w-3.5 h-3.5 ${probingIdle ? 'animate-spin' : ''}`} /> 刷新
             </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {taskTemplates.length > 0 && (
-              <select
-                value={selectedTemplateId}
-                onChange={(e) => applySavedTemplate(e.target.value)}
-                className={`${SELECT_CLS} h-7 text-xs w-52`}
-              >
-                <option value="">载入模板（可选，继承规则与凭据）</option>
-                {taskTemplates.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                    {t.category ? ` [${t.category}]` : ''}
-                  </option>
-                ))}
-              </select>
-            )}
           </div>
         </div>
 
-        {/* Inherited template rule/credential summary strip */}
-        {(selectedTemplateName || activeRulesCount > 0 || activeCredsCount > 0 || draft.category.trim()) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-subtle/50 border border-line text-xs">
-            <div className="flex flex-wrap items-center gap-2 text-ink-secondary">
-              {selectedTemplateName && (
-                <span className="font-medium text-ink">模板：{selectedTemplateName}</span>
-              )}
-              {draft.category.trim() && (
-                <span className="px-2 py-0.5 rounded bg-surface border border-line">
-                  分类：{draft.category.trim()}
-                </span>
-              )}
-              {activeRulesCount > 0 && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface border border-line">
-                  <Shield className="w-3 h-3 text-emerald-500" /> 规则 {activeRulesCount} 条
-                </span>
-              )}
-              {activeCredsCount > 0 && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface border border-line">
-                  <KeyRound className="w-3 h-3 text-sky-500" /> 预设凭据 {activeCredsCount} 组
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => setAdvancedOpen(true)}
-              className="text-brand-fg hover:underline text-[11px]"
-            >
-              微调规则/凭据 →
-            </button>
-          </div>
-        )}
-
-        {/* Field 1: Description */}
-        <div>
-          <label className="block text-xs font-medium text-ink mb-1.5">描述</label>
-          <textarea
-            rows={4}
-            value={draft.description}
-            onChange={(e) => setDraft((prev) => ({ ...prev, description: e.target.value }))}
-            placeholder="填写任务执行要求与检查要点；上传 .xlsx 后会自动附带给对应节点 Worker 读取"
-            className={`${TEXTAREA_CLS} text-sm leading-relaxed`}
-          />
-        </div>
-
-        {/* Primary Bullet Dropzone (.xlsx / .csv) */}
+        {/* Step 1: Hero Bullet Dropzone (.xlsx / .csv) */}
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -722,123 +811,136 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
             setDragging(false);
             void handleUploadFiles(e.dataTransfer.files);
           }}
-          className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-3 text-xs transition-colors ${
+          className={`rounded-xl border-2 border-dashed p-5 transition-colors ${
             dragging
-              ? 'border-brand bg-brand-soft/40'
-              : 'border-dashed border-line bg-subtle/40 hover:border-line-strong'
+              ? 'border-brand bg-brand-soft/35'
+              : 'border-line bg-subtle/35 hover:border-line-strong'
           }`}
         >
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              disabled={uploading}
-              onClick={() => fileInputRef.current?.click()}
-              className={`px-3 py-1.5 inline-flex items-center gap-1.5 text-xs ${BTN_SECONDARY}`}
-            >
-              {uploading ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Paperclip className="w-3.5 h-3.5" />
-              )}
-              上传 .xlsx 子弹
-            </button>
-            <span className="text-ink-muted">
-              支持多选或拖拽 .xlsx / .csv（自动解析 Scope 与账号凭据列 · 跨批去重 · 最多缓冲 {queueCap} 份 1:1 派发给空闲节点）
-            </span>
-          </div>
-          <span className="text-[11px] font-mono text-ink-muted shrink-0">
-            队列 {pendingQueueFiles}/{queueCap}
-          </span>
-        </div>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-brand-soft text-brand-fg flex items-center justify-center shrink-0">
+                <FileSpreadsheet className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <div className="text-sm font-semibold text-ink">拖入或选择 .xlsx / .csv 目标表格（推荐）</div>
+                <p className="text-xs text-ink-muted">
+                  自动提取目标清单与账号密码 · 跨批去重 · 最多缓冲 {queueCap} 份 1:1 派发给空闲节点
+                </p>
+              </div>
+            </div>
 
-        {stagedFiles.length > 0 && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
-            {stagedFiles.map((item, idx) => {
-              const dup = item.inspect?.duplicate_targets_count ?? 0;
-              const fresh = item.inspect?.new_targets_count;
-              const credCount = item.inspect?.extracted_credentials_count ?? 0;
-              return (
-                <div
-                  key={item.attachment.id}
-                  className="flex items-start justify-between gap-2 px-3 py-2 rounded-lg border border-line bg-subtle/50"
-                >
-                  <div className="min-w-0 flex items-start gap-2">
-                    <span className="font-mono text-ink-muted shrink-0 mt-0.5">#{idx + 1}</span>
-                    <FileSpreadsheet className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-                    <div className="min-w-0">
-                      <div className="font-medium text-ink truncate">{item.attachment.original_name}</div>
-                      <div className="text-[11px] text-ink-muted flex flex-wrap gap-x-2 gap-y-0.5">
-                        <span>{formatBytes(item.attachment.size_bytes)}</span>
-                        {item.inspect && item.inspect.scopes.length > 0 && (
-                          <span className="text-emerald-600 dark:text-emerald-400">
-                            {item.inspect.note}
-                          </span>
-                        )}
-                        {dedupTargets && fresh !== undefined && (
-                          <span className={dup > 0 ? 'text-amber-500' : 'text-sky-500'}>
-                            新增 {fresh} 条{dup > 0 ? ` / 过滤 ${dup} 条重复` : ''}
-                          </span>
-                        )}
-                        {extractCredsFromFile && credCount > 0 && (
-                          <span
-                            className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400"
-                            title={(item.inspect?.sample_credentials || [])
-                              .map((c) => `${c.username}@${c.domain}`)
-                              .join(', ')}
-                          >
-                            <KeyRound className="w-3 h-3" /> 识别凭据 {credCount} 组
-                          </span>
-                        )}
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="text-[11px] font-mono px-2 py-1 rounded bg-surface border border-line text-ink-muted">
+                队列 {pendingQueueFiles}/{queueCap}
+              </span>
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => fileInputRef.current?.click()}
+                className={`px-3.5 py-2 inline-flex items-center gap-1.5 text-xs ${BTN_SECONDARY}`}
+              >
+                {uploading ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Paperclip className="w-3.5 h-3.5" />
+                )}
+                选择表格文件
+              </button>
+            </div>
+          </div>
+
+          {stagedFiles.length > 0 && (
+            <div className="mt-4 pt-3 border-t border-line/70 grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
+              {stagedFiles.map((item, idx) => {
+                const dup = item.inspect?.duplicate_targets_count ?? 0;
+                const fresh = item.inspect?.new_targets_count;
+                const credCount = item.inspect?.extracted_credentials_count ?? 0;
+                return (
+                  <div
+                    key={item.attachment.id}
+                    className="flex items-start justify-between gap-2 px-3 py-2 rounded-lg border border-line bg-surface"
+                  >
+                    <div className="min-w-0 flex items-start gap-2">
+                      <span className="font-mono text-ink-muted shrink-0 mt-0.5">#{idx + 1}</span>
+                      <FileSpreadsheet className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <div className="font-medium text-ink truncate">{item.attachment.original_name}</div>
+                        <div className="text-[11px] text-ink-muted flex flex-wrap gap-x-2 gap-y-0.5">
+                          <span>{formatBytes(item.attachment.size_bytes)}</span>
+                          {item.inspect && item.inspect.scopes.length > 0 && (
+                            <span className="text-emerald-600 dark:text-emerald-400">
+                              {item.inspect.note}
+                            </span>
+                          )}
+                          {dedupTargets && fresh !== undefined && (
+                            <span className={dup > 0 ? 'text-amber-500' : 'text-sky-500'}>
+                              新增 {fresh} 条{dup > 0 ? ` / 过滤 ${dup} 条重复` : ''}
+                            </span>
+                          )}
+                          {extractCredsFromFile && credCount > 0 && (
+                            <span
+                              className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400"
+                              title={(item.inspect?.sample_credentials || [])
+                                .map((c) => `${c.username}@${c.domain}`)
+                                .join(', ')}
+                            >
+                              <KeyRound className="w-3 h-3" /> 识别凭据 {credCount} 组
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveStaged(item.attachment.id)}
+                      className="p-1 text-ink-muted hover:text-rose-500 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleRemoveStaged(item.attachment.id)}
-                    className="p-1 text-ink-muted hover:text-rose-500 shrink-0"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Step 1b: Optional Single-Target Quick Input (when no staged files) */}
+        {stagedFiles.length === 0 && (
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2 text-xs">
+            <label className="inline-flex items-center gap-1.5 text-ink-secondary font-medium shrink-0">
+              <Target className="w-3.5 h-3.5 text-brand-fg" />
+              或直接输入单个目标：
+            </label>
+            <div className="relative flex-1">
+              <input
+                value={directTarget}
+                onChange={(e) => setDirectTarget(e.target.value)}
+                placeholder="输入 URL、域名或 IP/网段（如 https://example.com 或 10.0.0.1/24），不传表格时使用"
+                className={`${INPUT_CLS} text-xs pr-8`}
+              />
+              {directTarget && (
+                <button
+                  type="button"
+                  onClick={() => setDirectTarget('')}
+                  title="清空输入"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
           </div>
         )}
 
-        {/* Field 2: Goal */}
-        <div>
-          <div className="flex items-center justify-between mb-1.5">
-            <label className="text-xs font-medium text-ink">目标</label>
-            <span
-              className={`inline-flex items-center gap-1 text-[11px] font-mono ${
-                goalGatePreview.pass ? 'text-emerald-500' : 'text-amber-500'
-              }`}
-            >
-              {goalGatePreview.pass ? (
-                <CheckCircle2 className="w-3 h-3" />
-              ) : (
-                <AlertCircle className="w-3 h-3" />
-              )}
-              goal_gate ({goalGatePreview.bytes}B / 建议 ≥80B)
-            </span>
-          </div>
-          <textarea
-            rows={3}
-            value={draft.goal}
-            onChange={(e) => setDraft((prev) => ({ ...prev, goal: e.target.value }))}
-            placeholder="明确预期达成的安全测试目标、输出产物与验证标准"
-            className={`${TEXTAREA_CLS} text-sm leading-relaxed`}
-          />
-        </div>
-
-        {/* Field 3: Always-Visible Active LLM Indicator & Switcher */}
+        {/* Step 2: Intuitive Single-Select Model Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-subtle/40 border border-line text-xs">
           {llmTemplates.length === 0 ? (
             <>
               <span className="inline-flex items-center gap-1.5 text-ink-secondary">
                 <Cpu className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                 <span>使用模型：跟随目标节点当前默认 LLM 池</span>
-                <span className="text-ink-muted">（本控制面暂未同步中转网关模型模板）</span>
+                <span className="text-ink-muted">（暂未同步中转网关模型）</span>
               </span>
               {onNavigate && (
                 <button
@@ -850,6 +952,72 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
                 </button>
               )}
             </>
+          ) : draft.llm_template_ids.length > 1 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+              <div className="flex flex-wrap items-center gap-1.5 text-ink-secondary">
+                <Cpu className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                <span>多模型故障转移链：</span>
+                {draft.llm_template_ids.map((id, idx) => {
+                  const lt = llmTemplates.find((x) => x.id === id);
+                  return (
+                    <span
+                      key={id}
+                      className="px-2 py-0.5 rounded bg-surface border border-line font-medium text-ink"
+                    >
+                      #{idx + 1} {lt ? `${lt.name} (${lt.model})` : id}
+                    </span>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    userTouchedLlmRef.current = true;
+                    setDraft((prev) => ({
+                      ...prev,
+                      llm_template_ids: prev.llm_template_ids.slice(0, 1),
+                    }));
+                  }}
+                  className="text-ink-muted hover:text-ink underline"
+                >
+                  切回单选
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdvancedOpen(true)}
+                  className="text-brand-fg hover:underline font-medium"
+                >
+                  调整链路 →
+                </button>
+              </div>
+            </div>
+          ) : llmTemplates.length > 6 ? (
+            <div className="flex flex-wrap items-center gap-2 w-full">
+              <span className="inline-flex items-center gap-1.5 text-ink-muted shrink-0">
+                <Cpu className="w-3.5 h-3.5 text-emerald-500" />
+                使用模型：
+              </span>
+              <select
+                value={draft.llm_template_ids[0] || ''}
+                onChange={(e) => {
+                  userTouchedLlmRef.current = true;
+                  const val = e.target.value;
+                  setDraft((prev) => ({
+                    ...prev,
+                    llm_template_ids: val ? [val] : [],
+                  }));
+                }}
+                className={`${SELECT_CLS} h-7 text-xs max-w-xs`}
+              >
+                <option value="">跟随目标节点默认 LLM 池</option>
+                {llmTemplates.map((lt) => (
+                  <option key={lt.id} value={lt.id}>
+                    {lt.name} ({lt.model}){lt.is_default ? ' · 默认' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
           ) : (
             <div className="flex flex-wrap items-center gap-2 w-full">
               <span className="inline-flex items-center gap-1.5 text-ink-muted shrink-0">
@@ -857,8 +1025,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
                 使用模型：
               </span>
               {llmTemplates.map((lt) => {
-                const idx = draft.llm_template_ids.indexOf(lt.id);
-                const active = idx >= 0;
+                const active = draft.llm_template_ids[0] === lt.id;
                 return (
                   <button
                     key={lt.id}
@@ -867,18 +1034,15 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
                       userTouchedLlmRef.current = true;
                       setDraft((prev) => ({
                         ...prev,
-                        llm_template_ids: prev.llm_template_ids.includes(lt.id)
-                          ? prev.llm_template_ids.filter((id) => id !== lt.id)
-                          : [...prev.llm_template_ids, lt.id],
+                        llm_template_ids: [lt.id],
                       }));
                     }}
-                    className={`px-2 py-0.5 rounded-md border transition-colors ${
+                    className={`px-2.5 py-0.5 rounded-md border transition-colors ${
                       active
                         ? 'bg-primary text-primary-ink border-primary'
                         : 'bg-surface border-line text-ink-secondary hover:border-line-strong'
                     }`}
                   >
-                    {active && <span className="mr-1 font-mono opacity-80">#{idx + 1}</span>}
                     {lt.name} ({lt.model})
                     {lt.is_default ? ' · 默认' : ''}
                   </button>
@@ -902,8 +1066,46 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
           )}
         </div>
 
-        {/* Collapsible Advanced Strategy, Rules, Credentials & Template Tuning */}
-        <div className="border-t border-line pt-2.5 text-xs">
+        {/* Step 3: Compact Template & Strategy Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {taskTemplates.length > 0 && (
+              <select
+                value={selectedTemplateId}
+                onChange={(e) => applySavedTemplate(e.target.value)}
+                className={`${SELECT_CLS} h-7 text-xs w-52`}
+              >
+                <option value="">预设：默认全面安全评估</option>
+                {taskTemplates.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                    {t.category ? ` [${t.category}]` : ''}
+                  </option>
+                ))}
+              </select>
+            )}
+            {selectedTemplateName && (
+              <span className="px-2 py-0.5 rounded bg-subtle border border-line text-ink">
+                模板：{selectedTemplateName}
+              </span>
+            )}
+            {draft.category.trim() && (
+              <span className="px-2 py-0.5 rounded bg-subtle border border-line text-ink-secondary">
+                分类：{draft.category.trim()}
+              </span>
+            )}
+            {activeRulesCount > 0 && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-ink-secondary">
+                <Shield className="w-3 h-3 text-emerald-500" /> 规则 {activeRulesCount} 条
+              </span>
+            )}
+            {activeCredsCount > 0 && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-ink-secondary">
+                <KeyRound className="w-3 h-3 text-sky-500" /> 预设凭据 {activeCredsCount} 组
+              </span>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={() => setAdvancedOpen((v) => !v)}
@@ -911,153 +1113,163 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
           >
             {advancedOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
             <SlidersHorizontal className="w-3.5 h-3.5 text-ink-muted" />
-            <span>高级选项与模板微调（去重/补发开关 · 规则与凭据 · Scope 模式）</span>
+            <span>编辑测试指令与高级选项（描述 · 目标 · 多模型链 · 去重与凭据）</span>
           </button>
-
-          {advancedOpen && (
-            <div className="mt-3 space-y-4 rounded-xl border border-line bg-subtle/20 p-4">
-              <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-2.5">
-                <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 shrink-0"
-                    checked={dedupTargets}
-                    onChange={(e) => void handleToggleDedup(e.target.checked)}
-                  />
-                  <span>
-                    <span className="font-medium text-ink block">跨批次目标去重</span>
-                    <span className="text-[11px] text-ink-muted">跳过已跑过目标</span>
-                  </span>
-                </label>
-                <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 shrink-0"
-                    checked={autoWatch}
-                    onChange={(e) => setAutoWatch(e.target.checked)}
-                  />
-                  <span>
-                    <span className="font-medium text-ink block">空闲自动补发</span>
-                    <span className="text-[11px] text-ink-muted">每 20s 巡检空闲机</span>
-                  </span>
-                </label>
-                <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 shrink-0"
-                    checked={pausedAsIdle}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      setPausedAsIdle(next);
-                      void probeIdleNodes(next);
-                    }}
-                  />
-                  <span>
-                    <span className="font-medium text-ink block">暂停视为空闲</span>
-                    <span className="text-[11px] text-ink-muted">含 paused 也接单</span>
-                  </span>
-                </label>
-                <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 shrink-0"
-                    checked={parseScopeFromFile}
-                    onChange={(e) => setParseScopeFromFile(e.target.checked)}
-                  />
-                  <span>
-                    <span className="font-medium text-ink block">自动写入 Scope</span>
-                    <span className="text-[11px] text-ink-muted">解析 .xlsx 目标进边界</span>
-                  </span>
-                </label>
-                <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 shrink-0"
-                    checked={extractCredsFromFile}
-                    onChange={(e) => setExtractCredsFromFile(e.target.checked)}
-                  />
-                  <span>
-                    <span className="font-medium text-ink block">读取表格凭据列</span>
-                    <span className="text-[11px] text-ink-muted">自动注入账号密码列</span>
-                  </span>
-                </label>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-ink-secondary font-medium mb-1">
-                    任务命名模板（支持 {'{filename}'} / {'{target}'}）
-                  </label>
-                  <input
-                    value={draft.name_template}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, name_template: e.target.value }))}
-                    placeholder="{filename}"
-                    className={`${INPUT_CLS} font-mono`}
-                  />
-                </div>
-                <div>
-                  <label className="block text-ink-secondary font-medium mb-1">Scope 写入模式</label>
-                  <select
-                    value={draft.scope_mode}
-                    onChange={(e) => {
-                      const nextMode = e.target.value as ScopeKindMode;
-                      setDraft((prev) => ({ ...prev, scope_mode: nextMode }));
-                      if (stagedFiles.length > 0) {
-                        void inspectUploaded(
-                          stagedFiles.map((s) => s.attachment.id),
-                          nextMode,
-                          dedupTargets,
-                        ).then((inspectMap) => {
-                          setStagedFiles((prev) =>
-                            prev.map((it) => ({ ...it, inspect: inspectMap[it.attachment.id] ?? it.inspect })),
-                          );
-                        });
-                      }
-                    }}
-                    className={SELECT_CLS}
-                  >
-                    {SCOPE_MODE_OPTIONS.map((o) => (
-                      <option key={o.value} value={o.value}>
-                        {o.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <TaskTemplateEditor
-                draft={draft}
-                onChange={(next) => {
-                  if (next.llm_template_ids.length !== draft.llm_template_ids.length) {
-                    userTouchedLlmRef.current = true;
-                  }
-                  setDraft(next);
-                }}
-                existingCategories={existingCategories}
-                clusterCategories={clusterCategories}
-                onRefreshCategories={onRefreshCategories}
-                loadingCategories={loadingCategories}
-                llmTemplates={llmTemplates}
-                onNavigate={onNavigate}
-                notify={notify}
-                hideTemplateName
-              />
-            </div>
-          )}
         </div>
 
+        {/* Collapsible Advanced Strategy, Rules, Credentials & Instructions */}
+        {advancedOpen && (
+          <div className="space-y-4 rounded-xl border border-line bg-subtle/20 p-4 text-xs">
+            {!goalGatePreview.pass && (
+              <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-600 dark:text-amber-300">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>当前任务目标偏短（建议 ≥80 字节），可在下方目标框补充评估范围与预期产出。</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-2.5">
+              <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 shrink-0"
+                  checked={dedupTargets}
+                  onChange={(e) => void handleToggleDedup(e.target.checked)}
+                />
+                <span>
+                  <span className="font-medium text-ink block">跨批次目标去重</span>
+                  <span className="text-[11px] text-ink-muted">跳过已跑过目标</span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 shrink-0"
+                  checked={autoWatch}
+                  onChange={(e) => setAutoWatch(e.target.checked)}
+                />
+                <span>
+                  <span className="font-medium text-ink block">空闲自动补发</span>
+                  <span className="text-[11px] text-ink-muted">每 20s 巡检空闲机</span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 shrink-0"
+                  checked={pausedAsIdle}
+                  onChange={(e) => setPausedAsIdle(e.target.checked)}
+                />
+                <span>
+                  <span className="font-medium text-ink block">暂停视为空闲</span>
+                  <span className="text-[11px] text-ink-muted">含 paused 也接单</span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 shrink-0"
+                  checked={parseScopeFromFile}
+                  onChange={(e) => setParseScopeFromFile(e.target.checked)}
+                />
+                <span>
+                  <span className="font-medium text-ink block">自动写入目标边界</span>
+                  <span className="text-[11px] text-ink-muted">解析 .xlsx 目标进边界</span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 shrink-0"
+                  checked={extractCredsFromFile}
+                  onChange={(e) => setExtractCredsFromFile(e.target.checked)}
+                />
+                <span>
+                  <span className="font-medium text-ink block">读取表格凭据列</span>
+                  <span className="text-[11px] text-ink-muted">自动注入账号密码列</span>
+                </span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-ink-secondary font-medium mb-1">
+                  任务命名模板（支持 {'{filename}'} / {'{target}'}）
+                </label>
+                <input
+                  value={draft.name_template}
+                  onChange={(e) => setDraft((prev) => ({ ...prev, name_template: e.target.value }))}
+                  placeholder="{filename}"
+                  className={`${INPUT_CLS} font-mono`}
+                />
+              </div>
+              <div>
+                <label className="block text-ink-secondary font-medium mb-1">目标匹配模式</label>
+                <select
+                  value={draft.scope_mode}
+                  onChange={(e) => {
+                    const nextMode = e.target.value as ScopeKindMode;
+                    setDraft((prev) => ({ ...prev, scope_mode: nextMode }));
+                    if (stagedFiles.length > 0) {
+                      void inspectUploaded(
+                        stagedFiles.map((s) => s.attachment.id),
+                        nextMode,
+                        dedupTargets,
+                      ).then((inspectMap) => {
+                        setStagedFiles((prev) =>
+                          prev.map((it) => ({ ...it, inspect: inspectMap[it.attachment.id] ?? it.inspect })),
+                        );
+                      });
+                    }
+                  }}
+                  className={SELECT_CLS}
+                >
+                  {SCOPE_MODE_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <TaskTemplateEditor
+              draft={draft}
+              onChange={(next) => {
+                if (next.llm_template_ids.length !== draft.llm_template_ids.length) {
+                  userTouchedLlmRef.current = true;
+                }
+                setDraft(next);
+              }}
+              existingCategories={existingCategories}
+              clusterCategories={clusterCategories}
+              onRefreshCategories={onRefreshCategories}
+              loadingCategories={loadingCategories}
+              llmTemplates={llmTemplates}
+              onNavigate={onNavigate}
+              notify={notify}
+              hideTemplateName
+            />
+          </div>
+        )}
+
         {/* Submit */}
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-line">
           <div className="text-xs text-ink-muted">
             {stagedFiles.length > 0
-              ? `已装填 ${stagedFiles.length} 份子弹 · 将立即向 ${Math.min(stagedFiles.length, idleNodes.length)} 台空闲 ARTEX 开火，其余自动进入待发弹夹`
-              : idleNodes.length > 0
-                ? `未上传 .xlsx 时，将直接向空闲节点「${idleNodes[0].node_name}」派发目标文本`
-                : '暂无空闲 ARTEX 节点，建议先上传 .xlsx 子弹入弹夹等待'}
+              ? idleNodes.length === 0
+                ? `已装填 ${stagedFiles.length} 份子弹 · 当前暂无空闲节点，点击后将先存入待发弹夹`
+                : `已装填 ${stagedFiles.length} 份子弹 · 将立即向 ${Math.min(stagedFiles.length, idleNodes.length)} 台空闲 ARTEX 开火${
+                    stagedFiles.length > idleNodes.length ? '，其余自动进入待发弹夹' : ''
+                  }`
+              : !effectiveDirectTarget
+                ? '请先拖入 .xlsx / .csv 目标表格，或在上方输入框填入单个目标'
+                : idleNodes.length > 0
+                  ? `将直接向空闲节点「${idleNodes[0].node_name}」派发目标：${effectiveDirectTarget}`
+                  : '暂无空闲 ARTEX 节点，建议先拖入 .xlsx 子弹入弹夹等待'}
           </div>
           <button
             type="button"
-            disabled={submitting || !draft.goal.trim()}
+            disabled={submitting || !draft.goal.trim() || !canDispatch}
             onClick={() => void handleOneClickDispatch()}
             className={`px-5 py-2.5 text-sm inline-flex items-center gap-2 ${
               stagedFiles.length > 0 && idleNodes.length === 0 ? BTN_ACCENT : BTN_PRIMARY
@@ -1068,64 +1280,163 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
               ? `装入待发弹夹 (${stagedFiles.length} 份)`
               : stagedFiles.length > 0
                 ? `装弹并立即分发空闲节点 (${Math.min(stagedFiles.length, idleNodes.length)}/${stagedFiles.length})`
-                : '一键下发给空闲节点'}
+                : '一键开火'}
           </button>
         </div>
+
+        {/* Immediate Post-Fire Feedback Card */}
+        {lastDispatchResult && (
+          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3.5 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-ink">
+                <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                <span>刚刚已开火 · {lastDispatchResult.summary}</span>
+                <span className="text-[11px] font-mono font-normal text-ink-muted">
+                  ({lastDispatchResult.at})
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLastDispatchResult(null)}
+                className="p-1 text-ink-muted hover:text-ink"
+                title="收起提示"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="space-y-1.5">
+              {lastDispatchResult.items.map((item) => (
+                <div
+                  key={item.key}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-surface border border-line"
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <Sparkles className="w-3.5 h-3.5 text-brand-fg shrink-0" />
+                    <span className="font-medium text-ink truncate max-w-[260px]">{item.label}</span>
+                    {item.nodeName && (
+                      <span className="px-2 py-0.5 rounded bg-subtle border border-line text-ink-secondary">
+                        节点：{item.nodeName}
+                      </span>
+                    )}
+                    {item.taskId && (
+                      <span className="font-mono text-brand-fg">#{item.taskId}</span>
+                    )}
+                    {item.error && (
+                      <span className="text-rose-500 truncate max-w-[240px]" title={item.error}>
+                        {item.error}
+                      </span>
+                    )}
+                  </div>
+                  {item.nodeId && item.status !== 'failed' ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenSession(item.nodeId, item.taskId)}
+                      className="px-2.5 py-1 rounded-md bg-brand-soft text-brand-fg hover:bg-brand/20 font-medium inline-flex items-center gap-1 shrink-0"
+                    >
+                      <span>直达 Agent 实时会话</span>
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
+                  ) : (
+                    <span className="text-ink-muted">
+                      {item.status === 'failed' ? '派发失败' : '待机队列中'}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Authorized Asset Magazine & Deduplication Pool */}
-      <div className="bg-surface border border-line rounded-xl p-5 space-y-4 text-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-sm text-ink">
-              <Clock className="w-4 h-4 text-brand-fg" /> 弹药库弹夹 & 去重池
+      {batches.length === 0 && pendingQueueFiles === 0 ? (
+        <div className="bg-surface border border-line rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="inline-flex items-center gap-1.5 font-medium text-ink">
+              <Clock className="w-3.5 h-3.5 text-brand-fg" /> 弹药库弹夹
             </span>
-            <span className="px-2.5 py-0.5 rounded-full bg-subtle border border-line font-mono text-ink-secondary">
-              待发弹夹 {pendingQueueFiles} / {queueCap} 份
+            <span className="px-2 py-0.5 rounded-full bg-subtle border border-line font-mono text-ink-secondary">
+              待发 {pendingQueueFiles} / {queueCap} 份
             </span>
-            <span className="px-2.5 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/30 font-mono text-sky-600 dark:text-sky-300">
+            <span className="px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/30 font-mono text-sky-600 dark:text-sky-300">
               历史已去重目标 {poolSummary?.total_targets ?? 0} 条
             </span>
           </div>
-
           <div className="flex flex-wrap items-center gap-2">
-            <a
-              href={withTokenQuery('/api/dispatch/asset-pool/export?format=xlsx')}
-              className={`px-3 py-1.5 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
-            >
-              <Download className="w-3.5 h-3.5 text-emerald-500" /> 导出已去重 .xlsx
-            </a>
-            <button
-              type="button"
-              onClick={() => setClearPoolConfirmOpen(true)}
-              disabled={(poolSummary?.total_targets ?? 0) === 0}
-              className={`px-3 py-1.5 inline-flex items-center gap-1.5 text-rose-500 ${BTN_SECONDARY}`}
-            >
-              <Trash2 className="w-3.5 h-3.5" /> 清空去重库
-            </button>
+            {(poolSummary?.total_targets ?? 0) > 0 && (
+              <>
+                <a
+                  href={withTokenQuery('/api/dispatch/asset-pool/export?format=xlsx')}
+                  className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                >
+                  <Download className="w-3 h-3 text-emerald-500" /> 导出已去重 .xlsx
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setClearPoolConfirmOpen(true)}
+                  className={`px-2.5 py-1 inline-flex items-center gap-1 text-rose-500 ${BTN_SECONDARY}`}
+                >
+                  <Trash2 className="w-3 h-3" /> 清空去重库
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={() => void loadQueueAndPool()}
-              className={`px-2.5 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+              className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
             >
-              <RefreshCw className="w-3.5 h-3.5" /> 刷新
+              <RefreshCw className="w-3 h-3" /> 刷新
             </button>
           </div>
         </div>
+      ) : (
+        <div className="bg-surface border border-line rounded-xl p-5 space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-sm text-ink">
+                <Clock className="w-4 h-4 text-brand-fg" /> 弹药库弹夹 & 去重池
+              </span>
+              <span className="px-2.5 py-0.5 rounded-full bg-subtle border border-line font-mono text-ink-secondary">
+                待发弹夹 {pendingQueueFiles} / {queueCap} 份
+              </span>
+              <span className="px-2.5 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/30 font-mono text-sky-600 dark:text-sky-300">
+                历史已去重目标 {poolSummary?.total_targets ?? 0} 条
+              </span>
+            </div>
 
-        {/* Magazine Capacity Bar */}
-        <div className="w-full h-2 rounded-full bg-subtle overflow-hidden border border-line">
-          <div
-            className="h-full bg-brand transition-all"
-            style={{ width: `${Math.min(100, Math.round((pendingQueueFiles / queueCap) * 100))}%` }}
-          />
-        </div>
-
-        {batches.length === 0 ? (
-          <div className="py-8 text-center text-ink-muted border border-dashed border-line rounded-xl">
-            当前弹夹为空；在上方拖入多份授权 .xlsx/.csv 并点击分发按钮，系统将 1:1 匹配空闲节点并在有机器空闲时自动补发。
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={withTokenQuery('/api/dispatch/asset-pool/export?format=xlsx')}
+                className={`px-3 py-1.5 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-500" /> 导出已去重 .xlsx
+              </a>
+              <button
+                type="button"
+                onClick={() => setClearPoolConfirmOpen(true)}
+                disabled={(poolSummary?.total_targets ?? 0) === 0}
+                className={`px-3 py-1.5 inline-flex items-center gap-1.5 text-rose-500 ${BTN_SECONDARY}`}
+              >
+                <Trash2 className="w-3.5 h-3.5" /> 清空去重库
+              </button>
+              <button
+                type="button"
+                onClick={() => void loadQueueAndPool()}
+                className={`px-2.5 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> 刷新
+              </button>
+            </div>
           </div>
-        ) : (
+
+          {/* Magazine Capacity Bar */}
+          <div className="w-full h-2 rounded-full bg-subtle overflow-hidden border border-line">
+            <div
+              className="h-full bg-brand transition-all"
+              style={{ width: `${Math.min(100, Math.round((pendingQueueFiles / queueCap) * 100))}%` }}
+            />
+          </div>
+
           <div className="space-y-3">
             {batches.slice(0, 6).map((b) => {
               const busy = busyBatchId === b.id;
@@ -1280,8 +1591,8 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
               );
             })}
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       <ConfirmModal
         open={clearPoolConfirmOpen}

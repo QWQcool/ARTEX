@@ -514,6 +514,16 @@ export class FleetDB {
     if (!existingSessCols.has('milestones_json')) {
       this.db.exec("ALTER TABLE session_index ADD COLUMN milestones_json TEXT NOT NULL DEFAULT '[]'");
     }
+    this.normalizeSingleDefaultLlmTemplate();
+  }
+
+  private normalizeSingleDefaultLlmTemplate(): void {
+    const defaults = this.db
+      .prepare('SELECT id FROM llm_templates WHERE is_default = 1 ORDER BY priority DESC, updated_at DESC, created_at DESC')
+      .all() as Array<{ id: string }>;
+    if (defaults.length <= 1) return;
+    const keepId = String(defaults[0].id);
+    this.db.prepare('UPDATE llm_templates SET is_default = 0 WHERE is_default = 1 AND id <> ?').run(keepId);
   }
 
   close(): void {
@@ -786,63 +796,73 @@ export class FleetDB {
   createLLMTemplate(input: LLMTemplateInput): LLMTemplatePublic {
     const id = crypto.randomUUID();
     const ts = nowIso();
-    this.db
-      .prepare(
-        `INSERT INTO llm_templates (
-          id, name, format, base_url, proxy, model, api_key_enc,
-          is_default, priority, streaming, context_window_k, max_tokens,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.name.trim(),
-        input.format,
-        (input.base_url || '').trim(),
-        (input.proxy || '').trim(),
-        input.model.trim(),
-        this.enc(input.api_key),
-        input.is_default ? 1 : 0,
-        input.priority ?? 0,
-        input.streaming === false ? 0 : 1,
-        input.context_window_k ?? 200,
-        input.max_tokens ?? 0,
-        ts,
-        ts,
-      );
-    const created = this.db.prepare('SELECT * FROM llm_templates WHERE id = ?').get(id) as Row;
-    return this.toLLMTemplatePublic(created);
+    return this.withWriteTransaction(() => {
+      if (input.is_default) {
+        this.db.prepare('UPDATE llm_templates SET is_default = 0 WHERE is_default = 1').run();
+      }
+      this.db
+        .prepare(
+          `INSERT INTO llm_templates (
+            id, name, format, base_url, proxy, model, api_key_enc,
+            is_default, priority, streaming, context_window_k, max_tokens,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.name.trim(),
+          input.format,
+          (input.base_url || '').trim(),
+          (input.proxy || '').trim(),
+          input.model.trim(),
+          this.enc(input.api_key),
+          input.is_default ? 1 : 0,
+          input.priority ?? 0,
+          input.streaming === false ? 0 : 1,
+          input.context_window_k ?? 200,
+          input.max_tokens ?? 0,
+          ts,
+          ts,
+        );
+      const created = this.db.prepare('SELECT * FROM llm_templates WHERE id = ?').get(id) as Row;
+      return this.toLLMTemplatePublic(created);
+    });
   }
 
   updateLLMTemplate(id: string, patch: Partial<LLMTemplateInput>): LLMTemplatePublic | null {
-    const existing = this.db.prepare('SELECT * FROM llm_templates WHERE id = ?').get(id) as Row | undefined;
-    if (!existing) return null;
-    const ts = nowIso();
-    this.db
-      .prepare(
-        `UPDATE llm_templates SET
-          name = ?, format = ?, base_url = ?, proxy = ?, model = ?, api_key_enc = ?,
-          is_default = ?, priority = ?, streaming = ?, context_window_k = ?, max_tokens = ?,
-          updated_at = ?
-        WHERE id = ?`,
-      )
-      .run(
-        patch.name !== undefined ? patch.name.trim() : String(existing.name),
-        patch.format !== undefined ? patch.format : String(existing.format),
-        patch.base_url !== undefined ? patch.base_url.trim() : String(existing.base_url),
-        patch.proxy !== undefined ? patch.proxy.trim() : String(existing.proxy),
-        patch.model !== undefined ? patch.model.trim() : String(existing.model),
-        patch.api_key !== undefined && patch.api_key !== '' ? this.enc(patch.api_key) : String(existing.api_key_enc),
-        patch.is_default !== undefined ? (patch.is_default ? 1 : 0) : Number(existing.is_default),
-        patch.priority !== undefined ? patch.priority : Number(existing.priority),
-        patch.streaming !== undefined ? (patch.streaming ? 1 : 0) : Number(existing.streaming),
-        patch.context_window_k !== undefined ? patch.context_window_k : Number(existing.context_window_k),
-        patch.max_tokens !== undefined ? patch.max_tokens : Number(existing.max_tokens),
-        ts,
-        id,
-      );
-    const updated = this.db.prepare('SELECT * FROM llm_templates WHERE id = ?').get(id) as Row;
-    return this.toLLMTemplatePublic(updated);
+    return this.withWriteTransaction(() => {
+      const existing = this.db.prepare('SELECT * FROM llm_templates WHERE id = ?').get(id) as Row | undefined;
+      if (!existing) return null;
+      const ts = nowIso();
+      if (patch.is_default === true) {
+        this.db.prepare('UPDATE llm_templates SET is_default = 0 WHERE is_default = 1 AND id <> ?').run(id);
+      }
+      this.db
+        .prepare(
+          `UPDATE llm_templates SET
+            name = ?, format = ?, base_url = ?, proxy = ?, model = ?, api_key_enc = ?,
+            is_default = ?, priority = ?, streaming = ?, context_window_k = ?, max_tokens = ?,
+            updated_at = ?
+          WHERE id = ?`,
+        )
+        .run(
+          patch.name !== undefined ? patch.name.trim() : String(existing.name),
+          patch.format !== undefined ? patch.format : String(existing.format),
+          patch.base_url !== undefined ? patch.base_url.trim() : String(existing.base_url),
+          patch.proxy !== undefined ? patch.proxy.trim() : String(existing.proxy),
+          patch.model !== undefined ? patch.model.trim() : String(existing.model),
+          patch.api_key !== undefined && patch.api_key !== '' ? this.enc(patch.api_key) : String(existing.api_key_enc),
+          patch.is_default !== undefined ? (patch.is_default ? 1 : 0) : Number(existing.is_default),
+          patch.priority !== undefined ? patch.priority : Number(existing.priority),
+          patch.streaming !== undefined ? (patch.streaming ? 1 : 0) : Number(existing.streaming),
+          patch.context_window_k !== undefined ? patch.context_window_k : Number(existing.context_window_k),
+          patch.max_tokens !== undefined ? patch.max_tokens : Number(existing.max_tokens),
+          ts,
+          id,
+        );
+      const updated = this.db.prepare('SELECT * FROM llm_templates WHERE id = ?').get(id) as Row;
+      return this.toLLMTemplatePublic(updated);
+    });
   }
 
   deleteLLMTemplate(id: string): boolean {
@@ -1159,6 +1179,7 @@ export class FleetDB {
       auto_sync_enabled: map.get('auto_sync_enabled') !== 'false',
       auto_sync_interval_sec: Number.isFinite(interval) && interval >= 10 ? Math.min(3600, interval) : 30,
       notify_webhook_url: map.get('notify_webhook_url') || '',
+      ui_mode: map.get('ui_mode') === 'pro' ? 'pro' : 'simple',
       enabled_modules: normalizeEnabledModules(rawModules),
       custom_deploy_mode: customMode === 'source' ? 'source' : 'image',
       custom_image_prefix: map.get('custom_image_prefix') || '',
@@ -1196,6 +1217,10 @@ export class FleetDB {
         patch.notify_webhook_url !== undefined
           ? patch.notify_webhook_url.trim()
           : current.notify_webhook_url,
+      ui_mode:
+        patch.ui_mode === 'pro' || patch.ui_mode === 'simple'
+          ? patch.ui_mode
+          : (current.ui_mode ?? 'simple'),
       enabled_modules: normalizeEnabledModules({
         ...current.enabled_modules,
         ...(patch.enabled_modules || {}),
@@ -1231,6 +1256,7 @@ export class FleetDB {
     stmt.run('auto_sync_enabled', next.auto_sync_enabled ? 'true' : 'false', ts);
     stmt.run('auto_sync_interval_sec', String(next.auto_sync_interval_sec), ts);
     stmt.run('notify_webhook_url', next.notify_webhook_url, ts);
+    stmt.run('ui_mode', next.ui_mode || 'simple', ts);
     stmt.run('enabled_modules_json', JSON.stringify(next.enabled_modules), ts);
     stmt.run('custom_deploy_mode', next.custom_deploy_mode || 'image', ts);
     stmt.run('custom_image_prefix', next.custom_image_prefix || '', ts);

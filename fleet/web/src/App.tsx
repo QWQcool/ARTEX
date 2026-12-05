@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronRight,
   Cpu,
   Database,
   ExternalLink,
@@ -21,6 +23,7 @@ import {
   Server,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
   Sun,
   Unplug,
   Wrench,
@@ -52,6 +55,7 @@ import type {
   ClusterSummary,
   FleetEnabledModules,
   FleetSettings,
+  FleetUiMode,
   HealthInfo,
   JobRecord,
   LLMTemplatePublic,
@@ -83,6 +87,9 @@ function parseHashTab(): NavTab {
   return VALID_TABS.includes(raw) ? raw : 'dashboard';
 }
 
+const SIMPLE_CORE_TABS: NavTab[] = ['dashboard', 'dispatch', 'sessions', 'reports', 'llm', 'connect'];
+const SIMPLE_MORE_TABS: NavTab[] = ['templates', 'nodes', 'deploy', 'cluster', 'command', 'ops', 'logs'];
+
 export const App: React.FC = () => {
   const [tab, setTab] = useState<NavTab>(() => parseHashTab());
   const [theme, setTheme] = useState<'dark' | 'light'>(() =>
@@ -104,8 +111,12 @@ export const App: React.FC = () => {
     auto_sync_enabled: true,
     auto_sync_interval_sec: 30,
     notify_webhook_url: '',
+    ui_mode: 'simple',
     enabled_modules: DEFAULT_ENABLED_MODULES,
   });
+
+  const [moreNavOpen, setMoreNavOpen] = useState(false);
+  const [togglingUiMode, setTogglingUiMode] = useState(false);
 
   const [preselectedDeployIds, setPreselectedDeployIds] = useState<string[]>([]);
   const [preselectedDispatchTemplateId, setPreselectedDispatchTemplateId] = useState<string | null>(null);
@@ -399,11 +410,35 @@ export const App: React.FC = () => {
   };
 
   const pendingCount = cluster?.totals.pending_intercepts ?? 0;
+  const uiMode: FleetUiMode = fleetSettings.ui_mode === 'pro' ? 'pro' : 'simple';
+  const isSimpleMode = uiMode === 'simple';
   const enabledModules: FleetEnabledModules = fleetSettings.enabled_modules ?? DEFAULT_ENABLED_MODULES;
   const isModuleEnabled = useCallback(
     (id: NavTab) => (id in enabledModules ? enabledModules[id as keyof FleetEnabledModules] !== false : true),
     [enabledModules],
   );
+
+  const handleToggleUiMode = useCallback(async () => {
+    if (togglingUiMode) return;
+    const nextMode: FleetUiMode = isSimpleMode ? 'pro' : 'simple';
+    setTogglingUiMode(true);
+    try {
+      const res = await apiFetch<{ settings: FleetSettings }>('/api/settings/fleet', {
+        method: 'PUT',
+        body: JSON.stringify({ ui_mode: nextMode }),
+      });
+      if (res?.settings) {
+        setFleetSettings(res.settings);
+      } else {
+        setFleetSettings((prev) => ({ ...prev, ui_mode: nextMode }));
+      }
+      notify('success', nextMode === 'pro' ? '已切换至专业完整模式' : '已切换至极简傻瓜模式');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingUiMode(false);
+    }
+  }, [togglingUiMode, isSimpleMode, notify]);
 
   useEffect(() => {
     if (!isModuleEnabled(tab)) {
@@ -414,52 +449,111 @@ export const App: React.FC = () => {
     }
   }, [tab, isModuleEnabled]);
 
-  const rawNavGroups: Array<{
-    section: string;
-    items: Array<{
-      id: NavTab;
-      label: string;
-      icon: React.FC<{ className?: string }>;
-      badge?: number;
-    }>;
-  }> = [
+  useEffect(() => {
+    if (isSimpleMode && SIMPLE_MORE_TABS.includes(tab)) {
+      setMoreNavOpen(true);
+    }
+  }, [isSimpleMode, tab]);
+
+  interface NavItemDef {
+    id: NavTab;
+    label: string;
+    icon: React.FC<{ className?: string }>;
+    badge?: number;
+  }
+
+  const navById: Record<NavTab, NavItemDef> = {
+    dashboard: { id: 'dashboard', label: '集群总览', icon: LayoutDashboard },
+    connect: { id: 'connect', label: '接入 ARTEX', icon: Link2 },
+    nodes: { id: 'nodes', label: '服务器管理', icon: Server },
+    deploy: { id: 'deploy', label: '批量部署', icon: Rocket },
+    llm: { id: 'llm', label: 'LLM 模型中心', icon: Cpu, badge: templates.length || undefined },
+    ops: { id: 'ops', label: '运维与备份', icon: Wrench },
+    templates: { id: 'templates', label: '任务模板库', icon: FileText, badge: taskTemplates.length || undefined },
+    dispatch: { id: 'dispatch', label: isSimpleMode ? '一键开火' : '任务分发', icon: Send },
+    sessions: { id: 'sessions', label: 'Agent 会话', icon: MessageSquare },
+    reports: { id: 'reports', label: '报告中心', icon: FileSpreadsheet },
+    command: { id: 'command', label: '审批与监控', icon: ShieldCheck, badge: pendingCount },
+    cluster: { id: 'cluster', label: '漏洞与任务', icon: Database },
+    logs: { id: 'logs', label: '日志中心', icon: ScrollText },
+  };
+
+  const proNavGroups: Array<{ section: string; items: NavItemDef[] }> = [
     {
       section: '基础设施',
-      items: [
-        { id: 'dashboard', label: '集群总览', icon: LayoutDashboard },
-        { id: 'connect', label: '接入 ARTEX', icon: Link2 },
-        { id: 'nodes', label: '服务器管理', icon: Server },
-        { id: 'deploy', label: '批量部署', icon: Rocket },
-        { id: 'llm', label: 'LLM 模型中心', icon: Cpu, badge: templates.length || undefined },
-        { id: 'ops', label: '运维与备份', icon: Wrench },
-      ],
+      items: [navById.dashboard, navById.connect, navById.nodes, navById.deploy, navById.llm, navById.ops],
     },
     {
       section: '任务编排',
-      items: [
-        { id: 'templates', label: '任务模板库', icon: FileText, badge: taskTemplates.length || undefined },
-        { id: 'dispatch', label: '任务分发', icon: Send },
-      ],
+      items: [navById.templates, navById.dispatch],
     },
     {
       section: '战果与监控',
-      items: [
-        { id: 'sessions', label: 'Agent 会话', icon: MessageSquare },
-        { id: 'reports', label: '报告中心', icon: FileSpreadsheet },
-        { id: 'command', label: '审批与监控', icon: ShieldCheck, badge: pendingCount },
-        { id: 'cluster', label: '漏洞与任务', icon: Database },
-        { id: 'logs', label: '日志中心', icon: ScrollText },
-      ],
+      items: [navById.sessions, navById.reports, navById.command, navById.cluster, navById.logs],
     },
   ];
-  const navGroups = rawNavGroups
+
+  const simpleCoreItems = SIMPLE_CORE_TABS.map((id) => navById[id]).filter((it) => isModuleEnabled(it.id));
+  const simpleMoreItems = SIMPLE_MORE_TABS.map((id) => navById[id]).filter((it) => isModuleEnabled(it.id));
+
+  const navGroups = (
+    isSimpleMode ? [{ section: '常用工作台', items: simpleCoreItems }] : proNavGroups
+  )
     .map((grp) => ({
       ...grp,
       items: grp.items.filter((it) => isModuleEnabled(it.id)),
     }))
     .filter((grp) => grp.items.length > 0);
 
-  const allNavItems = navGroups.flatMap((g) => g.items);
+  const allNavItems = isSimpleMode
+    ? [...simpleCoreItems, ...simpleMoreItems]
+    : navGroups.flatMap((g) => g.items);
+
+  const renderNavButton = (item: NavItemDef) => {
+    const Icon = item.icon;
+    const active = tab === item.id;
+    return (
+      <button
+        type="button"
+        key={item.id}
+        onClick={() => navigateTab(item.id)}
+        title={item.label}
+        className={`relative w-full flex items-center ${
+          sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-3'
+        } py-2 rounded-lg text-sm transition-colors ${
+          active
+            ? 'bg-subtle text-ink font-semibold border border-line-strong'
+            : 'text-ink-muted hover:text-ink hover:bg-subtle/60 border border-transparent font-medium'
+        }`}
+      >
+        {active && !sidebarCollapsed && (
+          <span className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r bg-brand" />
+        )}
+        <span className="flex items-center gap-2.5">
+          <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-brand-fg' : ''}`} />
+          {!sidebarCollapsed && <span>{item.label}</span>}
+        </span>
+        {!sidebarCollapsed && item.badge !== undefined && item.badge > 0 && (
+          <span
+            className={`px-1.5 py-0.5 text-[10px] rounded-full font-semibold ${
+              item.id === 'command'
+                ? 'bg-rose-500 text-white'
+                : 'bg-muted-bg text-ink-secondary'
+            }`}
+          >
+            {item.badge}
+          </span>
+        )}
+        {sidebarCollapsed && item.badge !== undefined && item.badge > 0 && (
+          <span
+            className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${
+              item.id === 'command' ? 'bg-rose-500' : 'bg-brand'
+            }`}
+          />
+        )}
+      </button>
+    );
+  };
 
   return (
     <div className="h-screen flex bg-canvas text-ink transition-colors overflow-hidden">
@@ -507,53 +601,53 @@ export const App: React.FC = () => {
                   {grp.section}
                 </div>
               )}
-              {grp.items.map((item) => {
-                const Icon = item.icon;
-                const active = tab === item.id;
-                return (
-                  <button
-                    type="button"
-                    key={item.id}
-                    onClick={() => navigateTab(item.id)}
-                    title={item.label}
-                    className={`relative w-full flex items-center ${
-                      sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-3'
-                    } py-2 rounded-lg text-sm transition-colors ${
-                      active
-                        ? 'bg-subtle text-ink font-semibold border border-line-strong'
-                        : 'text-ink-muted hover:text-ink hover:bg-subtle/60 border border-transparent font-medium'
-                    }`}
-                  >
-                    {active && !sidebarCollapsed && (
-                      <span className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r bg-brand" />
-                    )}
-                    <span className="flex items-center gap-2.5">
-                      <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-brand-fg' : ''}`} />
-                      {!sidebarCollapsed && <span>{item.label}</span>}
-                    </span>
-                    {!sidebarCollapsed && item.badge !== undefined && item.badge > 0 && (
-                      <span
-                        className={`px-1.5 py-0.5 text-[10px] rounded-full font-semibold ${
-                          item.id === 'command'
-                            ? 'bg-rose-500 text-white'
-                            : 'bg-muted-bg text-ink-secondary'
-                        }`}
-                      >
-                        {item.badge}
-                      </span>
-                    )}
-                    {sidebarCollapsed && item.badge !== undefined && item.badge > 0 && (
-                      <span
-                        className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${
-                          item.id === 'command' ? 'bg-rose-500' : 'bg-brand'
-                        }`}
-                      />
-                    )}
-                  </button>
-                );
-              })}
+              {grp.items.map(renderNavButton)}
             </div>
           ))}
+
+          {isSimpleMode && simpleMoreItems.length > 0 && (
+            <div className="space-y-1 pt-2 border-t border-line/70">
+              {sidebarCollapsed ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSidebarCollapsed(false);
+                    setMoreNavOpen(true);
+                  }}
+                  title="展开高级管理菜单"
+                  className={`relative w-full flex items-center justify-center px-2 py-2 rounded-lg text-sm transition-colors ${
+                    SIMPLE_MORE_TABS.includes(tab)
+                      ? 'bg-subtle text-ink font-semibold border border-line-strong'
+                      : 'text-ink-muted hover:text-ink hover:bg-subtle/60 border border-transparent'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-4 h-4 shrink-0" />
+                  {pendingCount > 0 && isModuleEnabled('command') && (
+                    <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-rose-500" />
+                  )}
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setMoreNavOpen((v) => !v)}
+                    className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[11px] font-semibold text-ink-muted hover:text-ink hover:bg-subtle/50 transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {moreNavOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                      <span>高级管理 ({simpleMoreItems.length})</span>
+                    </span>
+                    {!moreNavOpen && pendingCount > 0 && isModuleEnabled('command') && (
+                      <span className="px-1.5 py-0.5 text-[10px] rounded-full font-semibold bg-rose-500 text-white">
+                        {pendingCount}
+                      </span>
+                    )}
+                  </button>
+                  {moreNavOpen && <div className="space-y-1">{simpleMoreItems.map(renderNavButton)}</div>}
+                </>
+              )}
+            </div>
+          )}
         </nav>
 
         <div className="p-3 border-t border-line text-xs space-y-2 text-ink-muted">
@@ -585,6 +679,18 @@ export const App: React.FC = () => {
                   {tunnels.length} 条
                 </button>
               </div>
+              <div className="flex items-center justify-between">
+                <span>界面模式</span>
+                <button
+                  type="button"
+                  disabled={togglingUiMode}
+                  onClick={() => void handleToggleUiMode()}
+                  title="点击切换极简傻瓜模式 / 专业完整模式，也可在右上角设置中修改"
+                  className="text-brand-fg font-semibold hover:underline disabled:opacity-50"
+                >
+                  {isSimpleMode ? '极简 · 切专业' : '专业 · 切极简'}
+                </button>
+              </div>
             </>
           )}
         </div>
@@ -594,13 +700,13 @@ export const App: React.FC = () => {
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
         <header className="h-14 px-6 border-b border-line bg-surface/90 backdrop-blur-xs flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="text-sm font-semibold text-ink truncate">
+            <div className="text-sm font-semibold text-ink whitespace-nowrap shrink-0">
               {allNavItems.find((i) => i.id === tab)?.label}
             </div>
             <button
               type="button"
               onClick={() => navigateTab(isModuleEnabled('cluster') ? 'cluster' : 'dashboard')}
-              className="hidden md:inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-subtle border border-line text-[11px] text-ink-secondary hover:border-line-strong tabular-nums"
+              className="hidden lg:inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-subtle border border-line text-[11px] text-ink-secondary hover:border-line-strong tabular-nums"
               title="点击查看跨节点漏洞与任务"
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
@@ -614,11 +720,12 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
+              title="快速跳转 (Ctrl+K)"
               className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-subtle border border-line text-ink-muted hover:text-ink hover:border-line-strong transition-colors"
             >
               <Search className="w-3.5 h-3.5" />
-              <span>快速跳转</span>
-              <kbd className="px-1 py-0.5 text-[10px] font-mono rounded bg-surface border border-line">Ctrl+K</kbd>
+              <span className="hidden lg:inline">快速跳转</span>
+              <kbd className="hidden lg:inline px-1 py-0.5 text-[10px] font-mono rounded bg-surface border border-line">Ctrl+K</kbd>
             </button>
 
             {enabledModules.command !== false && pendingCount > 0 && (
@@ -637,24 +744,26 @@ export const App: React.FC = () => {
                 type="button"
                 onClick={() => setSettingsOpen(true)}
                 className="hidden xl:inline-flex px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors"
-                title="点击管理巡检周期或模块开关"
+                title="点击管理巡检周期或界面/模块开关"
               >
                 自动巡检: {cluster.auto_sync.interval_sec}s
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => setTunnelDrawerOpen(true)}
-              className={`px-2.5 py-1.5 rounded-full border flex items-center gap-1.5 transition-colors ${
-                tunnels.length > 0
-                  ? 'bg-brand-soft border-brand/30 text-brand-fg hover:bg-brand/20'
-                  : 'bg-subtle border-line text-ink-muted hover:text-ink'
-              }`}
-            >
-              <Network className="w-3.5 h-3.5" />
-              <span>{tunnels.length > 0 ? `${tunnels.length} 隧道活跃` : 'SSH 隧道'}</span>
-            </button>
+            {(!isSimpleMode || tunnels.length > 0) && (
+              <button
+                type="button"
+                onClick={() => setTunnelDrawerOpen(true)}
+                className={`px-2.5 py-1.5 rounded-full border flex items-center gap-1.5 transition-colors ${
+                  tunnels.length > 0
+                    ? 'bg-brand-soft border-brand/30 text-brand-fg hover:bg-brand/20'
+                    : 'bg-subtle border-line text-ink-muted hover:text-ink'
+                }`}
+              >
+                <Network className="w-3.5 h-3.5" />
+                <span>{tunnels.length > 0 ? `${tunnels.length} 隧道活跃` : 'SSH 隧道'}</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -698,6 +807,7 @@ export const App: React.FC = () => {
               jobs={jobs}
               tunnels={tunnels}
               cluster={cluster}
+              uiMode={uiMode}
               onNavigate={navigateTab}
               onEnterNodePanel={(node, nextPath) => void handleEnterNodePanel(node, nextPath)}
               onOpenConsole={handleOpenConsole}
@@ -786,6 +896,7 @@ export const App: React.FC = () => {
               nodes={nodes}
               taskTemplates={taskTemplates}
               llmTemplates={templates}
+              uiMode={uiMode}
               preselectedTemplateId={preselectedDispatchTemplateId}
               onClearPreselectedTemplate={() => setPreselectedDispatchTemplateId(null)}
               onNavigate={navigateTab}
@@ -871,6 +982,7 @@ export const App: React.FC = () => {
         nodes={nodes}
         taskTemplates={taskTemplates}
         theme={theme}
+        uiMode={uiMode}
         enabledModules={enabledModules}
         onNavigate={navigateTab}
         onOpenSession={openSession}
@@ -881,6 +993,7 @@ export const App: React.FC = () => {
         onCollectSessions={() => void handleCollectSessionsQuick()}
         onOpenTunnels={() => setTunnelDrawerOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
+        onToggleUiMode={() => void handleToggleUiMode()}
         onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
       />
 

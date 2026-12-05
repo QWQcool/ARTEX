@@ -337,6 +337,8 @@ export interface FleetLogRecord {
   detail: string;
 }
 
+export type FleetUiMode = 'simple' | 'pro';
+
 export interface FleetEnabledModules {
   command: boolean;
   deploy: boolean;
@@ -351,6 +353,7 @@ export interface FleetSettings {
   auto_sync_enabled: boolean;
   auto_sync_interval_sec: number;
   notify_webhook_url: string;
+  ui_mode?: FleetUiMode;
   enabled_modules?: FleetEnabledModules;
   custom_deploy_mode?: DeployMode;
   custom_image_prefix?: string;

@@ -15,10 +15,11 @@ import {
   Server,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
 import { StatusBadge } from '../components/StatusBadge';
 import { BTN_PRIMARY, BTN_SECONDARY } from '../components/ui';
-import type { ClusterSummary, JobRecord, NavTab, NodePublic, TunnelInfo } from '../types';
+import type { ClusterSummary, FleetUiMode, JobRecord, NavTab, NodePublic, TunnelInfo } from '../types';
 
 export type { NavTab };
 
@@ -27,6 +28,7 @@ interface DashboardPageProps {
   jobs: JobRecord[];
   tunnels: TunnelInfo[];
   cluster: ClusterSummary | null;
+  uiMode?: FleetUiMode;
   onNavigate: (tab: NavTab) => void;
   onEnterNodePanel?: (node: NodePublic, nextPath?: string) => void;
   onOpenConsole: (node: NodePublic) => void;
@@ -41,6 +43,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   jobs,
   tunnels,
   cluster,
+  uiMode = 'simple',
   onNavigate,
   onEnterNodePanel,
   onOpenConsole,
@@ -120,89 +123,140 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       )}
 
       {/* Quick Actions */}
-      <div className="flex flex-wrap gap-2">
-        <button
-          type="button"
-          onClick={() => onNavigate('connect')}
-          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${hasNodes ? BTN_SECONDARY : BTN_PRIMARY}`}
-        >
-          <Link2 className="w-3.5 h-3.5" /> 接入 ARTEX
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('nodes')}
-          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
-        >
-          <Server className="w-3.5 h-3.5" /> 服务器管理
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('deploy')}
-          disabled={!hasNodes}
-          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${hasNodes ? BTN_PRIMARY : BTN_SECONDARY}`}
-        >
-          <Rocket className="w-3.5 h-3.5" /> 批量部署 ARTEX
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('llm')}
-          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
-        >
-          <Cpu className="w-3.5 h-3.5 text-brand-fg" /> LLM 模型中心
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('templates')}
-          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
-        >
-          <ShieldAlert className="w-3.5 h-3.5 text-brand-fg" /> 任务模板库
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('dispatch')}
-          disabled={!hasNodes}
-          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
-        >
-          <Send className="w-3.5 h-3.5 text-brand-fg" /> 批量分发任务
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('sessions')}
-          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
-        >
-          <MessageSquare className="w-3.5 h-3.5 text-brand-fg" /> 战果与会话
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('reports')}
-          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
-        >
-          <FileSpreadsheet className="w-3.5 h-3.5 text-brand-fg" /> 报告中心
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('command')}
-          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
-        >
-          <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" /> 审批收件箱 ({cluster?.totals.pending_intercepts ?? 0})
-        </button>
-        <button
-          type="button"
-          onClick={onPreflightAll}
-          disabled={!hasNodes}
-          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
-        >
-          <RefreshCw className="w-3.5 h-3.5" /> 批量探测
-        </button>
-        <button
-          type="button"
-          onClick={onSyncCluster}
-          disabled={!hasNodes}
-          className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
-        >
-          <Activity className="w-3.5 h-3.5" /> 同步全集群数据
-        </button>
-      </div>
+      {uiMode !== 'pro' ? (
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => onNavigate('dispatch')}
+            disabled={!hasNodes}
+            className={`px-3.5 py-2 text-xs flex items-center gap-1.5 ${hasNodes ? BTN_PRIMARY : BTN_SECONDARY}`}
+          >
+            <Sparkles className="w-3.5 h-3.5" /> 一键开火
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('sessions')}
+            className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <MessageSquare className="w-3.5 h-3.5 text-brand-fg" /> 战果与会话
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('reports')}
+            className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-brand-fg" /> 报告中心
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('connect')}
+            className={`px-3 py-2 text-xs flex items-center gap-1.5 ${hasNodes ? BTN_SECONDARY : BTN_PRIMARY}`}
+          >
+            <Link2 className="w-3.5 h-3.5" /> 接入 ARTEX
+          </button>
+          <button
+            type="button"
+            onClick={onSyncCluster}
+            disabled={!hasNodes}
+            className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <Activity className="w-3.5 h-3.5" /> 同步全集群数据
+          </button>
+          {(cluster?.totals.pending_intercepts ?? 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => onNavigate('command')}
+              className="px-3 py-2 text-xs flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-300 hover:bg-rose-500/20"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" /> 待审批 ({cluster?.totals.pending_intercepts ?? 0})
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => onNavigate('connect')}
+            className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${hasNodes ? BTN_SECONDARY : BTN_PRIMARY}`}
+          >
+            <Link2 className="w-3.5 h-3.5" /> 接入 ARTEX
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('nodes')}
+            className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <Server className="w-3.5 h-3.5" /> 服务器管理
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('deploy')}
+            disabled={!hasNodes}
+            className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${hasNodes ? BTN_PRIMARY : BTN_SECONDARY}`}
+          >
+            <Rocket className="w-3.5 h-3.5" /> 批量部署 ARTEX
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('llm')}
+            className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <Cpu className="w-3.5 h-3.5 text-brand-fg" /> LLM 模型中心
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('templates')}
+            className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <ShieldAlert className="w-3.5 h-3.5 text-brand-fg" /> 任务模板库
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('dispatch')}
+            disabled={!hasNodes}
+            className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <Send className="w-3.5 h-3.5 text-brand-fg" /> 批量分发任务
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('sessions')}
+            className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <MessageSquare className="w-3.5 h-3.5 text-brand-fg" /> 战果与会话
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('reports')}
+            className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-brand-fg" /> 报告中心
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('command')}
+            className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" /> 审批收件箱 ({cluster?.totals.pending_intercepts ?? 0})
+          </button>
+          <button
+            type="button"
+            onClick={onPreflightAll}
+            disabled={!hasNodes}
+            className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> 批量探测
+          </button>
+          <button
+            type="button"
+            onClick={onSyncCluster}
+            disabled={!hasNodes}
+            className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+          >
+            <Activity className="w-3.5 h-3.5" /> 同步全集群数据
+          </button>
+        </div>
+      )}
 
       {/* Severity distribution strip when findings exist */}
       {totalFindings > 0 && (
