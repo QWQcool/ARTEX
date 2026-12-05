@@ -1,5 +1,8 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import type { FleetConfig } from './config.js';
@@ -122,14 +125,16 @@ export interface ReconHttpResponse {
 export interface ReconHttpOptions {
   timeoutMs?: number;
   maxBytes?: number;
+  proxyUrl?: string;
   insecureTls?: boolean;
   signal?: AbortSignal;
+  redirectsLeft?: number;
 }
 
-// The workbook regression replays recorded responses. There is no live transport.
 export interface ReconForgeDeps {
-  httpRequest: (url: string, opts?: ReconHttpOptions) => Promise<ReconHttpResponse>;
-  dnsResolve4: (hostname: string) => Promise<string[]>;
+  httpRequest?: (url: string, opts?: ReconHttpOptions) => Promise<ReconHttpResponse>;
+  dnsResolve4?: (hostname: string) => Promise<string[]>;
+  llmChat?: (systemPrompt: string, userPrompt: string, modelOverride?: string) => Promise<string>;
 }
 
 function nowIso(): string {
@@ -231,6 +236,249 @@ function stripHtmlAndCountWords(html: string): { title: string; wordCount: numbe
   return { title, wordCount: words.length };
 }
 
+function connectViaHttpProxy(
+  proxyUrlStr: string,
+  targetHost: string,
+  targetPort: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<net.Socket> {
+  const p = new URL(proxyUrlStr);
+  const proxyHost = p.hostname;
+  const proxyPort = Number(p.port || (p.protocol === 'https:' ? 443 : 80));
+
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(proxyPort, proxyHost);
+    let settled = false;
+    let buf = Buffer.alloc(0);
+
+    const cleanup = () => {
+      sock.removeListener('data', onData);
+      sock.removeListener('error', onErr);
+      sock.removeListener('timeout', onTimeout);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      sock.destroy();
+      reject(err);
+    };
+    const onAbort = () => fail(new Error('Aborted'));
+    const onErr = (e: Error) => fail(e);
+    const onTimeout = () => fail(new Error('Proxy CONNECT timeout'));
+    const onData = (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx === -1) {
+        if (buf.length > 16384) fail(new Error('Proxy CONNECT header too large'));
+        return;
+      }
+      const head = buf.slice(0, idx).toString('utf8');
+      if (!/^HTTP\/1\.[01]\s+200\b/i.test(head)) {
+        fail(new Error(`Proxy CONNECT failed: ${head.split('\r\n')[0]}`));
+        return;
+      }
+      if (settled) return;
+      settled = true;
+      cleanup();
+      sock.setTimeout(0);
+      const rest = buf.slice(idx + 4);
+      if (rest.length > 0) sock.unshift(rest);
+      resolve(sock);
+    };
+
+    if (signal?.aborted) {
+      fail(new Error('Aborted'));
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    sock.setTimeout(timeoutMs);
+    sock.on('timeout', onTimeout);
+    sock.on('error', onErr);
+    sock.on('data', onData);
+    sock.on('connect', () => {
+      const authHeader =
+        p.username || p.password
+          ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(p.username)}:${decodeURIComponent(p.password)}`).toString('base64')}\r\n`
+          : '';
+      sock.write(`CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n${authHeader}\r\n`);
+    });
+  });
+}
+
+export async function defaultReconHttpRequest(
+  rawUrl: string,
+  opts: ReconHttpOptions = {},
+): Promise<ReconHttpResponse> {
+  const timeoutMs = opts.timeoutMs ?? 6000;
+  const maxBytes = opts.maxBytes ?? 512 * 1024;
+  const redirectsLeft = opts.redirectsLeft ?? 3;
+  const parsed = new URL(rawUrl);
+  const isHttps = parsed.protocol === 'https:';
+  const port = Number(parsed.port || (isHttps ? 443 : 80));
+
+  let tunnelSocket: net.Socket | undefined;
+  if (opts.proxyUrl) {
+    tunnelSocket = await connectViaHttpProxy(opts.proxyUrl, parsed.hostname, port, timeoutMs, opts.signal);
+  }
+
+  return new Promise<ReconHttpResponse>((resolve, reject) => {
+    let finished = false;
+    const done = (err: Error | null, resVal?: ReconHttpResponse) => {
+      if (finished) return;
+      finished = true;
+      opts.signal?.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else if (resVal) resolve(resVal);
+    };
+
+    const reqOpts: https.RequestOptions = {
+      protocol: parsed.protocol,
+      hostname: parsed.hostname,
+      port,
+      path: `${parsed.pathname || '/'}${parsed.search || ''}`,
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; ArtexFleet-Recon/1.0)',
+        Accept: 'application/json, text/html;q=0.9, */*;q=0.8',
+      },
+      timeout: timeoutMs,
+      ...(tunnelSocket ? { createConnection: () => tunnelSocket! } : {}),
+      ...(isHttps ? { rejectUnauthorized: !opts.insecureTls } : {}),
+    };
+
+    const transport = isHttps ? https : http;
+    const req = transport.request(reqOpts, (res) => {
+      const status = res.statusCode ?? 0;
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (typeof v === 'string') headers[k.toLowerCase()] = v;
+        else if (Array.isArray(v)) headers[k.toLowerCase()] = v.join(', ');
+      }
+
+      if (status >= 300 && status < 400 && headers.location && redirectsLeft > 0) {
+        res.resume();
+        let nextUrl = '';
+        try {
+          nextUrl = new URL(headers.location, rawUrl).toString();
+        } catch {
+          nextUrl = '';
+        }
+        if (nextUrl) {
+          defaultReconHttpRequest(nextUrl, { ...opts, redirectsLeft: redirectsLeft - 1 })
+            .then((r) => done(null, r))
+            .catch((e) => done(e instanceof Error ? e : new Error(String(e))));
+          return;
+        }
+      }
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on('data', (chunk: Buffer) => {
+        if (total < maxBytes) {
+          const slice = total + chunk.length > maxBytes ? chunk.subarray(0, maxBytes - total) : chunk;
+          chunks.push(slice);
+          total += slice.length;
+        }
+        if (total >= maxBytes) {
+          res.destroy();
+        }
+      });
+      res.on('end', () => {
+        done(null, {
+          status,
+          headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+          finalUrl: rawUrl,
+        });
+      });
+      res.on('close', () => {
+        done(null, {
+          status,
+          headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+          finalUrl: rawUrl,
+        });
+      });
+      res.on('error', (err) => done(err));
+    });
+
+    const onAbort = () => {
+      req.destroy(new Error('Aborted'));
+      done(new Error('Aborted'));
+    };
+
+    if (opts.signal?.aborted) {
+      req.destroy(new Error('Aborted'));
+      done(new Error('Aborted'));
+      return;
+    }
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timeout'));
+      done(new Error('Request timeout'));
+    });
+    req.on('error', (err) => done(err));
+    req.end();
+  });
+}
+
+async function defaultDnsResolve4(hostname: string, timeoutMs = 4000): Promise<string[]> {
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    return await Promise.race([
+      dns.resolve4(hostname),
+      new Promise<string[]>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('DNS timeout')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function testShodanConnection(
+  apiKey: string,
+  opts: { baseUrl?: string; proxyUrl?: string } = {},
+  httpFn: (url: string, o?: ReconHttpOptions) => Promise<ReconHttpResponse> = defaultReconHttpRequest,
+): Promise<{
+  ok: boolean;
+  plan?: string;
+  query_credits?: number;
+  scan_credits?: number;
+  unlocked?: boolean;
+  error?: string;
+}> {
+  const key = apiKey.trim();
+  if (!key) return { ok: false, error: '请先填写 Shodan API Key' };
+  const baseUrl = (opts.baseUrl || 'https://api.shodan.io').trim().replace(/\/+$/, '');
+  const url = `${baseUrl}/api-info?key=${encodeURIComponent(key)}`;
+  try {
+    const res = await httpFn(url, { timeoutMs: 10000, maxBytes: 1024 * 1024, proxyUrl: opts.proxyUrl });
+    let data: Record<string, unknown> = {};
+    try {
+      data = JSON.parse(res.body) as Record<string, unknown>;
+    } catch {
+      // ignore non-json
+    }
+    if (res.status >= 400) {
+      const msg = typeof data.error === 'string' ? data.error : `HTTP ${res.status}`;
+      return { ok: false, error: `Shodan 接口返回错误：${msg}` };
+    }
+    return {
+      ok: true,
+      plan: String(data.plan || 'unknown'),
+      query_credits: Number(data.query_credits ?? 0),
+      scan_credits: Number(data.scan_credits ?? 0),
+      unlocked: Boolean(data.unlocked),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 interface CandidateBucket {
   domain: string;
   shodanHosts: number;
@@ -246,14 +494,15 @@ export class ReconForgeManager {
   private readonly config: FleetConfig;
   private readonly httpRequest: (url: string, opts?: ReconHttpOptions) => Promise<ReconHttpResponse>;
   private readonly dnsResolve4: (hostname: string) => Promise<string[]>;
+  private readonly llmChat?: ReconForgeDeps['llmChat'];
   private readonly controllers = new Map<string, AbortController>();
 
-  constructor(db: FleetDB, config: FleetConfig, deps: ReconForgeDeps) {
-    if (!deps?.httpRequest || !deps.dnsResolve4) throw new Error('离线回放需要完整的 HTTP 和 DNS 样本');
+  constructor(db: FleetDB, config: FleetConfig, deps: ReconForgeDeps = {}) {
     this.db = db;
     this.config = config;
-    this.httpRequest = deps.httpRequest;
-    this.dnsResolve4 = deps.dnsResolve4;
+    this.httpRequest = deps.httpRequest ?? defaultReconHttpRequest;
+    this.dnsResolve4 = deps.dnsResolve4 ?? ((h) => defaultDnsResolve4(h, 4000));
+    this.llmChat = deps.llmChat;
   }
 
   getPresets(): ReconPresetDefinition[] {
@@ -264,12 +513,168 @@ export class ReconForgeManager {
     return this.db.getReconConfig();
   }
 
+  hasActiveRun(): boolean {
+    return this.controllers.size > 0 || this.db.listReconRuns(5).some((r) => r.status === 'running');
+  }
+
+  maybeTriggerAutoForge(): { triggered: boolean; reason: string; run?: ReconRunRecord } {
+    const secrets = this.db.getReconSecrets();
+    if (!secrets.auto_forge_enabled) {
+      return { triggered: false, reason: '自动补仓未开启' };
+    }
+    const ready = this.db.countReadyAmmoStack();
+    const cap = Math.max(1, secrets.stack_capacity || 10);
+    if (ready >= cap) {
+      return { triggered: false, reason: `堆栈已满 (${ready}/${cap})，自动暂停休眠` };
+    }
+    if (this.hasActiveRun()) {
+      return { triggered: false, reason: '已有正在执行的生成任务' };
+    }
+    if (!secrets.shodan_api_key) {
+      return { triggered: false, reason: '尚未配置 Shodan API Key' };
+    }
+    const prompt =
+      (secrets.default_prompt_id ? this.db.getReconPrompt(secrets.default_prompt_id) : null) ||
+      this.db.listReconPrompts()[0] ||
+      null;
+    const tag = nowIso().slice(5, 10).replace('-', '');
+    const seqNum = ready + 1;
+    const run = this.startRun({
+      title: `auto_assets_${tag}_b${seqNum}`,
+      preset: 'n8n',
+      prompt_id: prompt?.id || '',
+      prompt_text: prompt?.prompt_text || '',
+      queries: prompt?.queries && prompt.queries.length > 0 ? prompt.queries : undefined,
+      asset_template_id: secrets.default_asset_template_id || 'builtin-n8n-6sheet',
+      llm_model: secrets.llm_model || '',
+      use_llm_scoring: secrets.use_llm_scoring,
+      target_domains_per_bullet: secrets.target_domains_per_bullet,
+      top_n: secrets.top_n,
+      max_candidates: secrets.max_candidates,
+      shodan_pages: secrets.shodan_pages,
+      probe_concurrency: secrets.probe_concurrency,
+      dedup_with_pool: true,
+      push_to_stack: true,
+    });
+    return { triggered: true, reason: `当前堆栈 ${ready}/${cap}，已自动启动补仓：${run.title}`, run };
+  }
+
+  private resolveNewApiEndpoint(modelOverride?: string): { baseUrl: string; apiKey: string; model: string } | null {
+    const sub = this.db.getSub2ApiSecrets();
+    const tpls = this.db.listLLMTemplates();
+    const newApiOrigin = (sub.base_url || '').trim().replace(/\/+$/, '').replace(/\/v1$/i, '');
+    const newApiTpls = tpls.filter((t) => {
+      if (newApiOrigin && t.base_url.toLowerCase().startsWith(newApiOrigin.toLowerCase())) return true;
+      return t.name.toLowerCase().startsWith('new-api/') || t.name.toLowerCase().startsWith('newapi/') || t.name.toLowerCase().startsWith('sub2api/');
+    });
+    const pickedTpl =
+      (modelOverride
+        ? newApiTpls.find((t) => t.model.toLowerCase() === modelOverride.toLowerCase()) ||
+          tpls.find((t) => t.model.toLowerCase() === modelOverride.toLowerCase())
+        : null) ||
+      newApiTpls.find((t) => t.is_default) ||
+      tpls.find((t) => t.is_default) ||
+      newApiTpls[0] ||
+      null;
+
+    if (pickedTpl) {
+      const full = this.db.getLLMTemplate(pickedTpl.id);
+      if (full && full.base_url && full.api_key) {
+        const cleanBase = full.base_url.replace(/\/+$/, '');
+        return {
+          baseUrl: cleanBase.endsWith('/v1') ? cleanBase : `${cleanBase}/v1`,
+          apiKey: full.api_key,
+          model: modelOverride || full.model,
+        };
+      }
+    }
+    if (newApiOrigin && (sub.client_api_key || sub.admin_api_key)) {
+      return {
+        baseUrl: `${newApiOrigin}/v1`,
+        apiKey: sub.client_api_key || sub.admin_api_key,
+        model: modelOverride || 'deepseek-v4.1-flash',
+      };
+    }
+    return null;
+  }
+
+  private async callNewApiLlm(systemPrompt: string, userPrompt: string, modelOverride?: string): Promise<string | null> {
+    if (this.llmChat) {
+      try {
+        return await this.llmChat(systemPrompt, userPrompt, modelOverride);
+      } catch {
+        return null;
+      }
+    }
+    const ep = this.resolveNewApiEndpoint(modelOverride);
+    if (!ep) return null;
+    try {
+      const url = `${ep.baseUrl}/chat/completions`;
+      const parsed = new URL(url);
+      const isHttps = parsed.protocol === 'https:';
+      const payload = JSON.stringify({
+        model: ep.model,
+        temperature: 0.2,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      });
+      const body = await new Promise<string>((resolve, reject) => {
+        const reqFn = isHttps ? https.request : http.request;
+        const r = reqFn(
+          {
+            hostname: parsed.hostname,
+            port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
+            path: `${parsed.pathname}${parsed.search}`,
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${ep.apiKey}`,
+              'Content-Length': Buffer.byteLength(payload),
+            },
+            timeout: 25_000,
+            rejectUnauthorized: false,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => {
+              const txt = Buffer.concat(chunks).toString('utf8');
+              if ((res.statusCode || 500) >= 400) {
+                reject(new Error(`HTTP ${res.statusCode}: ${txt.slice(0, 200)}`));
+              } else {
+                resolve(txt);
+              }
+            });
+          },
+        );
+        r.on('timeout', () => r.destroy(new Error('New API LLM timeout')));
+        r.on('error', reject);
+        r.write(payload);
+        r.end();
+      });
+      const json = JSON.parse(body) as { choices?: Array<{ message?: { content?: string } }> };
+      return json.choices?.[0]?.message?.content?.trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
   startRun(rawReq: ReconRunRequest): ReconRunRecord {
     const presetId: ReconPresetId =
       rawReq.preset && rawReq.preset in RECON_PRESETS ? rawReq.preset : 'custom';
     const presetDef = RECON_PRESETS[presetId];
+    const promptRec = rawReq.prompt_id ? this.db.getReconPrompt(rawReq.prompt_id) : null;
 
-    const queries: ReconQueryItem[] = (rawReq.queries && rawReq.queries.length > 0 ? rawReq.queries : presetDef.queries)
+    const baseQueries =
+      rawReq.queries && rawReq.queries.length > 0
+        ? rawReq.queries
+        : promptRec && promptRec.queries.length > 0
+          ? promptRec.queries
+          : presetDef.queries;
+
+    const queries: ReconQueryItem[] = baseQueries
       .map((q, idx) => ({
         tag: (q.tag || `q${idx + 1}`).trim(),
         query: (q.query || '').trim(),
@@ -291,20 +696,17 @@ export class ReconForgeManager {
       .filter((n) => Number.isFinite(n) && n >= 1 && n <= 65535);
 
     const seedText = (rawReq.seed_domains_text || '').trim();
-    const settings = this.db.getReconConfig();
+    const secrets = this.db.getReconSecrets();
 
-    if (queries.length === 0 && !seedText) {
-      throw new Error('请至少提供 1 条 Shodan 查询指纹，或在种子域名框填入待测域名');
+    if (queries.length === 0 && !seedText && !(rawReq.prompt_text || promptRec?.prompt_text)) {
+      throw new Error('请至少提供 1 条 Shodan 查询指纹、提示词模板，或在种子域名框填入待测域名');
     }
-    if (settings.has_shodan_api_key) {
-      const host = new URL(settings.shodan_base_url).hostname;
-      if (!/\.(mock|test|invalid|example)$/.test(host)) {
-        throw new Error('离线回放仅接受样本地址');
-      }
+    if (!secrets.shodan_api_key && !seedText) {
+      throw new Error('尚未配置 Shodan API Key：请先配置 Key，或在「种子域名列表」填入域名进行无 Key 模式测绘');
     }
 
     const sanitizedReq: ReconRunRequest = {
-      title: (rawReq.title || `${presetDef.label.split('（')[0]} 资产测绘 ${nowIso().slice(0, 10)}`).trim(),
+      title: (rawReq.title || `${promptRec?.name || presetDef.label.split('（')[0]} ${nowIso().slice(0, 10)}`).trim(),
       preset: presetId,
       queries,
       seed_domains_text: seedText,
@@ -317,27 +719,34 @@ export class ReconForgeManager {
       )
         .map((k) => k.trim().toLowerCase())
         .filter(Boolean),
-      exclude_cn_region: rawReq.exclude_cn_region ?? settings.default_exclude_cn,
-      exclude_ddns: rawReq.exclude_ddns ?? settings.default_exclude_ddns,
-      exclude_cn_entities: rawReq.exclude_cn_entities ?? settings.default_exclude_cn_entities,
+      exclude_cn_region: rawReq.exclude_cn_region ?? secrets.default_exclude_cn,
+      exclude_ddns: rawReq.exclude_ddns ?? secrets.default_exclude_ddns,
+      exclude_cn_entities: rawReq.exclude_cn_entities ?? secrets.default_exclude_cn_entities,
       exclude_tlds: (rawReq.exclude_tlds ?? presetDef.default_exclude_tlds)
         .map((t) => t.trim().toLowerCase().replace(/^\.+/, ''))
         .filter(Boolean),
       include_tlds: (rawReq.include_tlds ?? [])
         .map((t) => t.trim().toLowerCase().replace(/^\.+/, ''))
         .filter(Boolean),
-      dedup_with_pool: rawReq.dedup_with_pool ?? settings.default_dedup_pool,
-      max_candidates: Math.max(10, Math.min(5000, Math.round(Number(rawReq.max_candidates) || settings.max_candidates || 2231))),
-      shodan_pages: Math.max(0, Math.min(10, Math.round(Number(rawReq.shodan_pages ?? settings.shodan_pages ?? 2)))),
-      target_domains_per_bullet: Math.max(10, Math.min(2000, Math.round(Number(rawReq.target_domains_per_bullet) || settings.target_domains_per_bullet || 573))),
-      top_n: Math.max(5, Math.min(100, Math.round(Number(rawReq.top_n) || settings.top_n || 20))),
+      dedup_with_pool: rawReq.dedup_with_pool ?? secrets.default_dedup_pool,
+      max_candidates: Math.max(10, Math.min(5000, Math.round(Number(rawReq.max_candidates) || secrets.max_candidates || 2231))),
+      shodan_pages: Math.max(0, Math.min(10, Math.round(Number(rawReq.shodan_pages ?? secrets.shodan_pages ?? 2)))),
+      prompt_id: rawReq.prompt_id || promptRec?.id || '',
+      prompt_text: (rawReq.prompt_text ?? promptRec?.prompt_text ?? '').trim(),
+      asset_template_id: rawReq.asset_template_id || secrets.default_asset_template_id || 'builtin-n8n-6sheet',
+      llm_model: rawReq.llm_model ?? secrets.llm_model ?? '',
+      use_llm_scoring: rawReq.use_llm_scoring ?? secrets.use_llm_scoring,
+      target_domains_per_bullet: Math.max(10, Math.min(2000, Math.round(Number(rawReq.target_domains_per_bullet) || secrets.target_domains_per_bullet || 573))),
+      top_n: Math.max(5, Math.min(100, Math.round(Number(rawReq.top_n) || secrets.top_n || 20))),
+      probe_concurrency: Math.max(4, Math.min(64, Math.round(Number(rawReq.probe_concurrency) || secrets.probe_concurrency || 16))),
+      push_to_stack: rawReq.push_to_stack !== false,
     };
 
     const run = this.db.createReconRun({
       title: sanitizedReq.title!,
       preset: presetId,
       config: sanitizedReq,
-      progress_note: '正在读取离线样本…',
+      progress_note: '排队启动中…',
     });
 
     const controller = new AbortController();
@@ -373,7 +782,7 @@ export class ReconForgeManager {
   }
 
   private async executeRun(runId: string, req: ReconRunRequest, signal: AbortSignal): Promise<void> {
-    const settings = this.db.getReconConfig();
+    const secrets = this.db.getReconSecrets();
     const funnel: ReconFunnelStats = {
       shodan_queries_run: 0,
       raw_shodan_candidates: 0,
@@ -421,9 +830,33 @@ export class ReconForgeManager {
         return b;
       };
 
-      const shodanKey = settings.has_shodan_api_key ? 'offline' : '';
-      const shodanBase = settings.shodan_base_url;
-      const queries = req.queries || [];
+      const shodanKey = secrets.shodan_api_key;
+      const shodanBase = secrets.shodan_base_url;
+      const proxyUrl = secrets.proxy_url || undefined;
+      let queries = [...(req.queries || [])];
+
+      if (req.use_llm_scoring !== false && req.prompt_text && shodanKey) {
+        const llmRaw = await this.callNewApiLlm(
+          'You generate concise Shodan search queries as JSON array [{"tag":"short_tag","query":"shodan_query"}]. Return JSON array only, max 4 items.',
+          `Task description:\n${req.prompt_text}\nExisting queries: ${JSON.stringify(queries)}`,
+          req.llm_model || undefined,
+        );
+        if (llmRaw) {
+          try {
+            const matchJson = /\[[\s\S]*\]/.exec(llmRaw);
+            const parsed = JSON.parse(matchJson ? matchJson[0] : llmRaw) as Array<{ tag?: string; query?: string }>;
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              const valid = parsed
+                .map((x, idx) => ({ tag: String(x.tag || `llm_${idx + 1}`).trim(), query: String(x.query || '').trim() }))
+                .filter((x) => x.query.length > 2)
+                .slice(0, 5);
+              if (valid.length > 0) queries = valid;
+            }
+          } catch {
+            // fallback to preset queries cleanly
+          }
+        }
+      }
 
       if (shodanKey && queries.length > 0) {
         let searchDisabledWarned = false;
@@ -445,6 +878,7 @@ export class ReconForgeManager {
             const countRes = await this.httpRequest(countUrl, {
               timeoutMs: 12000,
               maxBytes: 4 * 1024 * 1024,
+              proxyUrl,
               signal,
             });
             if (countRes.status >= 400) {
@@ -469,7 +903,7 @@ export class ReconForgeManager {
             warnings.push(`Shodan count [${qItem.tag}] 失败：${err instanceof Error ? err.message : String(err)}`);
           }
 
-          const pages = Math.max(0, Math.min(5, req.shodan_pages ?? 1));
+          const pages = Math.max(0, Math.min(10, req.shodan_pages ?? 2));
           for (let page = 1; page <= pages; page++) {
             checkCancelled();
             try {
@@ -477,6 +911,7 @@ export class ReconForgeManager {
               const searchRes = await this.httpRequest(searchUrl, {
                 timeoutMs: 15000,
                 maxBytes: 4 * 1024 * 1024,
+                proxyUrl,
                 signal,
               });
               if (searchRes.status === 401 || searchRes.status === 402 || searchRes.status === 403) {
@@ -781,7 +1216,8 @@ export class ReconForgeManager {
         }
       };
 
-      await runWithConcurrency(resolvedHosts, 16, async (rh) => {
+      const probeConcurrency = Math.max(4, Math.min(64, req.probe_concurrency || 16));
+      await runWithConcurrency(resolvedHosts, probeConcurrency, async (rh) => {
         checkCancelled();
         let matchedHost = false;
         const orderedPorts = [...new Set(probePorts)];
@@ -1069,10 +1505,39 @@ export class ReconForgeManager {
         excluded_sample: excluded.slice(0, 50),
       };
 
+      if (cappedDomainSummaries.length > 0) {
+        this.db.recordAssetTargets(
+          cappedDomainSummaries.map((d) => ({
+            target_key: `domain:${d.domain.toLowerCase()}`,
+            display_value: d.domain,
+            scope_kind: 'root_domain',
+            source_file: att.original_name,
+            batch_id: `recon:${runId}`,
+            item_id: att.id,
+          })),
+        );
+      }
+
+      if (req.push_to_stack !== false && cappedDomainSummaries.length > 0) {
+        const promptRec = req.prompt_id ? this.db.getReconPrompt(req.prompt_id) : null;
+        const tplRec = req.asset_template_id ? this.db.getReconAssetTemplate(req.asset_template_id) : null;
+        this.db.pushAmmoStackItem({
+          file_name: att.original_name,
+          attachment_id: att.id,
+          run_id: runId,
+          prompt_id: promptRec?.id || req.prompt_id || '',
+          prompt_name: promptRec?.name || '自定义配置',
+          template_name: tplRec?.name || '标准 6-Sheet 资产模板',
+          domain_count: cappedDomainSummaries.length,
+          instance_count: finalInstances.length,
+          top_preview: top20.slice(0, 5).map((d) => d.domain),
+        });
+      }
+
       this.db.updateReconRun(runId, {
         status: 'completed',
         stage: 'completed',
-        progress_note: `已完成：验证 ${funnel.verified_instances} 个在线实例（${cappedDomainSummaries.length} 个新域名），已生成离线工作簿`,
+        progress_note: `已完成：验证 ${funnel.verified_instances} 个在线实例（${cappedDomainSummaries.length} 个新域名），已登记去重并压入工作表栈顶`,
         funnel,
         summary,
         attachment_id: att.id,

@@ -348,14 +348,16 @@ export function extractImportantHighlights(
   return out;
 }
 
-const SECRET_PATTERNS: Array<{ kind: string; label: string; regex: RegExp }> = [
-  { kind: 'anthropic_key', label: 'Anthropic Key', regex: /\bsk-ant-(?:api\d+-|oat\d+-|usr-)[A-Za-z0-9_-]{16,}\b/g },
-  { kind: 'openai_key', label: 'OpenAI Key', regex: /\bsk-(?:proj-|svcacct-)[A-Za-z0-9_-]{16,}\b/g },
-  { kind: 'groq_key', label: 'Groq Key', regex: /\bgsk_[A-Za-z0-9]{20,}\b/g },
-  { kind: 'github_token', label: 'GitHub Token', regex: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
-  { kind: 'aws_ak', label: 'AWS AccessKey', regex: /\bAKIA[0-9A-Z]{16}\b/g },
-  { kind: 'slack_token', label: 'Slack Token', regex: /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/g },
-  { kind: 'generic_sk', label: 'Generic API Key', regex: /\bsk-[A-Za-z0-9]{24,}\b/g },
+const SECRET_PATTERNS: Array<{ kind: string; provider_group: string; label: string; regex: RegExp }> = [
+  { kind: 'anthropic_key', provider_group: 'ant', label: 'Anthropic Key', regex: /\bsk-ant-(?:api\d+-|oat\d+-|usr-)[A-Za-z0-9_-]{16,}\b/g },
+  { kind: 'openai_key', provider_group: 'oai', label: 'OpenAI Key', regex: /\bsk-(?:proj-|svcacct-)[A-Za-z0-9_-]{16,}\b/g },
+  { kind: 'openrouter_key', provider_group: 'or', label: 'OpenRouter Key', regex: /\bsk-or-v1-[a-f0-9]{48,}\b/g },
+  { kind: 'gemini_key', provider_group: 'gemini', label: 'Gemini Key', regex: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  { kind: 'groq_key', provider_group: 'groq', label: 'Groq Key', regex: /\bgsk_[A-Za-z0-9]{20,}\b/g },
+  { kind: 'github_token', provider_group: 'other', label: 'GitHub Token', regex: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
+  { kind: 'aws_ak', provider_group: 'other', label: 'AWS AccessKey', regex: /\bAKIA[0-9A-Z]{16}\b/g },
+  { kind: 'slack_token', provider_group: 'other', label: 'Slack Token', regex: /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/g },
+  { kind: 'generic_sk', provider_group: 'sk', label: 'Generic API Key', regex: /\bsk-[A-Za-z0-9]{24,}\b/g },
 ];
 
 export function extractCredentialsAndKeys(
@@ -366,7 +368,7 @@ export function extractCredentialsAndKeys(
 
   const addEntry = (
     item: Omit<AggregatedCredentialItem, 'id' | 'sources'>,
-    src: { node_id: string; node_name: string; task_id: string; seq?: number },
+    src: { node_id: string; node_name: string; task_id: string; task_name?: string; seq?: number },
   ) => {
     const dedupKey = `${item.source}::${item.kind}::${item.domain}::${item.username}::${item.secret}`;
     const existing = map.get(dedupKey);
@@ -394,13 +396,14 @@ export function extractCredentialsAndKeys(
         {
           source: 'task_credentials',
           kind: 'account',
+          provider_group: 'other',
           label: `${String(rawCred.source || 'agent')} 账号`,
           domain,
           username,
           secret: password,
           note: String(rawCred.note || ''),
         },
-        { node_id: s.node_id, node_name: s.node_name, task_id: s.task_id },
+        { node_id: s.node_id, node_name: s.node_name, task_id: s.task_id, task_name: s.task_name },
       );
     }
   }
@@ -418,21 +421,23 @@ export function extractCredentialsAndKeys(
         // Skip generic_sk if already covered by more specific sk-ant-/sk-proj-/sk-svcacct- prefix
         if (
           pat.kind === 'generic_sk' &&
-          (val.startsWith('sk-ant-') || val.startsWith('sk-proj-') || val.startsWith('sk-svcacct-'))
+          (val.startsWith('sk-ant-') || val.startsWith('sk-proj-') || val.startsWith('sk-svcacct-') || val.startsWith('sk-or-v1-'))
         ) {
           continue;
         }
+        const sMeta = sessions.find((s) => s.node_id === a.node_id && s.task_id === a.task_id);
         addEntry(
           {
             source: 'session_extract',
             kind: pat.kind,
+            provider_group: pat.provider_group,
             label: pat.label,
             domain: '',
             username: '',
             secret: val,
             note: `从 ${a.worker || 'agent'} 会话 #${a.seq} 自动提取`,
           },
-          { node_id: a.node_id, node_name: a.node_name, task_id: a.task_id, seq: a.seq },
+          { node_id: a.node_id, node_name: a.node_name, task_id: a.task_id, task_name: sMeta?.task_name, seq: a.seq },
         );
       }
     }

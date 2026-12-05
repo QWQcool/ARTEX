@@ -6,6 +6,7 @@ import { loadConfig } from './config.js';
 import { loadOrCreateMasterKey } from './crypto.js';
 import { FleetDB } from './db.js';
 import { FleetOrchestrator } from './deployer.js';
+import { ReconForgeManager } from './recon-forge.js';
 import { createApiApp } from './routes.js';
 import { AutoSyncScheduler } from './scheduler.js';
 import { TunnelManager } from './tunnel.js';
@@ -28,7 +29,8 @@ function main(): void {
   const nodeProxies = new NodeProxyManager(config.host, proxyCookieSecret);
   const artexClient = new ArtexClient(db, tunnels);
   const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
-  const scheduler = new AutoSyncScheduler(db, orchestrator);
+  const reconForge = new ReconForgeManager(db, config);
+  const scheduler = new AutoSyncScheduler(db, orchestrator, reconForge);
 
   const app = createApiApp({
     config,
@@ -39,6 +41,7 @@ function main(): void {
     artexClient,
     orchestrator,
     scheduler,
+    reconForge,
   });
 
   const server = app.listen(config.port, config.host, () => {

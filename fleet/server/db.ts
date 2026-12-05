@@ -1318,6 +1318,35 @@ export class FleetDB {
     });
   }
 
+  recordTaskResumed(nodeId: string, taskId: string): void {
+    const resumedAt = nowIso();
+    this.withWriteTransaction(() => {
+      const session = this.listSessionIndex({ nodeId, taskId })[0];
+      if (session) {
+        const startedAt = session.task_started_at || session.task_created_at || resumedAt;
+        const timing = taskTiming({
+          ...session,
+          task_status: 'running',
+          task_started_at: startedAt,
+          task_finished_at: '',
+        });
+        this.db.prepare(
+          `UPDATE session_index SET task_status = 'running', task_started_at = ?, task_finished_at = '',
+            runtime_seconds = ?, needs_human_decision = 0 WHERE node_id = ? AND task_id = ?`,
+        ).run(startedAt, timing.runtime_seconds, nodeId, taskId);
+      }
+      this.writeSnapshotTaskPatch(nodeId, taskId, {
+        status: 'running',
+        paused: false,
+        queued: false,
+        updated_at: resumedAt,
+        finished_at: '',
+        completed_at: '',
+        task_finished_at: '',
+      });
+    });
+  }
+
   upsertSnapshot(snapshot: NodeSnapshotRecord): void {
     const tasks = snapshot.tasks.map((task): Record<string, unknown> & ReturnType<typeof taskTiming> =>
       ({ ...task, ...taskTiming(task) }));
@@ -1621,7 +1650,7 @@ export class FleetDB {
       auto_forge_enabled: map.get('recon_auto_forge_enabled') === 'true',
       stack_capacity: Math.max(1, Math.min(50, Number(map.get('recon_stack_capacity')) || 10)),
       llm_model: map.get('recon_llm_model') || '',
-      default_prompt_id: map.get('recon_default_prompt_id') || 'builtin-ai-smb',
+      default_prompt_id: map.get('recon_default_prompt_id') || 'builtin-ai-inventory',
       default_asset_template_id: map.get('recon_default_asset_template_id') || 'builtin-n8n-6sheet',
       target_domains_per_bullet: Math.max(10, Math.min(2000, Number(map.get('recon_target_domains_per_bullet')) || 573)),
       top_n: Math.max(5, Math.min(100, Number(map.get('recon_top_n')) || 20)),
@@ -1643,7 +1672,7 @@ export class FleetDB {
       default_exclude_ddns: s.default_exclude_ddns,
       default_exclude_cn_entities: s.default_exclude_cn_entities,
       default_dedup_pool: s.default_dedup_pool,
-      auto_forge_enabled: false,
+      auto_forge_enabled: s.auto_forge_enabled,
       stack_capacity: s.stack_capacity,
       llm_model: s.llm_model,
       default_prompt_id: s.default_prompt_id,
@@ -1653,7 +1682,7 @@ export class FleetDB {
       max_candidates: s.max_candidates,
       shodan_pages: s.shodan_pages,
       probe_concurrency: s.probe_concurrency,
-      use_llm_scoring: false,
+      use_llm_scoring: s.use_llm_scoring,
     };
   }
 
@@ -3060,6 +3089,47 @@ export class FleetDB {
 
   private seedDefaultAssetTemplate(): void {
     const ts = nowIso();
+    const promptCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM recon_prompts').get() as { cnt: number };
+    if (Number(promptCount?.cnt || 0) === 0) {
+      const insertPrompt = this.db.prepare(
+        `INSERT OR IGNORE INTO recon_prompts (
+          id, name, description, prompt_text, target_techs, queries_json, is_default, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insertPrompt.run(
+        'builtin-ai-inventory',
+        'AI 工作流与网关资产盘点（n8n / LiteLLM / Langflow）',
+        '结合 Shodan 检索式与 New API 模型筛选独立业务团队部署的 n8n、LiteLLM、Langflow 实例，生成标准 6-Sheet 资产工作表',
+        '检索 n8n、LiteLLM、Langflow 等 AI 相关服务指纹，优先保留中小型独立业务站点资产，过滤大型云基础设施默认页、免费 DDNS 与泛解析节点，输出标准 6-Sheet 资产表。',
+        'n8n,litellm,langflow',
+        JSON.stringify([
+          { tag: 'n8n_favicon', query: 'http.favicon.hash:-831756631' },
+          { tag: 'n8n_editor', query: 'http.html:"n8n-editor-ui"' },
+          { tag: 'litellm', query: 'http.title:"LiteLLM" OR http.html:"litellm"' },
+          { tag: 'langflow', query: 'http.title:"Langflow" OR http.html:"langflow"' },
+        ]),
+        1,
+        ts,
+        ts,
+      );
+      insertPrompt.run(
+        'builtin-n8n-foreign',
+        'n8n 工作流资产盘点（标准 6-Sheet）',
+        '检索非大中华区 n8n 实例，统计认证类型与版本分布并按综合指标排序',
+        '检索海外非大中华区 n8n 实例（favicon -831756631 / n8n-editor-ui / product:n8n / 5678 端口），过滤免费 DDNS 与重复历史域名，生成标准 6-Sheet 工作表。',
+        'n8n',
+        JSON.stringify([
+          { tag: 'favicon', query: 'http.favicon.hash:-831756631' },
+          { tag: 'editor_marker', query: 'http.html:"n8n-editor-ui"' },
+          { tag: 'product', query: 'product:"n8n"' },
+          { tag: 'html_5678', query: 'port:5678 http.title:"n8n"' },
+        ]),
+        0,
+        ts,
+        ts,
+      );
+    }
+
     const tplCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM recon_asset_templates').get() as { cnt: number };
     if (Number(tplCount?.cnt || 0) === 0) {
       const defaultSheets: ReconAssetTemplateSheetSpec[] = [
@@ -3394,5 +3464,35 @@ export class FleetDB {
   deleteAmmoStackItem(id: string): boolean {
     const info = this.db.prepare('DELETE FROM ammo_stack WHERE id = ?').run(id);
     return Number(info.changes) > 0;
+  }
+
+  getHarvestedCredentialHashes(): Set<string> {
+    const rows = this.db
+      .prepare('SELECT secret_hash FROM harvested_credentials')
+      .all() as Array<{ secret_hash: string }>;
+    return new Set(rows.map((r) => String(r.secret_hash)));
+  }
+
+  markCredentialsHarvested(secrets: string[]): number {
+    const ts = nowIso();
+    const stmt = this.db.prepare(
+      'INSERT OR IGNORE INTO harvested_credentials (secret_hash, harvested_at) VALUES (?, ?)',
+    );
+    return this.withWriteTransaction(() => {
+      let count = 0;
+      for (const s of secrets) {
+        const clean = (s || '').trim();
+        if (!clean) continue;
+        const hash = crypto.createHash('sha256').update(clean).digest('hex');
+        const info = stmt.run(hash, ts);
+        if (Number(info.changes) > 0) count++;
+      }
+      return count;
+    });
+  }
+
+  clearHarvestedCredentials(): number {
+    const info = this.db.prepare('DELETE FROM harvested_credentials').run();
+    return Number(info.changes);
   }
 }

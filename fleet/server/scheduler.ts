@@ -1,5 +1,6 @@
 import type { FleetDB } from './db.js';
 import type { FleetOrchestrator } from './deployer.js';
+import type { ReconForgeManager } from './recon-forge.js';
 
 export interface AutoSyncStatus {
   enabled: boolean;
@@ -15,15 +16,20 @@ export interface AutoSyncStatus {
 export class AutoSyncScheduler {
   private readonly db: FleetDB;
   private readonly orchestrator: FleetOrchestrator;
+  private readonly reconForge?: ReconForgeManager;
   private timer: NodeJS.Timeout | null = null;
+  private fileWatchTimer: NodeJS.Timeout | null = null;
   private running = false;
+  private fileWatchRunning = false;
   private lastRunAt = '';
   private lastError = '';
+  private lastFileWatchAt = '';
   private readonly seenInterceptKeys = new Set<string>();
 
-  constructor(db: FleetDB, orchestrator: FleetOrchestrator) {
+  constructor(db: FleetDB, orchestrator: FleetOrchestrator, reconForge?: ReconForgeManager) {
     this.db = db;
     this.orchestrator = orchestrator;
+    this.reconForge = reconForge;
   }
 
   start(): void {
@@ -35,6 +41,22 @@ export class AutoSyncScheduler {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.fileWatchTimer) {
+      clearInterval(this.fileWatchTimer);
+      this.fileWatchTimer = null;
+    }
+  }
+
+  private hasBackgroundPipelineEnabled(): boolean {
+    const settings = this.db.getFleetSettings();
+    if (settings.auto_sync_enabled) return true;
+    const activeWatch = this.db
+      .listFileDispatchBatches({ status: 'active' })
+      .some((b) => b.auto_watch && b.counts.pending > 0);
+    if (activeWatch) return true;
+    if (this.db.getAutoFeederConfig().enabled) return true;
+    if (this.db.getReconConfig().auto_forge_enabled) return true;
+    return false;
   }
 
   reconfigure(): void {
@@ -42,18 +64,31 @@ export class AutoSyncScheduler {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.fileWatchTimer) {
+      clearInterval(this.fileWatchTimer);
+      this.fileWatchTimer = null;
+    }
     const settings = this.db.getFleetSettings();
-    if (!settings.auto_sync_enabled) return;
-
-    const intervalMs = Math.max(10, settings.auto_sync_interval_sec) * 1000;
-    this.timer = setInterval(() => {
-      void this.tick();
-    }, intervalMs);
-    this.timer.unref();
+    if (settings.auto_sync_enabled) {
+      const intervalMs = Math.max(10, settings.auto_sync_interval_sec) * 1000;
+      this.timer = setInterval(() => {
+        void this.tick();
+      }, intervalMs);
+      this.timer.unref();
+    }
+    if (this.hasBackgroundPipelineEnabled()) {
+      this.fileWatchTimer = setInterval(() => {
+        void this.tickFileWatch();
+      }, 20_000);
+      this.fileWatchTimer.unref();
+    }
   }
 
   getStatus(): AutoSyncStatus {
     const settings = this.db.getFleetSettings();
+    const activeWatch = this.db
+      .listFileDispatchBatches({ status: 'active' })
+      .filter((b) => b.auto_watch && b.counts.pending > 0).length;
     return {
       enabled: settings.auto_sync_enabled,
       interval_sec: settings.auto_sync_interval_sec,
@@ -61,9 +96,25 @@ export class AutoSyncScheduler {
       running: this.running,
       last_run_at: this.lastRunAt,
       last_error: this.lastError,
-      auto_watch_batches: 0,
-      last_file_watch_at: '',
+      auto_watch_batches: activeWatch,
+      last_file_watch_at: this.lastFileWatchAt,
     };
+  }
+
+  async tickFileWatch(): Promise<number> {
+    if (this.fileWatchRunning) return 0;
+    this.fileWatchRunning = true;
+    try {
+      this.reconForge?.maybeTriggerAutoForge();
+      const batchDispatched = await this.orchestrator.tickAutoWatchFileBatches();
+      const stackDispatched = await this.orchestrator.tickAutoFeeder();
+      this.lastFileWatchAt = new Date().toISOString();
+      return batchDispatched + stackDispatched;
+    } catch {
+      return 0;
+    } finally {
+      this.fileWatchRunning = false;
+    }
   }
 
   async tick(): Promise<void> {

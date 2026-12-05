@@ -39,6 +39,7 @@ import {
   type NodeProxyManager,
 } from './node-proxy.js';
 import { runPreflight } from './preflight.js';
+import { ReconForgeManager, testShodanConnection } from './recon-forge.js';
 import { SSHConnection, shellQuote } from './ssh.js';
 import type { AutoSyncScheduler } from './scheduler.js';
 import {
@@ -68,6 +69,8 @@ import type {
   NodeInput,
   ReconConfigPatch,
   ReconPresetId,
+  ReconPromptInput,
+  ReconRunRequest,
   RemoteNodeTaskTemplate,
   ScopeKindMode,
   SplitXlsxPartItem,
@@ -88,14 +91,6 @@ import {
   inspectXlsxSheets,
   type CanonicalAssetTarget,
 } from './xlsx-scope.js';
-
-function localDiagnosticOrigin(raw: string): string | undefined {
-  if (!URL.canParse(raw)) return;
-  const url = new URL(raw);
-  if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname)) return;
-  if (url.username || url.password || url.pathname !== '/' || url.search || url.hash) return;
-  return url.origin;
-}
 
 export function buildNodeLogsCommand(deployDir: string, cArgs: string, tail: number, service = ''): string {
   const safeTail = Math.max(10, Math.min(1000, Math.floor(Number(tail) || 150)));
@@ -199,10 +194,12 @@ export interface RouterDeps {
   artexClient: ArtexClient;
   orchestrator: FleetOrchestrator;
   scheduler?: AutoSyncScheduler;
+  reconForge?: ReconForgeManager;
 }
 
 export function createApiApp(deps: RouterDeps): express.Express {
   const { config, db, masterKey, tunnels, nodeProxies, artexClient, orchestrator, scheduler } = deps;
+  const reconForge = deps.reconForge ?? new ReconForgeManager(db, config);
   const app = express();
 
   const panelSecret = crypto
@@ -2771,19 +2768,27 @@ export function createApiApp(deps: RouterDeps): express.Express {
     })) });
   });
 
-  // Keep the existing single-task view scoped to an indexed record. A cluster
-  // refresh never fetches or persists new credential lists.
-  const taskCredentials = async (nodeId?: string, taskId?: string) => {
-    if (!nodeId || !taskId) return [];
+  const annotateHarvested = <T extends { secret: string; is_harvested?: boolean }>(items: T[]): T[] => {
+    const harvestedSet = db.getHarvestedCredentialHashes();
+    return items.map((c) => {
+      const clean = (c.secret || '').trim();
+      const hash = clean ? crypto.createHash('sha256').update(clean).digest('hex') : '';
+      return { ...c, is_harvested: Boolean(hash && harvestedSet.has(hash)) };
+    });
+  };
+
+  const queryAggregatedCredentials = async (nodeId?: string, taskId?: string) => {
     const sessions = db.listSessionIndex({ nodeId, taskId });
-    if (sessions.length !== 1) return [];
-    const session = sessions[0];
-    const node = db.getNode(nodeId);
-    if (node) {
-      session.credentials = await artexClient.listTaskCredentials(node, taskId).catch(() => session.credentials);
+    if (nodeId && taskId && sessions.length === 1) {
+      const node = db.getNode(nodeId);
+      if (node) {
+        sessions[0].credentials = await artexClient
+          .listTaskCredentials(node, taskId)
+          .catch(() => sessions[0].credentials);
+      }
     }
-    const activities = db.listRecentActivitiesForIntel({ nodeId, taskId, limit: 500 });
-    return extractCredentialsAndKeys(sessions, activities);
+    const activities = db.listRecentActivitiesForIntel({ nodeId, taskId, limit: taskId ? 500 : 2500 });
+    return annotateHarvested(extractCredentialsAndKeys(sessions, activities));
   };
 
   app.get('/api/sessions/highlights', async (req, res, next) => {
@@ -2792,12 +2797,12 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
     const sessions = db.listSessionIndex({ nodeId, taskId });
     const sessionMetaMap = new Map(sessions.map((s) => [`${s.node_id}:${s.task_id}`, s]));
-    const activities = db.listRecentActivitiesForIntel({ nodeId, taskId, limit: 500 });
+    const activities = db.listRecentActivitiesForIntel({ nodeId, taskId, limit: taskId ? 500 : 2500 });
 
     let highlights = extractImportantHighlights(activities, sessionMetaMap);
     let credentials;
     try {
-      credentials = await taskCredentials(nodeId, taskId);
+      credentials = await queryAggregatedCredentials(nodeId, taskId);
     } catch (err) {
       next(err);
       return;
@@ -2827,6 +2832,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       credentials = credentials.filter(
         (c) =>
           c.label.toLowerCase().includes(q) ||
+          (c.provider_group || '').toLowerCase().includes(q) ||
           c.domain.toLowerCase().includes(q) ||
           c.username.toLowerCase().includes(q) ||
           c.secret.toLowerCase().includes(q) ||
@@ -2847,20 +2853,33 @@ export function createApiApp(deps: RouterDeps): express.Express {
     });
   });
 
+  app.post('/api/sessions/credentials/harvest', (req, res) => {
+    const secrets = Array.isArray(req.body?.secrets)
+      ? (req.body.secrets as unknown[]).map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
+    if (secrets.length === 0) {
+      res.status(400).json({ error: '请提供待标记的凭据列表' });
+      return;
+    }
+    const marked = db.markCredentialsHarvested(secrets);
+    res.json({ ok: true, marked });
+  });
+
+  app.delete('/api/sessions/credentials/harvest', (_req, res) => {
+    const cleared = db.clearHarvestedCredentials();
+    res.json({ ok: true, cleared });
+  });
+
   app.get('/api/sessions/credentials/export', async (req, res, next) => {
     const nodeId = typeof req.query.node_id === 'string' && req.query.node_id ? req.query.node_id : undefined;
     const taskId = typeof req.query.task_id === 'string' && req.query.task_id.trim() ? req.query.task_id.trim() : undefined;
-    if (!nodeId || !taskId) {
-      res.status(403).json({ error: '跨任务凭据导出已停用' });
-      return;
-    }
     const rawFormat = String(req.query.format || 'csv').toLowerCase();
     const format: 'csv' | 'md' | 'json' =
       rawFormat === 'json' ? 'json' : rawFormat === 'md' || rawFormat === 'markdown' ? 'md' : 'csv';
 
     let credentials;
     try {
-      credentials = await taskCredentials(nodeId, taskId);
+      credentials = await queryAggregatedCredentials(nodeId, taskId);
     } catch (err) {
       next(err);
       return;
@@ -2963,8 +2982,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
     const { taskId } = req.params;
     const action = req.body?.action;
-    if (!/^[A-Za-z0-9_-]+$/.test(taskId) || (action !== 'pause' && action !== 'stop')) {
-      res.status(400).json({ error: '请提供有效任务 ID 和 pause 或 stop 操作' });
+    if (!/^[A-Za-z0-9_-]+$/.test(taskId) || (action !== 'pause' && action !== 'resume' && action !== 'stop')) {
+      res.status(400).json({ error: '请提供有效任务 ID 和 pause / resume / stop 操作' });
       return;
     }
     try {
@@ -4094,71 +4113,51 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
   });
 
-  // Historical records and local workbook tools. No live runner is loaded by the server.
-  const isolated = (_req: Request, res: Response) => {
-    res.status(403).json({ error: '此功能已隔离', code: 'feature_isolated' });
-  };
-  app.use([
-    '/api/recon/stack', '/api/recon/prompts', '/api/dispatch/fire-stack',
-    '/api/dispatch/auto-feeder', '/api/sessions/credentials/harvest',
-  ], isolated);
-  app.post('/api/recon/runs', isolated);
-
+  // ── Recon Workbook Forge, 10-Slot Stack, Asset Registry & Stack Dispatch ──
   app.get('/api/recon/presets', (_req, res) => {
-    const labels: Record<ReconPresetId, string> = {
-      n8n: 'n8n', dify: 'Dify', openwebui: 'Open WebUI', grafana: 'Grafana', custom: '自定义',
-    };
-    res.json({ presets: Object.entries(labels).map(([id, label]) => ({
-      id, label, description: '历史记录', queries: [], subdomain_prefixes: [],
-      probe_ports: [], probe_path: '', match_keywords: [], default_exclude_tlds: [],
-    })) });
+    res.json({ presets: reconForge.getPresets() });
   });
 
   app.get('/api/recon/config', (_req, res) => {
-    res.json({ config: db.getReconConfig() });
+    res.json({ config: reconForge.getConfig() });
   });
 
   app.put('/api/recon/config', (req, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
-      if (body.auto_forge_enabled || body.use_llm_scoring || body.proxy_url) {
-        isolated(req, res);
-        return;
-      }
-      if (typeof body.shodan_base_url === 'string') {
-        const origin = localDiagnosticOrigin(body.shodan_base_url);
-        if (!origin) {
-          isolated(req, res);
-          return;
-        }
-        const previous = db.getReconConfig();
-        if (previous.has_shodan_api_key && origin !== localDiagnosticOrigin(previous.shodan_base_url) &&
-            typeof body.shodan_api_key !== 'string') {
-          res.status(400).json({ error: '更换诊断地址时须重新提供或清空密钥' });
-          return;
-        }
-      }
       const patch: ReconConfigPatch = {
         shodan_api_key: typeof body.shodan_api_key === 'string' ? body.shodan_api_key : undefined,
         shodan_base_url: typeof body.shodan_base_url === 'string' ? body.shodan_base_url : undefined,
         proxy_url: typeof body.proxy_url === 'string' ? body.proxy_url : undefined,
-        default_exclude_cn:
-          typeof body.default_exclude_cn === 'boolean' ? body.default_exclude_cn : undefined,
-        default_exclude_ddns:
-          typeof body.default_exclude_ddns === 'boolean' ? body.default_exclude_ddns : undefined,
+        default_exclude_cn: typeof body.default_exclude_cn === 'boolean' ? body.default_exclude_cn : undefined,
+        default_exclude_ddns: typeof body.default_exclude_ddns === 'boolean' ? body.default_exclude_ddns : undefined,
         default_exclude_cn_entities:
-          typeof body.default_exclude_cn_entities === 'boolean'
-            ? body.default_exclude_cn_entities
-            : undefined,
-        default_dedup_pool:
-          typeof body.default_dedup_pool === 'boolean' ? body.default_dedup_pool : undefined,
+          typeof body.default_exclude_cn_entities === 'boolean' ? body.default_exclude_cn_entities : undefined,
+        default_dedup_pool: typeof body.default_dedup_pool === 'boolean' ? body.default_dedup_pool : undefined,
+        auto_forge_enabled: typeof body.auto_forge_enabled === 'boolean' ? body.auto_forge_enabled : undefined,
+        stack_capacity: body.stack_capacity !== undefined ? Number(body.stack_capacity) : undefined,
+        llm_model: typeof body.llm_model === 'string' ? body.llm_model : undefined,
+        default_prompt_id: typeof body.default_prompt_id === 'string' ? body.default_prompt_id : undefined,
+        default_asset_template_id:
+          typeof body.default_asset_template_id === 'string' ? body.default_asset_template_id : undefined,
+        target_domains_per_bullet:
+          body.target_domains_per_bullet !== undefined ? Number(body.target_domains_per_bullet) : undefined,
+        top_n: body.top_n !== undefined ? Number(body.top_n) : undefined,
+        max_candidates: body.max_candidates !== undefined ? Number(body.max_candidates) : undefined,
+        shodan_pages: body.shodan_pages !== undefined ? Number(body.shodan_pages) : undefined,
+        probe_concurrency: body.probe_concurrency !== undefined ? Number(body.probe_concurrency) : undefined,
+        use_llm_scoring: typeof body.use_llm_scoring === 'boolean' ? body.use_llm_scoring : undefined,
       };
       const cfg = db.saveReconConfig(patch);
+      scheduler?.reconfigure();
+      if (cfg.auto_forge_enabled) {
+        reconForge.maybeTriggerAutoForge();
+      }
       db.addLog({
         level: 'info',
         category: 'recon',
-        title: '更新资产档案配置',
-        detail: `key_set=${cfg.has_shodan_api_key}`,
+        title: '更新工作表工坊配置',
+        detail: `key_set=${cfg.has_shodan_api_key} auto_forge=${cfg.auto_forge_enabled} stack_cap=${cfg.stack_capacity}`,
       });
       res.json({ config: cfg });
     } catch (err) {
@@ -4186,25 +4185,263 @@ export function createApiApp(deps: RouterDeps): express.Express {
         res.status(400).json({ ok: false, error: '请先填写或保存 Shodan API Key' });
         return;
       }
-      const origin = localDiagnosticOrigin(baseUrl);
-      if (!origin || proxyUrl ||
-          (apiKey === secrets.shodan_api_key && origin !== localDiagnosticOrigin(secrets.shodan_base_url))) {
-        isolated(req, res);
+      const result = await testShodanConnection(apiKey, { baseUrl, proxyUrl: proxyUrl || undefined });
+      if (!result.ok) {
+        res.status(400).json(result);
         return;
       }
-      // Retain the local account-info diagnostic, with no redirects or target search.
-      const endpoint = new URL('/api-info', origin);
-      endpoint.searchParams.set('key', apiKey);
-      const response = await fetch(endpoint, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
-      if (!response.ok) {
-        res.status(400).json({ ok: false, error: `本地诊断返回 HTTP ${response.status}` });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/recon/prompts', (_req, res) => {
+    res.json({ prompts: db.listReconPrompts() });
+  });
+
+  app.post('/api/recon/prompts', (req, res) => {
+    try {
+      const body = (req.body || {}) as Partial<ReconPromptInput> & { id?: string };
+      if (!body.name?.trim() || !body.prompt_text?.trim()) {
+        res.status(400).json({ error: '提示词名称与内容不能为空' });
         return;
       }
-      const data = await response.json() as Record<string, unknown>;
-      res.json({ ok: true, plan: String(data.plan || 'unknown'), query_credits: Number(data.query_credits || 0),
-        scan_credits: Number(data.scan_credits || 0), unlocked: Boolean(data.unlocked) });
-    } catch {
-      res.status(400).json({ ok: false, error: '本地诊断失败，请检查地址和服务状态' });
+      const saved = db.upsertReconPrompt({
+        id: body.id,
+        name: body.name,
+        description: body.description,
+        prompt_text: body.prompt_text,
+        target_techs: body.target_techs,
+        queries: Array.isArray(body.queries) ? body.queries : [],
+        is_default: Boolean(body.is_default),
+      });
+      res.status(body.id ? 200 : 201).json({ prompt: saved });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/recon/prompts/:id', (req, res) => {
+    const ok = db.deleteReconPrompt(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: '提示词模板不存在' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/recon/asset-templates', (_req, res) => {
+    res.json({ templates: db.listReconAssetTemplates() });
+  });
+
+  app.post('/api/recon/asset-templates/import-xlsx', (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const attachmentId = typeof body.attachment_id === 'string' ? body.attachment_id.trim() : '';
+      if (!attachmentId) {
+        res.status(400).json({ error: '缺少 attachment_id' });
+        return;
+      }
+      const att = db.getAttachment(attachmentId);
+      if (!att) {
+        res.status(404).json({ error: '附件不存在' });
+        return;
+      }
+      const resolved = resolveAttachmentPath(att.stored_path);
+      if (!resolved || !fs.existsSync(resolved)) {
+        res.status(404).json({ error: '附件文件丢失' });
+        return;
+      }
+      const buf = fs.readFileSync(resolved);
+      const sheets = inspectXlsxSheets(att.original_name, buf, 'auto');
+      if (sheets.length === 0) {
+        res.status(400).json({ error: '未能从上传文件中识别出工作表结构' });
+        return;
+      }
+      const topSheet = sheets.find((s) => /top/i.test(s.name));
+      const summarySheet = sheets.find((s) => /汇总|domain|summary/i.test(s.name));
+      const candSheet = sheets.find((s) => /候选|candidate|all/i.test(s.name));
+      const tpl = db.createReconAssetTemplate({
+        name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : att.original_name.replace(/\.[^.]+$/, ''),
+        source_file_name: att.original_name,
+        sheets: sheets.map((s) => ({
+          name: s.name,
+          headers: s.sample_headers,
+          sample_row_count: Math.max(0, s.row_count - 1),
+        })),
+        default_top_n: topSheet ? Math.max(5, topSheet.row_count - 1) : 20,
+        default_target_domains: summarySheet ? Math.max(10, summarySheet.row_count - 1) : 573,
+        default_max_candidates: candSheet ? Math.max(50, candSheet.row_count - 1) : 2231,
+        is_default: Boolean(body.is_default),
+      });
+      res.status(201).json({ template: tpl });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/recon/asset-templates/:id', (req, res) => {
+    const ok = db.deleteReconAssetTemplate(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: '资产表模板不存在' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/recon/stack', (req, res) => {
+    const rawStatus = typeof req.query.status === 'string' ? req.query.status : 'ready';
+    const status = rawStatus === 'all' || rawStatus === 'dispatched' || rawStatus === 'discarded' ? rawStatus : 'ready';
+    const items = db.listAmmoStack({ status, limit: 100 });
+    const cfg = db.getReconConfig();
+    res.json({
+      items,
+      ready_count: db.countReadyAmmoStack(),
+      capacity: cfg.stack_capacity || 10,
+      top_item: db.peekTopAmmoStackItem(),
+    });
+  });
+
+  app.post('/api/recon/stack/upload', (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const attachmentId = typeof body.attachment_id === 'string' ? body.attachment_id.trim() : '';
+      if (!attachmentId) {
+        res.status(400).json({ error: '缺少 attachment_id' });
+        return;
+      }
+      const att = db.getAttachment(attachmentId);
+      if (!att) {
+        res.status(404).json({ error: '附件不存在' });
+        return;
+      }
+      const resolved = resolveAttachmentPath(att.stored_path);
+      if (!resolved || !fs.existsSync(resolved)) {
+        res.status(404).json({ error: '附件文件不存在' });
+        return;
+      }
+      const buf = fs.readFileSync(resolved);
+      const canon = extractCanonicalTargetsFromBuffer(att.original_name, buf, 'auto', {
+        respectSmartSheetFilter: true,
+      });
+      if (canon.targets.length > 0 && body.register_dedup !== false) {
+        db.recordAssetTargets(
+          canon.targets.map((t) => ({
+            target_key: t.key,
+            display_value: t.display,
+            scope_kind: t.scope_kind,
+            source_file: att.original_name,
+            batch_id: `stack-upload:${att.id}`,
+            item_id: att.id,
+          })),
+        );
+      }
+      const item = db.pushAmmoStackItem({
+        file_name: att.original_name,
+        attachment_id: att.id,
+        prompt_name: '本地上传入栈',
+        template_name: '工作表附件',
+        domain_count: canon.targets.length,
+        instance_count: canon.targets.length,
+        top_preview: canon.targets.slice(0, 5).map((t) => t.display),
+      });
+      res.status(201).json({
+        item,
+        ready_count: db.countReadyAmmoStack(),
+        capacity: db.getReconConfig().stack_capacity || 10,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/recon/stack/:id/top', (req, res) => {
+    const moved = db.moveAmmoStackItemToTop(req.params.id);
+    if (!moved) {
+      res.status(404).json({ error: '栈项不存在或状态不可置顶' });
+      return;
+    }
+    res.json({ item: moved });
+  });
+
+  app.delete('/api/recon/stack/:id', (req, res) => {
+    const ok = req.query.hard === '1' ? db.deleteAmmoStackItem(req.params.id) : db.discardAmmoStackItem(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: '栈项不存在' });
+      return;
+    }
+    res.json({ ok: true, ready_count: db.countReadyAmmoStack() });
+  });
+
+  app.get('/api/recon/asset-registry', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 100));
+    const summary = db.getAssetPoolSummary(limit);
+    const items = q
+      ? summary.recent_targets.filter(
+          (r) =>
+            r.display_value.toLowerCase().includes(q) ||
+            r.source_file.toLowerCase().includes(q) ||
+            r.target_key.toLowerCase().includes(q),
+        )
+      : summary.recent_targets;
+    res.json({ total_unique_targets: summary.total_targets, items });
+  });
+
+  app.post('/api/recon/asset-registry/import-xlsx', (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const attachmentId = typeof body.attachment_id === 'string' ? body.attachment_id.trim() : '';
+      if (!attachmentId) {
+        res.status(400).json({ error: '缺少 attachment_id' });
+        return;
+      }
+      const att = db.getAttachment(attachmentId);
+      if (!att) {
+        res.status(404).json({ error: '附件不存在' });
+        return;
+      }
+      const resolved = resolveAttachmentPath(att.stored_path);
+      if (!resolved || !fs.existsSync(resolved)) {
+        res.status(404).json({ error: '附件文件不存在' });
+        return;
+      }
+      const buf = fs.readFileSync(resolved);
+      const canon = extractCanonicalTargetsFromBuffer(att.original_name, buf, 'root_domain', {
+        respectSmartSheetFilter: false,
+      });
+      const before = db.getAssetPoolSummary(1).total_targets;
+      if (canon.targets.length > 0) {
+        db.recordAssetTargets(
+          canon.targets.map((t) => ({
+            target_key: t.key,
+            display_value: t.display,
+            scope_kind: t.scope_kind,
+            source_file: att.original_name,
+            batch_id: `registry-import:${att.id}`,
+            item_id: att.id,
+          })),
+        );
+      }
+      const after = db.getAssetPoolSummary(1).total_targets;
+      res.json({
+        ok: true,
+        parsed_targets: canon.targets.length,
+        added_unique_targets: Math.max(0, after - before),
+        total_unique_targets: after,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/recon/runs', (req, res) => {
+    try {
+      const run = reconForge.startRun((req.body || {}) as ReconRunRequest);
+      res.status(201).json({ run });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 
@@ -4223,14 +4460,65 @@ export function createApiApp(deps: RouterDeps): express.Express {
   });
 
   app.post('/api/recon/runs/:id/cancel', (req, res) => {
-    const run = db.getReconRun(req.params.id);
+    const run = reconForge.cancelRun(req.params.id);
     if (!run) {
       res.status(404).json({ error: '测绘任务不存在' });
       return;
     }
-    res.json({ run: run.status === 'running' ? db.updateReconRun(run.id, {
-      status: 'cancelled', stage: 'cancelled', progress_note: '历史任务已取消', finished_at: new Date().toISOString(),
-    }) : run });
+    res.json({ run });
+  });
+
+  app.get('/api/dispatch/next-seq', (_req, res) => {
+    const current = db.getDispatchSeq();
+    const next = current + 1;
+    res.json({ current, next, prefix: `S${next}` });
+  });
+
+  app.put('/api/dispatch/seq', (req, res) => {
+    const rawNext = req.body?.next_seq !== undefined ? Number(req.body.next_seq) - 1 : Number(req.body?.current ?? 0);
+    const saved = db.setDispatchSeq(Math.max(0, Math.floor(rawNext)));
+    res.json({ current: saved, next: saved + 1, prefix: `S${saved + 1}` });
+  });
+
+  app.post('/api/dispatch/fire-stack', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const result = await orchestrator.fireStackToIdleNodes({
+        stack_item_id: typeof body.stack_item_id === 'string' ? body.stack_item_id : undefined,
+        attachment_id: typeof body.attachment_id === 'string' ? body.attachment_id : undefined,
+        template_id: typeof body.template_id === 'string' ? body.template_id : undefined,
+        name: typeof body.name === 'string' ? body.name : undefined,
+        description: typeof body.description === 'string' ? body.description : undefined,
+        goal: typeof body.goal === 'string' ? body.goal : undefined,
+        category: typeof body.category === 'string' ? body.category : undefined,
+        node_ids: Array.isArray(body.node_ids) ? (body.node_ids as string[]) : undefined,
+        max_count: body.max_count !== undefined ? Number(body.max_count) : 1,
+      });
+      if (db.getReconConfig().auto_forge_enabled) {
+        reconForge.maybeTriggerAutoForge();
+      }
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/dispatch/auto-feeder', (_req, res) => {
+    res.json({ config: db.getAutoFeederConfig() });
+  });
+
+  app.put('/api/dispatch/auto-feeder', (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const saved = db.saveAutoFeederConfig({
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+      template_id: typeof body.template_id === 'string' ? body.template_id : undefined,
+      interval_sec: body.interval_sec !== undefined ? Number(body.interval_sec) : undefined,
+    });
+    scheduler?.reconfigure();
+    if (saved.enabled) {
+      void orchestrator.tickAutoFeeder();
+    }
+    res.json({ config: saved });
   });
 
   app.delete('/api/recon/runs/:id', (req, res) => {

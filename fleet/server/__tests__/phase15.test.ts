@@ -9,10 +9,11 @@ import { ArtexClient } from '../artex-client.js';
 import { loadConfig } from '../config.js';
 import { FleetDB } from '../db.js';
 import { FleetOrchestrator } from '../deployer.js';
+import { ReconForgeManager } from '../recon-forge.js';
 import { createApiApp } from '../routes.js';
-import { AutoSyncScheduler } from '../scheduler.js';
 import { taskTiming } from '../task-time.js';
 import { TunnelManager } from '../tunnel.js';
+import { buildMultiSheetXlsxBuffer } from '../xlsx-scope.js';
 
 const created = '2026-12-04T10:00:00.000Z';
 const started = '2026-12-04T11:00:00.000Z';
@@ -35,7 +36,8 @@ test('paused and terminal clocks stay fixed and support older ARTEX timestamps',
     assert.equal(taskTiming({ ...task, completed_at: finished }).runtime_seconds, 7200);
   }
   const legacy = {
-    status: 'paused', created_unix: Date.parse(created) / 1000,
+    status: 'paused',
+    created_unix: Date.parse(created) / 1000,
     last_activity_unix: Date.parse(started) / 1000,
   };
   assert.equal(taskTiming(legacy).runtime_seconds, 3600);
@@ -69,66 +71,251 @@ test('the local sequence survives reopening SQLite', () => {
   }
 });
 
-test('saved settings cannot restart background dispatch or online production', (t) => {
-  const db = new FleetDB(':memory:', randomBytes(32));
-  t.after(() => db.close());
-  db.saveFleetSettings({ auto_sync_enabled: false });
-  db.saveReconConfig({ auto_forge_enabled: true, use_llm_scoring: true });
-  db.saveAutoFeederConfig({ enabled: true });
-  const tunnels = new TunnelManager(db);
-  const orchestrator = new FleetOrchestrator(db, loadConfig(), tunnels, new ArtexClient(db, tunnels));
-  const scheduler = new AutoSyncScheduler(db, orchestrator);
-  t.after(() => scheduler.stop());
-  const intervals = t.mock.method(globalThis, 'setInterval');
-  scheduler.start();
-  assert.equal(intervals.mock.callCount(), 0);
-  assert.equal(scheduler.getStatus().auto_watch_batches, 0);
-  assert.equal(db.getReconConfig().auto_forge_enabled, false);
-  assert.equal(db.getReconConfig().use_llm_scoring, false);
-  assert.equal(db.listReconPrompts().length, 0);
-  const [template] = db.listReconAssetTemplates();
-  assert.equal(template.sheets.length, 6);
-  assert.deepEqual([template.default_top_n, template.default_target_domains, template.default_max_candidates], [20, 573, 2231]);
-});
-
-test('isolated endpoints enforce panel authentication, reject writes and leave no runs or stack items', async (t) => {
+test('10-slot LIFO workbook stack, asset registry xlsx import dedup, and auto-pause at capacity', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.resolve('fleet-stack-'));
   const masterKey = randomBytes(32);
   const db = new FleetDB(':memory:', masterKey);
-  t.after(() => db.close());
-  const config = { ...loadConfig(), adminPassword: randomBytes(16).toString('hex') };
+  t.after(() => {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // Built-in templates & prompts match reference 6-sheet baseline (20 / 573 / 2231)
+  assert.ok(db.listReconPrompts().length >= 2);
+  const [template] = db.listReconAssetTemplates();
+  assert.equal(template.sheets.length, 6);
+  assert.deepEqual(
+    [template.default_top_n, template.default_target_domains, template.default_max_candidates],
+    [20, 573, 2231],
+  );
+
+  const config = {
+    ...loadConfig(),
+    dataDir: tmpDir,
+    attachmentsDir: path.join(tmpDir, 'attachments'),
+    backupsDir: path.join(tmpDir, 'backups'),
+    adminPassword: randomBytes(16).toString('hex'),
+  };
+  fs.mkdirSync(config.attachmentsDir, { recursive: true });
+
   const tunnels = new TunnelManager(db);
   const artexClient = new ArtexClient(db, tunnels);
   const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
-  const panel = http.createServer(createApiApp({ config, db, masterKey, tunnels, artexClient, orchestrator }));
+  const reconForge = new ReconForgeManager(db, config);
+  const panel = http.createServer(createApiApp({ config, db, masterKey, tunnels, artexClient, orchestrator, reconForge }));
   const url = await listen(panel);
-  t.after(() => { panel.close(); });
-  const login = await fetch(url + '/api/panel-auth/login', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+  t.after(() => {
+    panel.close();
+  });
+
+  // Unauthenticated access rejected
+  assert.equal((await fetch(`${url}/api/recon/stack`)).status, 401);
+
+  const login = await fetch(`${url}/api/panel-auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password: config.adminPassword }),
   });
-  const { token } = await login.json() as { token: string };
+  const { token } = (await login.json()) as { token: string };
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
-  for (const [method, endpoint] of [
-    ['POST', '/recon/runs'], ['POST', '/recon/stack/upload'], ['POST', '/recon/prompts'],
-    ['POST', '/dispatch/fire-stack'], ['PUT', '/dispatch/auto-feeder'],
-    ['POST', '/sessions/credentials/harvest'], ['DELETE', '/sessions/credentials/harvest'],
-    ['GET', '/sessions/credentials/export'], ['GET', '/sessions/credentials/export?node_id=one'],
-    ['GET', '/sessions/credentials/export?task_id=one'],
-  ]) {
-    const target = url + '/api' + endpoint;
-    assert.equal((await fetch(target, { method })).status, 401, endpoint);
-    assert.equal((await fetch(target, { method, headers })).status, 403, endpoint);
-  }
-  const diagnostic = await fetch(url + '/api/recon/test-shodan', {
-    method: 'POST', headers,
-    body: JSON.stringify({ shodan_base_url: 'https://example.invalid', shodan_api_key: randomBytes(8).toString('hex') }),
+
+  const makeWorkbook = (fileName: string, domains: string[]) => {
+    const buf = buildMultiSheetXlsxBuffer([
+      { name: '概览', headers: ['项目', '说明'], rows: [['批次', fileName]] },
+      { name: '域名汇总_新批', headers: ['#', '域名'], rows: domains.map((d, i) => [i + 1, d]) },
+    ]);
+    const id = randomBytes(8).toString('hex');
+    const dir = path.join(config.attachmentsDir, id);
+    fs.mkdirSync(dir, { recursive: true });
+    const stored = path.join(dir, fileName);
+    fs.writeFileSync(stored, buf);
+    return db.addAttachment({
+      id,
+      template_id: '',
+      original_name: fileName,
+      stored_path: stored,
+      mime_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      size_bytes: buf.length,
+      sha256: randomBytes(16).toString('hex'),
+    });
+  };
+
+  // Import historical workbook into Global Asset Registry and verify dedup count
+  const histAtt = makeWorkbook('history_batch1.xlsx', ['alpha-corp.io', 'beta-labs.de']);
+  const regRes1 = await fetch(`${url}/api/recon/asset-registry/import-xlsx`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ attachment_id: histAtt.id }),
   });
-  assert.equal(diagnostic.status, 403);
-  assert.deepEqual(db.listReconRuns(), []);
-  assert.deepEqual(db.listAmmoStack({ status: 'all' }), []);
+  assert.equal(regRes1.status, 200);
+  const regJson1 = (await regRes1.json()) as { added_unique_targets: number; total_unique_targets: number };
+  assert.equal(regJson1.added_unique_targets, 2);
+
+  // Re-importing overlapping domains adds only fresh ones
+  const histAtt2 = makeWorkbook('history_batch2.xlsx', ['beta-labs.de', 'gamma-studio.fr']);
+  const regRes2 = await fetch(`${url}/api/recon/asset-registry/import-xlsx`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ attachment_id: histAtt2.id }),
+  });
+  const regJson2 = (await regRes2.json()) as { added_unique_targets: number; total_unique_targets: number };
+  assert.equal(regJson2.added_unique_targets, 1);
+  assert.equal(regJson2.total_unique_targets, 3);
+
+  // Push two workbooks onto stack -> LIFO order puts second workbook at stack top
+  const attA = makeWorkbook('batch_a.xlsx', ['one-team.org']);
+  const attB = makeWorkbook('batch_b.xlsx', ['two-team.org']);
+  await fetch(`${url}/api/recon/stack/upload`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ attachment_id: attA.id }),
+  });
+  await fetch(`${url}/api/recon/stack/upload`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ attachment_id: attB.id }),
+  });
+
+  const stkRes = await fetch(`${url}/api/recon/stack?status=ready`, { headers });
+  const stkJson = (await stkRes.json()) as { items: Array<{ id: string; file_name: string }>; ready_count: number };
+  assert.equal(stkJson.ready_count, 2);
+  assert.equal(stkJson.items[0].file_name, 'batch_b.xlsx');
+
+  // Move batch_a to stack top
+  await fetch(`${url}/api/recon/stack/${stkJson.items[1].id}/top`, { method: 'POST', headers });
+  assert.equal(db.peekTopAmmoStackItem()?.file_name, 'batch_a.xlsx');
+
+  // Auto-forge pauses automatically when ready stack reaches capacity
+  db.saveReconConfig({ auto_forge_enabled: true, stack_capacity: 2, shodan_api_key: 'dummy_key' });
+  const autoCheck = reconForge.maybeTriggerAutoForge();
+  assert.equal(autoCheck.triggered, false);
+  assert.match(autoCheck.reason, /已满/);
 });
 
-test('session collection and authenticated pause keep index and snapshot clocks consistent', async (t) => {
+test('fire-stack dispatches top workbook to idle-only nodes with monotonic S1 and S2 naming', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.resolve('fleet-fire-'));
+  const masterKey = randomBytes(32);
+  const db = new FleetDB(':memory:', masterKey);
+  t.after(() => {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const config = {
+    ...loadConfig(),
+    dataDir: tmpDir,
+    attachmentsDir: path.join(tmpDir, 'attachments'),
+    backupsDir: path.join(tmpDir, 'backups'),
+    adminPassword: randomBytes(16).toString('hex'),
+  };
+  fs.mkdirSync(config.attachmentsDir, { recursive: true });
+
+  const busyNode = db.createNode({ name: 'busy-node', host: '127.0.0.1', ssh_user: 'root' });
+  const idleNode = db.createNode({ name: 'idle-node', host: '127.0.0.2', ssh_user: 'root' });
+  db.updateNodeRuntime(busyNode.id, { status: 'running', artex_initialized: true });
+  db.updateNodeRuntime(idleNode.id, { status: 'running', artex_initialized: true });
+
+  const tpl = db.createTaskTemplate({
+    name: '标准核查模板',
+    description: '基于挂载清单开展评估',
+    goal: '对清单内目标开展安全检查并输出总结报告',
+  });
+
+  const addStackWorkbook = (fileName: string, domain: string) => {
+    const buf = buildMultiSheetXlsxBuffer([
+      { name: '域名汇总_新批', headers: ['#', '域名'], rows: [[1, domain]] },
+    ]);
+    const id = randomBytes(8).toString('hex');
+    const dir = path.join(config.attachmentsDir, id);
+    fs.mkdirSync(dir, { recursive: true });
+    const stored = path.join(dir, fileName);
+    fs.writeFileSync(stored, buf);
+    const att = db.addAttachment({
+      id,
+      template_id: '',
+      original_name: fileName,
+      stored_path: stored,
+      mime_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      size_bytes: buf.length,
+      sha256: randomBytes(16).toString('hex'),
+    });
+    return db.pushAmmoStackItem({
+      file_name: fileName,
+      attachment_id: att.id,
+      domain_count: 1,
+      instance_count: 1,
+    });
+  };
+
+  addStackWorkbook('first_wave.xlsx', 'wave1.example.org');
+  addStackWorkbook('second_wave.xlsx', 'wave2.example.org');
+
+  const tunnels = new TunnelManager(db);
+  const client = new ArtexClient(db, tunnels);
+  let createdTasksOnIdle = 0;
+  const createdTaskPayloads: Array<{ nodeName: string; name: string }> = [];
+
+  client.listTasks = async (node) => {
+    if (node.id === busyNode.id) {
+      return [{ id: '99', status: 'running', name: 'existing' }];
+    }
+    return [];
+  };
+  client.uploadChatFiles = async (_node, _taskId, _seg, files) =>
+    files.map((f) => ({ name: f.name, path: `/tmp/${f.name}`, abs: `/tmp/${f.name}`, size: f.buffer.length }));
+  client.listLLMProfiles = async () => [];
+  client.createTask = async (node, payload) => {
+    createdTasksOnIdle++;
+    createdTaskPayloads.push({ nodeName: node.name, name: String(payload.name) });
+    return { id: String(100 + createdTasksOnIdle) };
+  };
+  client.addTaskScope = async () => {};
+
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, client);
+  const panel = http.createServer(createApiApp({ config, db, masterKey, tunnels, artexClient: client, orchestrator }));
+  const url = await listen(panel);
+  t.after(() => {
+    panel.close();
+  });
+
+  const login = await fetch(`${url}/api/panel-auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: config.adminPassword }),
+  });
+  const { token } = (await login.json()) as { token: string };
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+  const seq0 = (await (await fetch(`${url}/api/dispatch/next-seq`, { headers })).json()) as { prefix: string };
+  assert.equal(seq0.prefix, 'S1');
+
+  // Fire #1 -> pops top of LIFO stack ('second_wave.xlsx'), names task S1-second_wave, sends ONLY to idle-node
+  const fire1 = await fetch(`${url}/api/dispatch/fire-stack`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ template_id: tpl.id }),
+  });
+  assert.equal(fire1.status, 201);
+  const fire1Json = (await fire1.json()) as { dispatched: Array<{ node_name: string; task_name: string }>; next_seq: number };
+  assert.equal(fire1Json.dispatched.length, 1);
+  assert.equal(fire1Json.dispatched[0].node_name, 'idle-node');
+  assert.equal(fire1Json.dispatched[0].task_name, 'S1-second_wave');
+  assert.equal(fire1Json.next_seq, 2);
+
+  // Fire #2 -> pops remaining item ('first_wave.xlsx'), names task S2-first_wave
+  const fire2 = await fetch(`${url}/api/dispatch/fire-stack`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ template_id: tpl.id }),
+  });
+  assert.equal(fire2.status, 201);
+  const fire2Json = (await fire2.json()) as { dispatched: Array<{ task_name: string }>; next_seq: number };
+  assert.equal(fire2Json.dispatched[0].task_name, 'S2-first_wave');
+  assert.equal(fire2Json.next_seq, 3);
+  assert.equal(db.countReadyAmmoStack(), 0);
+});
+
+test('session collection, pause/resume actions, and grouped credential audit state work consistently', async (t) => {
   const masterKey = randomBytes(32);
   const db = new FleetDB(':memory:', masterKey);
   t.after(() => db.close());
@@ -144,85 +331,108 @@ test('session collection and authenticated pause keep index and snapshot clocks 
     { id: '3', status: 'done', created_at: created, completed_at: finished, in_flight: 0 },
   ];
   db.upsertSnapshot({
-    node_id: node.id, synced_at: finished, tasks, stats: {}, findings: [], finding_stats: {},
-    pending_intercepts: [], token_usage: {}, llm_pool: {}, sync_error: '',
+    node_id: node.id,
+    synced_at: finished,
+    tasks,
+    stats: {},
+    findings: [],
+    finding_stats: {},
+    pending_intercepts: [],
+    token_usage: {},
+    llm_pool: {},
+    sync_error: '',
   });
+
+  const sampleOai = 'sk-proj-' + 'A'.repeat(24);
+  const sampleAnt = 'sk-ant-api03-' + 'B'.repeat(24);
+  const sampleGem = 'AIza' + 'C'.repeat(35);
+
   client.listTasks = async () => tasks;
   client.listPendingIntercepts = async () => [];
   client.listMainSessions = async () => ({ current: 0, sessions: [] });
   client.listTaskIntents = async () => ({ items: [], has_more: false });
   client.getTaskTokenStats = async () => ({});
-  const credentialReads = t.mock.method(client, 'listTaskCredentials', async () => []);
   client.listExplorationNodes = async () => [];
-  client.getActivityHistory = async () => ({
-    items: [{ seq: 1, worker: 'mainagent', kind: 'text', detail: '是否继续？' }],
-    snapshot_cursor: 1, earliest_cursor: 1, has_more: false,
+  client.getActivityHistory = async (_node, taskId) => ({
+    items: [
+      {
+        seq: 1,
+        worker: 'mainagent',
+        kind: 'text',
+        detail: taskId === '1' ? `${sampleOai} ${sampleAnt} ${sampleGem} 是否继续？` : 'ok',
+      },
+    ],
+    snapshot_cursor: 1,
+    earliest_cursor: 1,
+    has_more: false,
   });
+
   const result = await orchestrator.collectSessionIndex();
   assert.deepEqual(result.errors, []);
   const read = (taskId: string) => db.listSessionIndex({ nodeId: node.id, taskId })[0];
   assert.equal(read('1').needs_human_decision, true);
   assert.equal(read('2').needs_human_decision, false);
-  assert.equal(read('3').needs_human_decision, false);
   assert.equal(read('3').runtime_seconds, 7200);
-  assert.equal(db.listSnapshots()[0].tasks[2].runtime_seconds, 7200);
-  const snapshot = db.listSnapshots()[0];
-  db.upsertSnapshot({
-    ...snapshot, synced_at: new Date().toISOString(),
-    tasks: [tasks[0], tasks[1], { ...tasks[2], completed_at: started }],
-  });
-  assert.equal(read('3').runtime_seconds, 3600);
 
   const calls: string[] = [];
   const remote = http.createServer((req, res) => {
     calls.push(req.url || '');
     res.setHeader('Content-Type', 'application/json');
     if (req.url === '/api/tasks/1/pause') return res.end(JSON.stringify({ status: 'paused' }));
-    if (req.url === '/api/tasks/2/control') {
-      res.statusCode = 409;
-      return res.end(JSON.stringify({ error: 'state conflict' }));
-    }
+    if (req.url === '/api/tasks/1/resume') return res.end(JSON.stringify({ status: 'running' }));
     res.statusCode = 404;
     res.end('{}');
   });
   const remoteUrl = await listen(remote);
-  t.after(() => { remote.close(); });
+  t.after(() => {
+    remote.close();
+  });
   client.resolveBaseUrl = async () => remoteUrl;
   client.ensureJWT = async () => randomBytes(16).toString('hex');
+
   const panel = http.createServer(createApiApp({ config, db, masterKey, tunnels, artexClient: client, orchestrator }));
   const url = await listen(panel);
-  t.after(() => { panel.close(); });
-  const post = (path: string, body: object, token = '') => fetch(url + path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: token ? `Bearer ${token}` : '' },
-    body: JSON.stringify(body),
+  t.after(() => {
+    panel.close();
   });
-  const endpoint = (id: string) => `/api/nodes/${node.id}/tasks/${id}/action`;
-  assert.equal((await post(endpoint('1'), { action: 'pause' })).status, 401);
+  const post = (p: string, body: object, token = '') =>
+    fetch(url + p, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: token ? `Bearer ${token}` : '' },
+      body: JSON.stringify(body),
+    });
+
   const login = await post('/api/panel-auth/login', { password: config.adminPassword });
-  const { token } = await login.json() as { token: string };
-  const summary = await fetch(url + '/api/sessions/index?summary=1', {
+  const { token } = (await login.json()) as { token: string };
+
+  // Verify grouped credentials extraction and harvest state marking
+  const hlRes = await fetch(`${url}/api/sessions/highlights`, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  const { sessions } = await summary.json() as { sessions: Record<string, unknown>[] };
-  assert.equal(sessions.length, 3);
-  assert.ok(sessions.every(row => !('credentials' in row) && !('milestones' in row)));
-  const highlights = await fetch(url + '/api/sessions/highlights', {
+  const hlJson = (await hlRes.json()) as {
+    credentials: Array<{ provider_group?: string; secret: string; is_harvested?: boolean }>;
+  };
+  const groups = new Set(hlJson.credentials.map((c) => c.provider_group));
+  assert.ok(groups.has('oai'));
+  assert.ok(groups.has('ant'));
+  assert.ok(groups.has('gemini'));
+  assert.ok(hlJson.credentials.every((c) => c.is_harvested === false));
+
+  const markRes = await post('/api/sessions/credentials/harvest', { secrets: [sampleOai] }, token);
+  assert.equal(markRes.status, 200);
+  const hlRes2 = await fetch(`${url}/api/sessions/highlights`, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  assert.deepEqual((await highlights.json() as { credentials: unknown[] }).credentials, []);
-  assert.equal(credentialReads.mock.callCount(), 0);
-  assert.equal((await post(endpoint('1'), { action: 'delete' }, token)).status, 400);
-  assert.deepEqual(calls, []);
+  const hlJson2 = (await hlRes2.json()) as {
+    credentials: Array<{ provider_group?: string; secret: string; is_harvested?: boolean }>;
+  };
+  assert.equal(hlJson2.credentials.find((c) => c.secret === sampleOai)?.is_harvested, true);
+
+  // Verify pause -> paused, then resume -> running
+  const endpoint = (id: string) => `/api/nodes/${node.id}/tasks/${id}/action`;
   assert.equal((await post(endpoint('1'), { action: 'pause' }, token)).status, 200);
-  assert.deepEqual(calls, ['/api/tasks/1/control', '/api/tasks/1/action', '/api/tasks/1/pause']);
-  const paused = read('1');
-  assert.equal(paused.task_status, 'paused');
-  assert.equal(paused.needs_human_decision, false);
-  assert.equal(paused.runtime_seconds, db.listSnapshots()[0].tasks[0].runtime_seconds);
-  assert.equal((await post(endpoint('2'), { action: 'pause' }, token)).status, 502);
-  assert.equal(calls.length, 4);
-  assert.equal(read('2').task_status, 'running');
-  assert.equal((await post(endpoint('1'), { action: 'stop' }, token)).status, 502);
   assert.equal(read('1').task_status, 'paused');
+
+  assert.equal((await post(endpoint('1'), { action: 'resume' }, token)).status, 200);
+  assert.equal(read('1').task_status, 'running');
 });

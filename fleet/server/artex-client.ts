@@ -669,9 +669,11 @@ export class ArtexClient {
     }
   }
 
-  async suspendTask(node: NodePublic, taskId: string, action: 'pause' | 'stop'): Promise<string> {
+  async suspendTask(node: NodePublic, taskId: string, action: 'pause' | 'resume' | 'stop'): Promise<string> {
     const token = await this.ensureJWT(node);
     const base = `/api/tasks/${encodeURIComponent(taskId)}`;
+    const actionZh = action === 'pause' ? '暂停' : action === 'resume' ? '恢复' : '停止';
+    const expected = action === 'pause' ? 'paused' : action === 'resume' ? 'running' : 'stopped';
     for (const endpoint of ['control', 'action', action]) {
       const { status, data } = await this.request<{
         status?: string; error?: string; ok?: boolean; raw?: string;
@@ -683,14 +685,13 @@ export class ArtexClient {
       if (status < 200 || status >= 300 || data?.ok === false || error) {
         throw new Error(`节点拒绝任务操作 (${status}) ${error.slice(0, 200)}`);
       }
-      const expected = action === 'pause' ? 'paused' : 'stopped';
       if (data?.raw !== undefined || (data?.status && data.status !== expected) ||
           (!data?.status && data?.ok !== true && status !== 204)) {
         throw new Error('节点未确认预期任务状态，请刷新核对');
       }
       return expected;
     }
-    throw new Error(`节点找不到任务或当前版本不支持${action === 'pause' ? '暂停' : '停止'}，请在子面板核对`);
+    throw new Error(`节点找不到任务或当前版本不支持${actionZh}，请在子面板核对`);
   }
 
   async controlTasksBatch(

@@ -1975,12 +1975,15 @@ export class FleetOrchestrator {
     return results;
   }
 
-  async suspendTask(node: NodePublic, taskId: string, action: 'pause' | 'stop') {
+  async suspendTask(node: NodePublic, taskId: string, action: 'pause' | 'resume' | 'stop') {
     const status = await this.artexClient.suspendTask(node, taskId, action);
-    // An earlier collection may still be waiting on activity history for this task.
     for (const suspended of this.sessionReads) suspended.add(`${node.id}:${taskId}`);
     this.pendingSnapshots.delete(node.id);
-    this.db.recordTaskSuspension(node.id, taskId, status);
+    if (action === 'resume') {
+      this.db.recordTaskResumed(node.id, taskId);
+    } else {
+      this.db.recordTaskSuspension(node.id, taskId, status);
+    }
     return { ok: true, status };
   }
 
@@ -2548,6 +2551,271 @@ export class FleetOrchestrator {
       return totalDispatched;
     } finally {
       this.autoWatchRunning = false;
+    }
+  }
+
+  async fireStackToIdleNodes(opts: {
+    stack_item_id?: string;
+    attachment_id?: string;
+    template_id?: string;
+    name?: string;
+    description?: string;
+    goal?: string;
+    category?: string;
+    node_ids?: string[];
+    max_count?: number;
+  }): Promise<{
+    dispatched: Array<{
+      node_id: string;
+      node_name: string;
+      remote_task_id: string;
+      task_name: string;
+      file_name: string;
+      stack_item_id?: string;
+      scopes_count: number;
+    }>;
+    next_seq: number;
+    idle_nodes_count: number;
+  }> {
+    const tpl = opts.template_id ? this.db.getTaskTemplate(opts.template_id) : null;
+    const defaultLlmTpl = this.db.listLLMTemplates().find((t) => t.is_default);
+    const llmTemplateIds =
+      tpl && tpl.llm_template_ids.length > 0
+        ? tpl.llm_template_ids
+        : defaultLlmTpl
+          ? [defaultLlmTpl.id]
+          : [];
+
+    const nodeStatuses = await this.probeNodesIdleStatus({
+      node_ids: opts.node_ids,
+      paused_as_idle: false,
+    });
+    const idleStatuses = nodeStatuses.filter((s) => s.is_idle && s.running_count === 0 && !this.inFlightFileNodes.has(s.node_id));
+    if (idleStatuses.length === 0) {
+      throw new Error('当前无空闲（无运行中任务）的在线 ARTEX 节点');
+    }
+
+    type ResolvedSource = { stackId?: string; attachmentId: string; fileName: string };
+    const sources: ResolvedSource[] = [];
+    const maxCount = Math.max(1, Math.min(idleStatuses.length, Number(opts.max_count) || 1));
+
+    if (opts.attachment_id && opts.attachment_id.trim()) {
+      const att = this.db.getAttachment(opts.attachment_id.trim());
+      if (!att) throw new Error('指定的上传附件不存在');
+      sources.push({ attachmentId: att.id, fileName: att.original_name });
+    } else if (opts.stack_item_id && opts.stack_item_id.trim()) {
+      const st = this.db.getAmmoStackItem(opts.stack_item_id.trim());
+      if (!st || st.status !== 'ready') throw new Error('指定的工作表堆栈项不存在或已派发');
+      sources.push({ stackId: st.id, attachmentId: st.attachment_id, fileName: st.file_name });
+    } else {
+      const readyStack = this.db.listAmmoStack({ status: 'ready', limit: maxCount });
+      if (readyStack.length === 0) {
+        throw new Error('工作表堆栈为空，请先生成或上传 .xlsx 工作表');
+      }
+      for (const st of readyStack.slice(0, maxCount)) {
+        sources.push({ stackId: st.id, attachmentId: st.attachment_id, fileName: st.file_name });
+      }
+    }
+
+    const pairCount = Math.min(sources.length, idleStatuses.length);
+    const dispatched: Array<{
+      node_id: string;
+      node_name: string;
+      remote_task_id: string;
+      task_name: string;
+      file_name: string;
+      stack_item_id?: string;
+      scopes_count: number;
+    }> = [];
+    const touchedNodeIds: string[] = [];
+
+    for (let idx = 0; idx < pairCount; idx++) {
+      const src = sources[idx];
+      const node = this.db.getNode(idleStatuses[idx].node_id);
+      if (!node) continue;
+
+      this.inFlightFileNodes.add(node.id);
+      try {
+        const files = this.readStoredAttachmentFiles([src.attachmentId]);
+        if (files.length === 0) {
+          throw new Error(`工作表附件文件不存在 (${src.fileName})`);
+        }
+        const file = files[0];
+        const scopeMode = tpl?.scope_mode || 'auto';
+        const parsed = extractScopesFromAttachmentBuffer(src.fileName, file.buffer, scopeMode);
+        const fileCredentials = extractCredentialsFromBuffer(src.fileName, file.buffer);
+
+        const seq = this.db.allocateNextDispatchSeq();
+        const baseFileName = src.fileName.replace(/\.[^.]+$/, '') || src.fileName;
+        const customName = pairCount === 1 && opts.name && opts.name.trim() ? opts.name.trim() : '';
+        const taskName = customName || `S${seq}-${baseFileName}`;
+
+        const uploaded = await this.artexClient.uploadChatFiles(
+          node,
+          'staging',
+          `fleet-s${seq}-${Date.now()}`,
+          [file],
+        );
+        const primaryUpload = uploaded[0];
+        const uploadedPath = primaryUpload?.abs || primaryUpload?.path || src.fileName;
+        const targetAnchor = parsed.sample_targets[0] || baseFileName;
+
+        const fillVars = (raw: string): string =>
+          raw
+            .replace(/\{file_path\}/g, uploadedPath)
+            .replace(/\{filename\}/g, baseFileName)
+            .replace(/\{file\}/g, src.fileName)
+            .replace(/\{target\}/g, targetAnchor);
+
+        const rawDesc =
+          opts.description !== undefined
+            ? opts.description
+            : tpl?.description || '基于挂载的工作表附件开展安全评估与资产核查。';
+        let description = fillVars(rawDesc).trim();
+        if (!description.includes(uploadedPath) && primaryUpload) {
+          description += formatAttachmentsDescriptionBlock([primaryUpload]);
+        }
+
+        const rawGoal =
+          opts.goal !== undefined
+            ? opts.goal
+            : tpl?.goal || '对附件清单 {file_path} 中的目标执行全面安全检查，输出可验证结论与总结报告。';
+        const goal = ensureGoalPassesArtexGate(fillVars(rawGoal), uploadedPath, src.fileName);
+
+        const categoryName = (opts.category !== undefined ? opts.category : tpl?.category || '').trim();
+        let categoryId: number | null = null;
+        if (categoryName) {
+          categoryId = await this.artexClient.ensureTaskCategoryId(node, categoryName).catch(() => null);
+        }
+
+        const llmProfileIds = await this.resolveRemoteLlmProfileIds(node, llmTemplateIds, true);
+        const body: Record<string, unknown> = {
+          name: taskName,
+          description,
+          goal,
+        };
+        if (categoryId !== null) body.category_id = categoryId;
+        if (tpl) {
+          applyNativeTaskOptions(body, tpl);
+          if (tpl.intercept_rules.length > 0) {
+            body.intercept_rules = tpl.intercept_rules.filter((r) => r.pattern && r.pattern.trim() !== '');
+          }
+        }
+        const mergedCredentials: TaskCredentialInput[] = [];
+        const seenCreds = new Set<string>();
+        for (const c of [...(tpl?.credentials || []), ...fileCredentials]) {
+          const dom = (c.domain || '').trim() || targetAnchor;
+          const usr = (c.username || '').trim();
+          const pwd = c.password || '';
+          if (!dom || !usr) continue;
+          const k = `${dom.toLowerCase()}::${usr}::${pwd}`;
+          if (seenCreds.has(k)) continue;
+          seenCreds.add(k);
+          mergedCredentials.push({ domain: dom, username: usr, password: pwd, note: (c.note || '').trim() });
+        }
+        if (mergedCredentials.length > 0) body.credentials = mergedCredentials;
+        if (llmProfileIds.length > 0) body.llm_profile_ids = llmProfileIds;
+
+        const created = await this.artexClient.createTask(node, body);
+        const remoteId = String(created.id ?? '');
+        if (!remoteId) throw new Error('节点未返回有效任务 ID');
+
+        let writtenScopes = 0;
+        if (parsed.scopes.length > 0) {
+          await runWithConcurrency(parsed.scopes, 5, async (sc) => {
+            try {
+              await this.artexClient.addTaskScope(node, remoteId, sc.kind, sc.value, `Parsed from ${src.fileName}`);
+              writtenScopes++;
+            } catch {
+              // ignore non-fatal scope duplicates
+            }
+          });
+        }
+
+        if (src.stackId) {
+          this.db.markAmmoStackDispatched(src.stackId, taskName, node.name);
+        }
+
+        this.db.addDispatchRecord({
+          job_id: src.stackId ? `stack:${src.stackId}` : `att:${src.attachmentId}`,
+          node_id: node.id,
+          node_name: node.name,
+          target: src.fileName,
+          remote_task_id: remoteId,
+          status: 'success',
+          error: '',
+          group_label: taskName,
+          template_name: tpl?.name || '',
+        });
+        this.db.addLog({
+          level: 'info',
+          category: 'dispatch',
+          node_id: node.id,
+          node_name: node.name,
+          title: `栈顶派发成功：${taskName} → ${node.name}`,
+          detail: `task_id=${remoteId} file=${src.fileName} scopes=${writtenScopes}`,
+        });
+
+        dispatched.push({
+          node_id: node.id,
+          node_name: node.name,
+          remote_task_id: remoteId,
+          task_name: taskName,
+          file_name: src.fileName,
+          stack_item_id: src.stackId,
+          scopes_count: writtenScopes,
+        });
+        touchedNodeIds.push(node.id);
+      } finally {
+        this.inFlightFileNodes.delete(node.id);
+      }
+    }
+
+    if (touchedNodeIds.length > 0) {
+      void this.syncClusterQuiet(touchedNodeIds);
+    }
+
+    return {
+      dispatched,
+      next_seq: this.db.getDispatchSeq() + 1,
+      idle_nodes_count: Math.max(0, idleStatuses.length - dispatched.length),
+    };
+  }
+
+  async tickAutoFeeder(): Promise<number> {
+    const cfg = this.db.getAutoFeederConfig();
+    if (!cfg.enabled) return 0;
+    const readyCount = this.db.countReadyAmmoStack();
+    const ts = new Date().toISOString();
+    if (readyCount === 0) {
+      this.db.saveAutoFeederConfig({ last_run_at: ts, last_note: '堆栈暂无待发工作表，等待补充' });
+      return 0;
+    }
+    try {
+      const nodeStatuses = await this.probeNodesIdleStatus({ paused_as_idle: false });
+      const idleNodes = nodeStatuses.filter((s) => s.is_idle && s.running_count === 0);
+      if (idleNodes.length === 0) {
+        this.db.saveAutoFeederConfig({ last_run_at: ts, last_note: '当前所有在线节点均有运行中任务' });
+        return 0;
+      }
+      const fallbackTplId = cfg.template_id || this.db.listTaskTemplates()[0]?.id || undefined;
+      const out = await this.fireStackToIdleNodes({
+        template_id: fallbackTplId,
+        max_count: idleNodes.length,
+      });
+      if (out.dispatched.length > 0) {
+        this.db.saveAutoFeederConfig({
+          last_run_at: ts,
+          last_note: `自动派发 ${out.dispatched.length} 项：${out.dispatched.map((d) => `${d.task_name}→${d.node_name}`).join('，')}`,
+        });
+      }
+      return out.dispatched.length;
+    } catch (err) {
+      this.db.saveAutoFeederConfig({
+        last_run_at: ts,
+        last_note: err instanceof Error ? err.message : String(err),
+      });
+      return 0;
     }
   }
 }

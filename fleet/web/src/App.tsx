@@ -90,8 +90,8 @@ function parseHashTab(): NavTab {
   return VALID_TABS.includes(raw) ? raw : 'sessions';
 }
 
-const SIMPLE_CORE_TABS: NavTab[] = ['sessions', 'recon', 'reports', 'llm'];
-const SIMPLE_MORE_TABS: NavTab[] = ['dashboard', 'connect', 'templates', 'dispatch', 'nodes', 'deploy', 'cluster', 'command', 'ops', 'logs'];
+const SIMPLE_CORE_TABS: NavTab[] = ['sessions', 'dispatch', 'recon', 'reports', 'llm'];
+const SIMPLE_MORE_TABS: NavTab[] = ['dashboard', 'connect', 'templates', 'nodes', 'deploy', 'cluster', 'command', 'ops', 'logs'];
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<NavTab>(() => parseHashTab());
@@ -478,8 +478,8 @@ export const App: React.FC = () => {
     llm: { id: 'llm', label: isSimpleMode ? '节点与模型' : 'LLM 模型中心', icon: Cpu, badge: templates.length || undefined },
     ops: { id: 'ops', label: '运维与备份', icon: Wrench },
     templates: { id: 'templates', label: '任务模板库', icon: FileText, badge: taskTemplates.length || undefined },
-    recon: { id: 'recon', label: '资产档案', icon: Archive },
-    dispatch: { id: 'dispatch', label: isSimpleMode ? '一键开火' : '任务分发', icon: Send },
+    recon: { id: 'recon', label: isSimpleMode ? '弹药与资产库' : '资产测绘工坊', icon: Archive },
+    dispatch: { id: 'dispatch', label: isSimpleMode ? '新建开火任务' : '任务分发', icon: Send },
     sessions: { id: 'sessions', label: isSimpleMode ? '作战指挥台' : 'Agent 会话', icon: MessageSquare },
     reports: { id: 'reports', label: '报告中心', icon: FileSpreadsheet },
     command: { id: 'command', label: '审批与监控', icon: ShieldCheck, badge: pendingCount },
@@ -729,6 +729,16 @@ export const App: React.FC = () => {
           <div className="flex items-center gap-2 text-xs shrink-0">
             <button
               type="button"
+              onClick={() => navigateTab('dispatch')}
+              title="新建并派发任务"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs ${BTN_PRIMARY}`}
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>新建任务</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setCmdOpen(true)}
               title="快速跳转 (Ctrl+K)"
               className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-subtle border border-line text-ink-muted hover:text-ink hover:border-line-strong transition-colors"
@@ -911,7 +921,13 @@ export const App: React.FC = () => {
             />
           )}
 
-          {tab === 'recon' && <ReconForgePage notify={notify} />}
+          {tab === 'recon' && (
+            <ReconForgePage
+              llmTemplates={templates}
+              onNavigate={navigateTab}
+              notify={notify}
+            />
+          )}
 
           {tab === 'dispatch' && (
             <DispatchPage
@@ -937,6 +953,7 @@ export const App: React.FC = () => {
               focusTarget={sessionFocus}
               onClearFocusTarget={() => setSessionFocus(null)}
               onEnterNodePanel={(node, nextPath) => void handleEnterNodePanel(node, nextPath)}
+              onQuickCreateTask={() => navigateTab('dispatch')}
               notify={notify}
             />
           )}

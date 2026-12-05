@@ -1,57 +1,30 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle,
-  ArrowRight,
+  BookmarkPlus,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Clock,
-  Cpu,
-  Archive,
-  Download,
   FileSpreadsheet,
-  KeyRound,
+  Layers,
   Loader2,
   MessageSquare,
   Paperclip,
-  Play,
-  Plus,
   RefreshCw,
-  RotateCcw,
-  Shield,
+  Send,
+  Settings,
   SlidersHorizontal,
-  Sparkles,
-  Target,
-  Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import { apiFetch, apiUploadRawFile, openJobStream, withTokenQuery } from '../api';
-import { formatBytes, validateGoalGate } from '../taskTemplates';
-import { ConfirmModal } from './ConfirmModal';
-import { StatusBadge } from './StatusBadge';
-import {
-  draftToTemplatePayload,
-  emptyTemplateDraft,
-  SCOPE_MODE_OPTIONS,
-  TaskTemplateEditor,
-  templateToDraft,
-  type TaskTemplateDraft,
-} from './TaskTemplateEditor';
-import { BTN_ACCENT, BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from './ui';
+import { apiFetch, apiUploadRawFile } from '../api';
+import { Modal } from './Modal';
+import { BTN_ACCENT, BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS, TEXTAREA_CLS } from './ui';
 import type {
-  AssetPoolSummary,
-  AttachmentScopeParseResult,
+  AmmoStackItem,
+  AutoFeederConfig,
   ClusterTaskCategoryItem,
-  DispatchRecord,
-  FileBatchDedupSummary,
-  FileDispatchBatchRecord,
-  JobRecord,
   LLMTemplatePublic,
   NavTab,
   NodeIdleStatus,
   NodePublic,
-  ScopeKindMode,
   TaskTemplateRecord,
   TemplateAttachmentRecord,
 } from '../types';
@@ -71,63 +44,23 @@ interface SimpleDispatchPanelProps {
   notify: (type: 'success' | 'error', msg: string) => void;
 }
 
-interface StagedFileItem {
-  attachment: TemplateAttachmentRecord;
-  inspect?: AttachmentScopeParseResult;
+interface DispatchedItemResult {
+  node_id: string;
+  node_name: string;
+  remote_task_id: string;
+  task_name: string;
+  file_name: string;
+  stack_item_id?: string;
+  scopes_count: number;
 }
 
-interface LastDispatchItem {
-  key: string;
-  label: string;
-  nodeId: string;
-  nodeName: string;
-  taskId?: string;
-  status: 'dispatched' | 'pending' | 'failed';
-  error?: string;
-}
-
-interface LastDispatchSummary {
-  at: string;
-  summary: string;
-  items: LastDispatchItem[];
-}
-
-const DEFAULT_SIMPLE_DESCRIPTION =
-  '对上传的授权资产清单或指定目标开展全面安全评估，重点核查配置暴露、身份认证与常见 Web/API 漏洞，并将可复现的验证证据归档。';
-
-const DEFAULT_SIMPLE_GOAL =
-  '对附件清单 {file_path} 中的授权目标开展全面安全测试：梳理开放端点、鉴权机制与高危漏洞，输出可复现的请求/响应验证证据与修复建议。';
-
-function extractFirstTargetFromText(text: string): string {
-  const urlMatch = /\bhttps?:\/\/[^\s"'<>()[\]，；。！？]+/i.exec(text);
-  if (urlMatch) return urlMatch[0];
-  const cidrMatch = /\b\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}\b/.exec(text);
-  if (cidrMatch) return cidrMatch[0];
-  const ipMatch = /\b\d{1,3}(?:\.\d{1,3}){3}\b/.exec(text);
-  if (ipMatch) return ipMatch[0];
-  const domainMatch = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,15}\b/i.exec(text);
-  if (domainMatch) return domainMatch[0];
-  return '';
-}
-
-function createInitialSimpleDraft(): TaskTemplateDraft {
-  return {
-    ...emptyTemplateDraft(),
-    name_template: '{filename}',
-    description: DEFAULT_SIMPLE_DESCRIPTION,
-    goal: DEFAULT_SIMPLE_GOAL,
-    llm_rotate: true,
-    coverage_enabled: true,
-  };
+function stripExt(fileName: string): string {
+  return (fileName || '').replace(/\.[^.]+$/, '') || fileName;
 }
 
 export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
   nodes,
   taskTemplates,
-  llmTemplates = [],
-  clusterCategories = [],
-  onRefreshCategories,
-  loadingCategories = false,
   preselectedTemplateId,
   onClearPreselectedTemplate,
   onNavigate,
@@ -135,505 +68,201 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
   onRefresh,
   notify,
 }) => {
-  const readyNodes = useMemo(
-    () =>
-      nodes.filter(
-        (n) => n.status === 'running' || n.artex_initialized || n.has_artex_password || n.has_artex_jwt,
-      ),
-    [nodes],
-  );
-
-  const defaultLlmId = useMemo(
-    () => llmTemplates.find((l) => l.is_default)?.id || llmTemplates[0]?.id || '',
-    [llmTemplates],
-  );
-
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
-  const [selectedTemplateName, setSelectedTemplateName] = useState('');
-  const [draft, setDraft] = useState<TaskTemplateDraft>(() => createInitialSimpleDraft());
-  const userTouchedLlmRef = useRef(false);
+  const [taskName, setTaskName] = useState('');
+  const [nameManuallyEdited, setNameManuallyEdited] = useState(false);
+  const [category, setCategory] = useState('');
+  const [description, setDescription] = useState(
+    '基于挂载的工作表附件开展安全评估与资产核查，输出结构化复现记录与总结。',
+  );
+  const [goal, setGoal] = useState(
+    '对附件清单 {file_path} 中的目标执行全面安全评估，梳理开放端点与验证证据并生成汇总报告。',
+  );
 
-  // Ammo-depot queue controls (sane defaults on, advanced controls collapsed)
-  const [dedupTargets, setDedupTargets] = useState(true);
-  const [pausedAsIdle, setPausedAsIdle] = useState(false);
-  const [parseScopeFromFile, setParseScopeFromFile] = useState(true);
-  const [extractCredsFromFile, setExtractCredsFromFile] = useState(true);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const queueCap = 10;
-
-  const [stagedFiles, setStagedFiles] = useState<StagedFileItem[]>([]);
-  const [directTarget, setDirectTarget] = useState('');
-  const [uploading, setUploading] = useState(false);
-  const [dragging, setDragging] = useState(false);
+  // Stack & Attachment mounting state
+  const [stackItems, setStackItems] = useState<AmmoStackItem[]>([]);
+  const [stackCapacity, setStackCapacity] = useState(10);
+  const [selectedStackId, setSelectedStackId] = useState('');
+  const [localAttachment, setLocalAttachment] = useState<TemplateAttachmentRecord | null>(null);
+  const [uploadingLocal, setUploadingLocal] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const appendInputRef = useRef<HTMLInputElement>(null);
-  const [appendTargetBatchId, setAppendTargetBatchId] = useState('');
+  // Monotonic S1, S2... sequence state
+  const [nextSeq, setNextSeq] = useState(1);
+  const [seqModalOpen, setSeqModalOpen] = useState(false);
+  const [seqEditValue, setSeqEditValue] = useState('1');
 
+  // Idle nodes & Auto-feeder state
   const [nodeStatuses, setNodeStatuses] = useState<NodeIdleStatus[]>([]);
   const [probingIdle, setProbingIdle] = useState(false);
+  const [targetNodeId, setTargetNodeId] = useState('');
+  const [fillAllIdle, setFillAllIdle] = useState(false);
+  const [autoFeeder, setAutoFeeder] = useState<AutoFeederConfig>({
+    enabled: false,
+    template_id: '',
+    interval_sec: 30,
+    last_run_at: '',
+    last_note: '',
+  });
+
+  // Save-as-template modal
+  const [saveTplModalOpen, setSaveTplModalOpen] = useState(false);
+  const [newTplName, setNewTplName] = useState('');
+  const [savingTpl, setSavingTpl] = useState(false);
+
   const [submitting, setSubmitting] = useState(false);
-  const [lastDispatchResult, setLastDispatchResult] = useState<LastDispatchSummary | null>(null);
-  const jobStreamCleanupRef = useRef<(() => void) | null>(null);
+  const [lastResults, setLastResults] = useState<DispatchedItemResult[]>([]);
 
-  useEffect(() => () => {
-    jobStreamCleanupRef.current?.();
-  }, []);
-
-  const [batches, setBatches] = useState<FileDispatchBatchRecord[]>([]);
-  const [poolSummary, setPoolSummary] = useState<AssetPoolSummary | null>(null);
-  const [busyBatchId, setBusyBatchId] = useState('');
-  const [clearPoolConfirmOpen, setClearPoolConfirmOpen] = useState(false);
-  const [clearingPool, setClearingPool] = useState(false);
-
-  const existingCategories = useMemo(() => {
-    const s = new Set<string>();
-    for (const t of taskTemplates) {
-      if (t.category.trim()) s.add(t.category.trim());
-    }
-    return Array.from(s).sort();
-  }, [taskTemplates]);
-
-  // Auto-select synced default LLM unless operator already chose explicitly
-  useEffect(() => {
-    if (userTouchedLlmRef.current || selectedTemplateId) return;
-    if (defaultLlmId && draft.llm_template_ids.length === 0) {
-      setDraft((prev) =>
-        prev.llm_template_ids.length === 0 ? { ...prev, llm_template_ids: [defaultLlmId] } : prev,
-      );
-    }
-  }, [defaultLlmId, selectedTemplateId, draft.llm_template_ids.length]);
-
-  const applySavedTemplate = useCallback(
-    (tplId: string) => {
-      setSelectedTemplateId(tplId);
-      if (!tplId) {
-        setSelectedTemplateName('');
-        setDraft((prev) => ({
-          ...createInitialSimpleDraft(),
-          llm_template_ids:
-            !userTouchedLlmRef.current && defaultLlmId ? [defaultLlmId] : prev.llm_template_ids,
-        }));
+  const applyTemplate = useCallback(
+    (tpl: TaskTemplateRecord | undefined) => {
+      if (!tpl) {
+        setSelectedTemplateId('');
         return;
       }
-      const tpl = taskTemplates.find((t) => t.id === tplId);
-      if (!tpl) return;
-      const nextDraft = templateToDraft(tpl);
-      if (!nextDraft.name_template || nextDraft.name_template === '{target}') {
-        nextDraft.name_template = '{filename}';
-      }
-      if (nextDraft.llm_template_ids.length === 0 && defaultLlmId && !userTouchedLlmRef.current) {
-        nextDraft.llm_template_ids = [defaultLlmId];
-      }
-      setSelectedTemplateName(tpl.name);
-      setDraft(nextDraft);
-    },
-    [taskTemplates, defaultLlmId],
-  );
-
-  const loadQueueAndPool = useCallback(async () => {
-    try {
-      const [batchRes, poolRes] = await Promise.all([
-        apiFetch<{ batches: FileDispatchBatchRecord[] }>('/api/dispatch/file-batches?limit=20'),
-        apiFetch<AssetPoolSummary>('/api/dispatch/asset-pool?limit=30'),
-      ]);
-      setBatches(batchRes.batches || []);
-      setPoolSummary(poolRes);
-    } catch {
-      // ignore background poll errors
-    }
-  }, []);
-
-  const probeIdleNodes = useCallback(
-    async (usePausedAsIdle = pausedAsIdle) => {
-      if (readyNodes.length === 0) {
-        setNodeStatuses([]);
-        return;
-      }
-      setProbingIdle(true);
-      try {
-        const res = await apiFetch<{ nodes: NodeIdleStatus[] }>(
-          `/api/dispatch/idle-nodes?paused_as_idle=${usePausedAsIdle ? '1' : '0'}`,
-        );
-        setNodeStatuses(res.nodes || []);
-      } catch (err) {
-        notify('error', err instanceof Error ? err.message : String(err));
-      } finally {
-        setProbingIdle(false);
-      }
-    },
-    [readyNodes.length, pausedAsIdle, notify],
-  );
-
-  useEffect(() => {
-    void loadQueueAndPool();
-  }, [loadQueueAndPool]);
-
-  useEffect(() => {
-    if (!preselectedTemplateId) return;
-    applySavedTemplate(preselectedTemplateId);
-    onClearPreselectedTemplate?.();
-  }, [preselectedTemplateId, applySavedTemplate, onClearPreselectedTemplate]);
-
-  useEffect(() => {
-    void probeIdleNodes(pausedAsIdle);
-  }, [probeIdleNodes, pausedAsIdle]);
-
-  const hasActiveBatches = batches.some((b) => b.status === 'active');
-  useEffect(() => {
-    if (!hasActiveBatches) return;
-    const t = window.setInterval(() => {
-      void loadQueueAndPool();
-    }, 5000);
-    return () => window.clearInterval(t);
-  }, [hasActiveBatches, loadQueueAndPool]);
-
-  const inspectUploaded = useCallback(
-    async (ids: string[], scopeMode: ScopeKindMode, checkDedup: boolean) => {
-      if (ids.length === 0) return {};
-      try {
-        const res = await apiFetch<{ results: Record<string, AttachmentScopeParseResult> }>(
-          '/api/dispatch/attachments/inspect',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              attachment_ids: ids,
-              scope_mode: scopeMode,
-              check_dedup: checkDedup,
-            }),
-          },
-        );
-        return res.results || {};
-      } catch {
-        return {};
-      }
+      setSelectedTemplateId(tpl.id);
+      setDescription(tpl.description || '');
+      setGoal(tpl.goal || '');
+      setCategory(tpl.category || '');
+      // Re-mount top ready bullet from stack if local file wasn't explicitly locked
+      setLocalAttachment(null);
+      setNameManuallyEdited(false);
     },
     [],
   );
 
-  const handleUploadFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
-    setUploading(true);
-    try {
-      const uploadedAtts: TemplateAttachmentRecord[] = [];
-      for (const f of Array.from(fileList)) {
-        const res = await apiUploadRawFile<{ attachment: TemplateAttachmentRecord }>(
-          '/api/attachments/upload',
-          f,
-        );
-        uploadedAtts.push(res.attachment);
-      }
-      const inspectMap = await inspectUploaded(
-        uploadedAtts.map((a) => a.id),
-        draft.scope_mode,
-        dedupTargets,
-      );
-      setStagedFiles((prev) => [
-        ...prev,
-        ...uploadedAtts.map((att) => ({ attachment: att, inspect: inspectMap[att.id] })),
-      ]);
-      const credsTotal = uploadedAtts.reduce(
-        (acc, a) => acc + (inspectMap[a.id]?.extracted_credentials_count ?? 0),
-        0,
-      );
-      notify(
-        'success',
-        `已装填 ${uploadedAtts.length} 份子弹${credsTotal > 0 ? `（含自动识别凭据 ${credsTotal} 组）` : ''}`,
-      );
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
-  };
-
-  const handleAppendUpload = async (fileList: FileList | null) => {
-    const batchId = appendTargetBatchId;
-    if (!batchId || !fileList || fileList.length === 0) return;
-    setBusyBatchId(batchId);
-    try {
-      const uploadedIds: string[] = [];
-      for (const f of Array.from(fileList)) {
-        const res = await apiUploadRawFile<{ attachment: TemplateAttachmentRecord }>(
-          '/api/attachments/upload',
-          f,
-        );
-        uploadedIds.push(res.attachment.id);
-      }
-      const res = await apiFetch<{
-        dispatched_now: number;
-        skipped_pending: number;
-        dedup_summary?: FileBatchDedupSummary;
-      }>(`/api/dispatch/file-batches/${encodeURIComponent(batchId)}/append`, {
-        method: 'POST',
-        body: JSON.stringify({
-          attachment_ids: uploadedIds,
-          dedup_targets: dedupTargets,
-          max_pending_queue: queueCap,
-          dispatch_immediately: true,
-        }),
-      });
-      await Promise.all([loadQueueAndPool(), onRefresh()]);
-      const dupMsg =
-        res.dedup_summary && res.dedup_summary.skipped_targets > 0
-          ? `（已去重 ${res.dedup_summary.skipped_targets} 条重复目标）`
-          : '';
-      notify(
-        'success',
-        `已追加弹夹：立即派发 ${res.dispatched_now} 份，队列待发 ${res.skipped_pending} 份${dupMsg}`,
-      );
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyBatchId('');
-      setAppendTargetBatchId('');
-      if (appendInputRef.current) appendInputRef.current.value = '';
-    }
-  };
-
-  const handleToggleDedup = async (nextVal: boolean) => {
-    setDedupTargets(nextVal);
-    if (stagedFiles.length === 0) return;
-    const inspectMap = await inspectUploaded(
-      stagedFiles.map((s) => s.attachment.id),
-      draft.scope_mode,
-      nextVal,
-    );
-    setStagedFiles((prev) =>
-      prev.map((item) => ({
-        ...item,
-        inspect: inspectMap[item.attachment.id] ?? item.inspect,
-      })),
-    );
-  };
-
-  const handleRemoveStaged = async (id: string) => {
-    setStagedFiles((prev) => prev.filter((s) => s.attachment.id !== id));
-    try {
-      await apiFetch(`/api/attachments/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    } catch {
-      // ignore cleanup error
-    }
-  };
-
-  const idleNodes = useMemo(() => nodeStatuses.filter((n) => n.is_idle), [nodeStatuses]);
-  const pausedOnlyNodes = useMemo(
-    () =>
-      nodeStatuses.filter(
-        (n) => n.reachable && !n.is_idle && n.running_count === 0 && n.queued_count === 0 && n.paused_count > 0,
+  const loadDispatchContext = useCallback(async () => {
+    setProbingIdle(true);
+    const [stkRes, seqRes, idleRes, feederRes] = await Promise.allSettled([
+      apiFetch<{ items: AmmoStackItem[]; ready_count: number; capacity: number; top_item: AmmoStackItem | null }>(
+        '/api/recon/stack?status=ready',
       ),
+      apiFetch<{ current: number; next: number; prefix: string }>('/api/dispatch/next-seq'),
+      apiFetch<{ nodes: NodeIdleStatus[] }>('/api/dispatch/idle-status', {
+        method: 'POST',
+        body: JSON.stringify({ paused_as_idle: false }),
+      }),
+      apiFetch<{ config: AutoFeederConfig }>('/api/dispatch/auto-feeder'),
+    ]);
+
+    if (stkRes.status === 'fulfilled') {
+      const items = stkRes.value.items || [];
+      setStackItems(items);
+      setStackCapacity(stkRes.value.capacity || 10);
+      setSelectedStackId((cur) => {
+        if (cur && items.some((x) => x.id === cur)) return cur;
+        return items[0]?.id || '';
+      });
+    }
+
+    if (seqRes.status === 'fulfilled') {
+      setNextSeq(seqRes.value.next || 1);
+    }
+
+    if (idleRes.status === 'fulfilled') {
+      setNodeStatuses(idleRes.value.nodes || []);
+    }
+
+    if (feederRes.status === 'fulfilled') {
+      setAutoFeeder(feederRes.value.config);
+    }
+    setProbingIdle(false);
+  }, []);
+
+  useEffect(() => {
+    void loadDispatchContext();
+  }, [loadDispatchContext]);
+
+  // Apply initial or preselected template
+  useEffect(() => {
+    if (preselectedTemplateId) {
+      const hit = taskTemplates.find((t) => t.id === preselectedTemplateId);
+      if (hit) applyTemplate(hit);
+      onClearPreselectedTemplate?.();
+      return;
+    }
+    if (!selectedTemplateId && taskTemplates.length > 0) {
+      applyTemplate(taskTemplates[0]);
+    }
+  }, [preselectedTemplateId, onClearPreselectedTemplate, taskTemplates, selectedTemplateId, applyTemplate]);
+
+  const activeStackItem = useMemo(
+    () => stackItems.find((s) => s.id === selectedStackId) || stackItems[0] || null,
+    [stackItems, selectedStackId],
+  );
+
+  const activeFileName = localAttachment?.original_name || activeStackItem?.file_name || '';
+
+  // Auto-generate S{N}-<filename> whenever nextSeq or activeFileName changes (unless user typed custom text)
+  useEffect(() => {
+    if (nameManuallyEdited) return;
+    if (activeFileName) {
+      setTaskName(`S${nextSeq}-${stripExt(activeFileName)}`);
+    } else {
+      setTaskName(`S${nextSeq}-新建任务`);
+    }
+  }, [nextSeq, activeFileName, nameManuallyEdited]);
+
+  const idleNodes = useMemo(
+    () => nodeStatuses.filter((s) => s.is_idle && s.running_count === 0),
     [nodeStatuses],
   );
-  const fallbackTextTarget = useMemo(
-    () => extractFirstTargetFromText(`${draft.goal}\n${draft.description}`),
-    [draft.goal, draft.description],
-  );
-  const effectiveDirectTarget = directTarget.trim() || fallbackTextTarget;
-  const canDispatch = stagedFiles.length > 0 || (Boolean(effectiveDirectTarget) && idleNodes.length > 0);
-  const goalGatePreview = useMemo(() => {
-    const sampleAnchor =
-      stagedFiles[0]?.inspect?.sample_targets?.[0] || effectiveDirectTarget || '/work/uploads/assets.xlsx';
-    const expanded = draft.goal
-      .replace(/\{file_path\}/g, '/work/uploads/assets.xlsx')
-      .replace(/\{target\}/g, sampleAnchor);
-    return validateGoalGate(expanded);
-  }, [draft.goal, stagedFiles, effectiveDirectTarget]);
 
-  const activeRulesCount = useMemo(
-    () => draft.intercept_rules.filter((r) => r.enabled !== false && r.pattern.trim() !== '').length,
-    [draft.intercept_rules],
-  );
-  const activeCredsCount = useMemo(
-    () => draft.credentials.filter((c) => c.domain.trim() && c.username.trim()).length,
-    [draft.credentials],
-  );
+  const handleUploadLocal = async (file: File | undefined) => {
+    if (!file) return;
+    setUploadingLocal(true);
+    try {
+      const res = await apiUploadRawFile<{ attachment: TemplateAttachmentRecord }>(
+        '/api/attachments/upload',
+        file,
+      );
+      setLocalAttachment(res.attachment);
+      setNameManuallyEdited(false);
+      notify('success', `已挂载本地文件「${res.attachment.original_name}」`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingLocal(false);
+    }
+  };
 
-  const handleOneClickDispatch = async () => {
-    if (!draft.goal.trim()) {
-      notify('error', '请填写任务目标');
+  const handleFire = async () => {
+    if (!localAttachment && !activeStackItem) {
+      notify('error', '当前弹夹堆栈为空且未上传本地文件，请先前往「弹药与资产库」生产或上传 .xlsx');
       return;
     }
-
-    const payloadBase = draftToTemplatePayload(draft);
-    const sourceTaskIds = payloadBase.linked_task_hint
-      .split(/[,\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    if (stagedFiles.length > 0) {
-      setSubmitting(true);
-      try {
-        const res = await apiFetch<{
-          batch: FileDispatchBatchRecord;
-          dispatched_now: number;
-          skipped_pending: number;
-          node_statuses: NodeIdleStatus[];
-          dedup_summary?: FileBatchDedupSummary;
-        }>('/api/dispatch/file-batches', {
-          method: 'POST',
-          body: JSON.stringify({
-            label: `${selectedTemplateName || '弹药库'} (${stagedFiles.length} 份)`,
-            template_id: selectedTemplateId || undefined,
-            template_name: selectedTemplateName || undefined,
-            attachment_ids: stagedFiles.map((s) => s.attachment.id),
-            paused_as_idle: pausedAsIdle,
-            auto_watch: false,
-            dedup_targets: dedupTargets,
-            max_pending_queue: queueCap,
-            dispatch_immediately: true,
-            config: {
-              name_template: payloadBase.name_template || '{filename}',
-              category: payloadBase.category,
-              description_template: payloadBase.description.trim() || DEFAULT_SIMPLE_DESCRIPTION,
-              goal_template: payloadBase.goal,
-              intercept_rules: payloadBase.intercept_rules,
-              credentials: payloadBase.credentials,
-              source_task_ids: sourceTaskIds,
-              template_attachment_ids: payloadBase.attachment_ids,
-              llm_template_ids: payloadBase.llm_template_ids,
-              auto_sync_missing_llm: true,
-              scope_mode: payloadBase.scope_mode,
-              parse_scope_from_file: parseScopeFromFile,
-              extract_credentials_from_file: extractCredsFromFile,
-              timeout_seconds: payloadBase.timeout_seconds,
-              plan_heartbeat_seconds: payloadBase.plan_heartbeat_seconds,
-              target_gate: payloadBase.target_gate,
-              target_gate_mode: payloadBase.target_gate_mode,
-              seed_first_intent: payloadBase.seed_first_intent,
-              llm_rotate: payloadBase.llm_rotate,
-              coverage_enabled: payloadBase.coverage_enabled,
-              node_ids: [],
-              tag_filter: '',
-            },
-          }),
-        });
-        if (res.node_statuses?.length > 0) setNodeStatuses(res.node_statuses);
-        setStagedFiles([]);
-        const dupNote =
-          res.dedup_summary && res.dedup_summary.skipped_targets > 0
-            ? `，已自动去重 ${res.dedup_summary.skipped_targets} 条重复目标`
-            : '';
-        const summaryMsg = `已向空闲节点下发 ${res.dispatched_now} 份${
-          res.skipped_pending > 0 ? `，剩余 ${res.skipped_pending} 份已进入等待弹夹` : ''
-        }${dupNote}${res.batch.counts.failed ? `，失败 ${res.batch.counts.failed} 份` : ''}`;
-        setLastDispatchResult({
-          at: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-          summary: summaryMsg,
-          items: (res.batch.items || []).map((it) => ({
-            key: it.id,
-            label: it.file_name,
-            nodeId: it.assigned_node_id,
-            nodeName: it.assigned_node_name,
-            taskId: it.remote_task_id || undefined,
-            status: it.status === 'dispatched' ? 'dispatched' : it.status === 'failed' ? 'failed' : 'pending',
-            error: it.error || undefined,
-          })),
-        });
-        await Promise.all([loadQueueAndPool(), onRefresh()]);
-        notify(
-          res.batch.counts.failed ? 'error' : 'success',
-          `${summaryMsg}${res.batch.counts.failed ? '，请查看下方队列' : ''}`,
-        );
-      } catch (err) {
-        notify('error', err instanceof Error ? err.message : String(err));
-      } finally {
-        setSubmitting(false);
-      }
-      return;
-    }
-
-    // Text-only quick dispatch to 1 idle node
     if (idleNodes.length === 0) {
-      notify('error', '当前无空闲 ARTEX 节点，可先上传 .xlsx 清单加入弹药库等待队列');
-      return;
-    }
-    const target = effectiveDirectTarget;
-    if (!target) {
-      notify('error', '请先拖入 .xlsx/.csv 目标表格，或在输入框填入目标 URL / 域名 / IP');
+      notify('error', '当前没有空闲（无运行中任务）的在线子 ARTEX 节点');
       return;
     }
     setSubmitting(true);
     try {
-      const targetNode = idleNodes[0];
-      const dispatchRes = await apiFetch<{ job: JobRecord }>('/api/jobs/dispatch', {
+      const maxCount = !localAttachment && fillAllIdle ? Math.min(idleNodes.length, stackItems.length) : 1;
+      const res = await apiFetch<{
+        dispatched: DispatchedItemResult[];
+        next_seq: number;
+      }>('/api/dispatch/fire-stack', {
         method: 'POST',
         body: JSON.stringify({
-          targets_text: target,
-          node_ids: [targetNode.node_id],
-          strategy: 'least_busy',
-          name_template: payloadBase.name_template === '{filename}' ? '{target}' : payloadBase.name_template,
-          category: payloadBase.category,
-          description_template: payloadBase.description.trim() || `对 ${target} 开展授权安全评估`,
-          goal_template: payloadBase.goal.replace(/\{file_path\}/g, target).trim(),
-          intercept_rules: payloadBase.intercept_rules,
-          credentials: payloadBase.credentials,
-          source_task_ids: sourceTaskIds,
-          template_attachment_ids: payloadBase.attachment_ids,
-          scope_mode: payloadBase.scope_mode,
-          llm_template_ids: payloadBase.llm_template_ids.length > 0 ? payloadBase.llm_template_ids : undefined,
-          auto_sync_missing_llm: true,
-          timeout_seconds: payloadBase.timeout_seconds,
-          plan_heartbeat_seconds: payloadBase.plan_heartbeat_seconds,
-          target_gate: payloadBase.target_gate,
-          target_gate_mode: payloadBase.target_gate_mode,
-          seed_first_intent: payloadBase.seed_first_intent,
-          llm_rotate: payloadBase.llm_rotate,
-          coverage_enabled: payloadBase.coverage_enabled,
+          attachment_id: localAttachment?.id || undefined,
+          stack_item_id: !localAttachment && maxCount === 1 ? activeStackItem?.id : undefined,
+          template_id: selectedTemplateId || undefined,
+          name: maxCount === 1 ? taskName.trim() : undefined,
+          description: description.trim(),
+          goal: goal.trim(),
+          category: category.trim() || undefined,
+          node_ids: targetNodeId ? [targetNodeId] : undefined,
+          max_count: maxCount,
         }),
       });
-      setDirectTarget('');
-      setLastDispatchResult({
-        at: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-        summary: `正在向空闲节点「${targetNode.node_name}」开火目标：${target}`,
-        items: [
-          {
-            key: dispatchRes.job.id,
-            label: target,
-            nodeId: targetNode.node_id,
-            nodeName: targetNode.node_name,
-            status: 'pending',
-          },
-        ],
-      });
-      jobStreamCleanupRef.current?.();
-      jobStreamCleanupRef.current = openJobStream(dispatchRes.job.id, (ev) => {
-        if ((ev.type === 'snapshot' || ev.type === 'job') && ev.job.status !== 'running') {
-          jobStreamCleanupRef.current?.();
-          jobStreamCleanupRef.current = null;
-          void (async () => {
-            try {
-              const hist = await apiFetch<{ records: DispatchRecord[] }>('/api/dispatch/history?limit=15');
-              const rec = (hist.records || []).find((r) => r.job_id === dispatchRes.job.id);
-              if (rec) {
-                setLastDispatchResult({
-                  at: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-                  summary:
-                    rec.status === 'success'
-                      ? `已向「${rec.node_name}」下发任务 #${rec.remote_task_id}`
-                      : `节点「${rec.node_name}」开火失败`,
-                  items: [
-                    {
-                      key: rec.id,
-                      label: rec.target || target,
-                      nodeId: rec.node_id,
-                      nodeName: rec.node_name,
-                      taskId: rec.remote_task_id || undefined,
-                      status: rec.status === 'success' ? 'dispatched' : 'failed',
-                      error: rec.error || undefined,
-                    },
-                  ],
-                });
-              }
-            } catch {
-              // ignore feedback lookup failure
-            }
-            await Promise.all([probeIdleNodes(pausedAsIdle), onRefresh()]);
-          })();
-        }
-      });
-      await Promise.all([probeIdleNodes(pausedAsIdle), onRefresh()]);
-      notify('success', `已向空闲节点「${targetNode.node_name}」下发任务：${target}`);
+      setLastResults(res.dispatched || []);
+      setNextSeq(res.next_seq || nextSeq + 1);
+      setLocalAttachment(null);
+      setNameManuallyEdited(false);
+      notify(
+        'success',
+        `已向空闲节点下发 ${res.dispatched.length} 个任务：${res.dispatched.map((d) => `${d.task_name} → ${d.node_name}`).join('，')}`,
+      );
+      await Promise.all([loadDispatchContext(), onRefresh()]);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -641,967 +270,523 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
     }
   };
 
-  const handleDispatchBatchNow = async (batchId: string) => {
-    setBusyBatchId(batchId);
+  const handleToggleAutoFeeder = async (enabled: boolean, tplOverride?: string) => {
     try {
-      const res = await apiFetch<{
-        dispatched_now: number;
-        skipped_pending: number;
-        node_statuses: NodeIdleStatus[];
-      }>(`/api/dispatch/file-batches/${encodeURIComponent(batchId)}/dispatch-now`, {
-        method: 'POST',
-        body: '{}',
+      const tplId = tplOverride !== undefined ? tplOverride : autoFeeder.template_id || selectedTemplateId;
+      const res = await apiFetch<{ config: AutoFeederConfig }>('/api/dispatch/auto-feeder', {
+        method: 'PUT',
+        body: JSON.stringify({
+          enabled,
+          template_id: tplId,
+        }),
       });
-      if (res.node_statuses?.length > 0) setNodeStatuses(res.node_statuses);
-      await Promise.all([loadQueueAndPool(), onRefresh()]);
-      notify(
-        'success',
-        res.dispatched_now > 0
-          ? `已向空闲节点续发 ${res.dispatched_now} 份，弹夹剩余 ${res.skipped_pending} 份`
-          : `当前无空闲 ARTEX 节点，剩余 ${res.skipped_pending} 份等待中`,
-      );
+      setAutoFeeder(res.config);
+      notify('success', enabled ? '已开启空闲机器自动取栈顶工作表派发' : '已暂停自动派发守护');
+      await loadDispatchContext();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyBatchId('');
     }
   };
 
-  const handleDeleteBatch = async (batchId: string) => {
-    setBusyBatchId(batchId);
+  const handleResetSeq = async () => {
+    const parsed = Math.max(1, Math.floor(Number(seqEditValue) || 1));
     try {
-      await apiFetch(`/api/dispatch/file-batches/${encodeURIComponent(batchId)}`, { method: 'DELETE' });
-      await loadQueueAndPool();
+      const res = await apiFetch<{ next: number }>('/api/dispatch/seq', {
+        method: 'PUT',
+        body: JSON.stringify({ next_seq: parsed }),
+      });
+      setNextSeq(res.next);
+      setNameManuallyEdited(false);
+      setSeqModalOpen(false);
+      notify('success', `下一发任务编号已校准为 S${res.next}`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyBatchId('');
     }
   };
 
-  const handleClearAssetPool = async () => {
-    setClearingPool(true);
+  const handleSaveAsTemplate = async () => {
+    if (!newTplName.trim() || !goal.trim()) {
+      notify('error', '请填写模板名称与目标');
+      return;
+    }
+    setSavingTpl(true);
     try {
-      const res = await apiFetch<{ deleted: number }>('/api/dispatch/asset-pool', { method: 'DELETE' });
-      setClearPoolConfirmOpen(false);
-      await loadQueueAndPool();
-      if (stagedFiles.length > 0) {
-        const inspectMap = await inspectUploaded(
-          stagedFiles.map((s) => s.attachment.id),
-          draft.scope_mode,
-          dedupTargets,
-        );
-        setStagedFiles((prev) =>
-          prev.map((item) => ({ ...item, inspect: inspectMap[item.attachment.id] ?? item.inspect })),
-        );
-      }
-      notify('success', `已清空 ${res.deleted} 条历史去重目标记录`);
+      const res = await apiFetch<{ template: TaskTemplateRecord }>('/api/task-templates', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newTplName.trim(),
+          category: category.trim(),
+          description: description.trim(),
+          goal: goal.trim(),
+        }),
+      });
+      notify('success', `已另存为任务模板「${res.template.name}」`);
+      setSaveTplModalOpen(false);
+      setNewTplName('');
+      await onRefresh();
+      setSelectedTemplateId(res.template.id);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
-      setClearingPool(false);
+      setSavingTpl(false);
     }
   };
-
-  const pendingQueueFiles = poolSummary?.pending_queue_files ?? 0;
 
   return (
-    <div className="space-y-5">
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        accept=".xlsx,.xlsm,.xls,.csv,.tsv,.txt,.md,*"
-        className="hidden"
-        onChange={(e) => void handleUploadFiles(e.target.files)}
-      />
-      <input
-        ref={appendInputRef}
-        type="file"
-        multiple
-        accept=".xlsx,.xlsm,.xls,.csv,.tsv,.txt,.md,*"
-        className="hidden"
-        onChange={(e) => void handleAppendUpload(e.target.files)}
-      />
+    <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start text-xs">
+      {/* Left Main Card: Native ARTEX Screenshot-2 Clean Task Creation Form */}
+      <div className="xl:col-span-8 bg-surface border border-line rounded-xl p-5 space-y-4">
+        <div className="border-b border-line pb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-semibold text-ink">新建开火任务</h3>
+            <p className="text-[11px] text-ink-muted mt-0.5">
+              选择任务模板后默认自动从弹夹栈顶挂载工作表，按 S1、S2 单调自增命名并仅派发给无运行中任务的空闲机器。
+            </p>
+          </div>
+          <span className="px-2.5 py-1 rounded-full bg-brand-soft border border-brand/30 text-brand-fg font-mono font-semibold">
+            当前序列 S{nextSeq} · 栈余 {stackItems.length}/{stackCapacity}
+          </span>
+        </div>
 
-      {/* Primary Ammo-Depot Dispatch Composer */}
-      <div className="bg-surface border border-line rounded-xl p-5 space-y-4">
-        {/* Top Row: Idle Node Breakdown & Quick Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-line text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={`px-2.5 py-1 rounded-full border font-medium ${
-                idleNodes.length > 0
-                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
-                  : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30'
-              }`}
-            >
-              仅派发空闲节点：{idleNodes.length} / {readyNodes.length} 空闲
-            </span>
-
-            {nodeStatuses.map((n) => {
-              const isPausedOnly = n.reachable && !n.is_idle && n.running_count === 0 && n.queued_count === 0 && n.paused_count > 0;
-              const dotCls = n.is_idle
-                ? 'bg-emerald-500'
-                : !n.reachable
-                  ? 'bg-rose-500'
-                  : isPausedOnly
-                    ? 'bg-amber-500'
-                    : 'bg-sky-500';
-              const statusText = n.is_idle
-                ? '空闲'
-                : !n.reachable
-                  ? '离线'
-                  : isPausedOnly
-                    ? `暂停中(${n.paused_count})`
-                    : `运行中(${n.running_count + n.queued_count})`;
-              return (
-                <span
-                  key={n.node_id}
-                  title={n.reason || n.error || statusText}
-                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-subtle border border-line text-[11px] text-ink-secondary"
+        {/* 1. 任务模板 + 管理模板 / 另存为模板 */}
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="font-medium text-ink">任务模板</label>
+            <div className="flex items-center gap-3 text-[11px]">
+              {onNavigate && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('templates')}
+                  className="inline-flex items-center gap-1 text-ink-secondary hover:text-ink"
                 >
-                  <span className={`w-1.5 h-1.5 rounded-full ${dotCls}`} />
-                  <span className="font-medium text-ink">{n.node_name}</span>
-                  <span className="text-ink-muted">{statusText}</span>
+                  <SlidersHorizontal className="w-3.5 h-3.5" /> 管理模板
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setNewTplName('');
+                  setSaveTplModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1 text-ink-secondary hover:text-ink"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" /> 另存为模板
+              </button>
+            </div>
+          </div>
+
+          <select
+            value={selectedTemplateId}
+            onChange={(e) => {
+              const id = e.target.value;
+              if (!id) {
+                setSelectedTemplateId('');
+                return;
+              }
+              applyTemplate(taskTemplates.find((t) => t.id === id));
+            }}
+            className={`${SELECT_CLS} text-xs`}
+          >
+            <option value="">— 不使用模板（手动填写描述与目标）—</option>
+            {taskTemplates.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name}{t.category ? ` · [${t.category}]` : ''}
+              </option>
+            ))}
+          </select>
+          <p className="text-[11px] text-ink-muted">
+            选择后会复制模板的描述与目标，同时默认将弹夹栈最上面一发工作表挂入附件栏。
+          </p>
+        </div>
+
+        {/* 2. 名称（可选）—— 默认 S1-资产文件名称 */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <label className="font-medium text-ink">名称（可选 · 默认按 S{nextSeq}-资产文件名 自增）</label>
+            <button
+              type="button"
+              onClick={() => {
+                setSeqEditValue(String(nextSeq));
+                setSeqModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1 text-[11px] text-brand-fg hover:underline"
+            >
+              <Settings className="w-3 h-3" /> 校准编号 (当前 S{nextSeq})
+            </button>
+          </div>
+          <input
+            value={taskName}
+            onChange={(e) => {
+              setTaskName(e.target.value);
+              setNameManuallyEdited(true);
+            }}
+            placeholder={`例如：S${nextSeq}-资产文件名称`}
+            className={`${INPUT_CLS} text-xs font-medium`}
+          />
+        </div>
+
+        {/* 3. 任务分类（可选轻量框） */}
+        <div className="space-y-1.5">
+          <label className="font-medium text-ink">任务分类（可选）</label>
+          <input
+            value={category}
+            onChange={(e) => setCategory(e.target.value)}
+            placeholder="可选，用于任务列表归档筛选"
+            className={`${INPUT_CLS} text-xs`}
+          />
+        </div>
+
+        {/* 4. 描述 + 上传文件（默认挂载弹夹栈顶第 1 发子弹） */}
+        <div className="space-y-2">
+          <label className="font-medium text-ink block">描述</label>
+          <textarea
+            rows={4}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="测试对象与背景说明..."
+            className={`${TEXTAREA_CLS} text-xs`}
+          />
+
+          {/* Mounted Bullet / File Box (Screenshot 2 Red Box Upgrade) */}
+          <div className="rounded-xl border border-brand/35 bg-brand-soft/20 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Paperclip className="w-4 h-4 text-brand-fg shrink-0" />
+                <span className="font-semibold text-ink">任务附件（默认从弹夹栈顶自动取弹）</span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {stackItems.length > 1 && !localAttachment && (
+                  <select
+                    value={activeStackItem?.id || ''}
+                    onChange={(e) => {
+                      setSelectedStackId(e.target.value);
+                      setNameManuallyEdited(false);
+                    }}
+                    className={`${SELECT_CLS} h-7 text-[11px] w-auto px-2`}
+                  >
+                    {stackItems.map((st, idx) => (
+                      <option key={st.id} value={st.id}>
+                        {idx === 0 ? '[栈顶] ' : `#${idx + 1} `}
+                        {st.file_name} ({st.domain_count} 域)
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".xlsx,.xlsm,.csv,.tsv,.txt"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.currentTarget.files?.[0];
+                    e.currentTarget.value = '';
+                    void handleUploadLocal(f);
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={uploadingLocal}
+                  onClick={() => fileInputRef.current?.click()}
+                  className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                >
+                  <Upload className="w-3 h-3" />
+                  {uploadingLocal ? '上传中…' : '改传本地文件'}
+                </button>
+                {onNavigate && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('recon')}
+                    className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                  >
+                    <Layers className="w-3 h-3" /> 弹药库 ({stackItems.length}/{stackCapacity})
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {localAttachment ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg bg-surface border border-line px-3 py-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-500 shrink-0" />
+                  <span className="font-mono font-semibold text-ink truncate">{localAttachment.original_name}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-subtle text-[10px] text-ink-muted">本地上传</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalAttachment(null);
+                    setNameManuallyEdited(false);
+                  }}
+                  className="text-[11px] text-ink-muted hover:text-ink inline-flex items-center gap-1"
+                >
+                  <X className="w-3.5 h-3.5" /> 切回弹夹栈顶
+                </button>
+              </div>
+            ) : activeStackItem ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface border border-brand/40 px-3 py-2">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="px-1.5 py-0.5 rounded bg-brand text-white text-[10px] font-semibold shrink-0">
+                    已上膛栈顶
+                  </span>
+                  <span className="font-mono font-semibold text-ink break-all">{activeStackItem.file_name}</span>
+                  <span className="text-[11px] text-ink-secondary tabular-nums">
+                    ({activeStackItem.domain_count} 个去重域名)
+                  </span>
+                </div>
+                {activeStackItem.top_preview.length > 0 && (
+                  <span className="text-[11px] font-mono text-ink-muted truncate max-w-xs">
+                    {activeStackItem.top_preview.slice(0, 3).join(', ')}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div className="rounded-lg bg-surface/70 border border-dashed border-line px-3 py-2.5 text-ink-muted flex items-center justify-between gap-2">
+                <span>当前弹夹堆栈暂无可用工作表，请前往「弹药与资产库」生产或点击右侧上传本地 .xlsx。</span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 5. 目标 */}
+        <div className="space-y-1.5">
+          <label className="font-medium text-ink block">目标</label>
+          <textarea
+            rows={4}
+            value={goal}
+            onChange={(e) => setGoal(e.target.value)}
+            placeholder="要达成的具体评估目标..."
+            className={`${TEXTAREA_CLS} text-xs`}
+          />
+        </div>
+
+        {/* 6. Target Idle Machine & Submit Button */}
+        <div className="pt-3 border-t border-line flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={targetNodeId}
+              onChange={(e) => setTargetNodeId(e.target.value)}
+              className={`${SELECT_CLS} h-9 text-xs w-56`}
+            >
+              <option value="">自动挑选空闲无任务机器 ({idleNodes.length} 台可用)</option>
+              {idleNodes.map((n) => (
+                <option key={n.node_id} value={n.node_id}>
+                  仅发给：{n.node_name}（空闲）
+                </option>
+              ))}
+            </select>
+
+            {!localAttachment && idleNodes.length > 1 && stackItems.length > 1 && !targetNodeId && (
+              <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={fillAllIdle}
+                  onChange={(e) => setFillAllIdle(e.target.checked)}
+                />
+                <span>
+                  一次性填满 {Math.min(idleNodes.length, stackItems.length)} 台空闲机（连号 S{nextSeq}~S
+                  {nextSeq + Math.min(idleNodes.length, stackItems.length) - 1}）
                 </span>
-              );
-            })}
-
-            {pausedOnlyNodes.length > 0 && !pausedAsIdle && (
-              <button
-                type="button"
-                onClick={() => setPausedAsIdle(true)}
-                className="px-2 py-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300 hover:bg-amber-500/20 text-[11px] font-medium"
-              >
-                将 {pausedOnlyNodes.length} 台暂停节点也视为空闲
-              </button>
+              </label>
             )}
-            {pausedAsIdle && (
-              <button
-                type="button"
-                onClick={() => setPausedAsIdle(false)}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-brand/40 bg-brand-soft text-brand-fg text-[11px]"
-                title="点击恢复严格仅派发 0 运行且 0 暂停节点"
-              >
-                已含暂停节点 <X className="w-3 h-3" />
-              </button>
-            )}
+          </div>
 
+          <button
+            type="button"
+            disabled={submitting || idleNodes.length === 0 || (!localAttachment && !activeStackItem)}
+            onClick={() => void handleFire()}
+            className={`px-5 h-9 inline-flex items-center gap-1.5 font-semibold ${BTN_PRIMARY}`}
+          >
+            {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+            {submitting ? '正在创建并上传工作表…' : '创建并下发给空闲机器'}
+          </button>
+        </div>
+      </div>
+
+      {/* Right Column: Auto-Feeder Daemon + Idle Machine Matrix + Last Dispatched */}
+      <div className="xl:col-span-4 space-y-4">
+        {/* Auto-Feeder Card */}
+        <div className="bg-surface border border-line rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-ink">空闲机器全自动补弹下发</h3>
+              <p className="text-[11px] text-ink-muted mt-0.5">
+                开启后自动检测无运行任务的空闲 ARTEX 节点，自动取栈顶子弹按 S{nextSeq} 规范命名创建任务。
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-subtle border border-line cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={autoFeeder.enabled}
+                onChange={(e) => void handleToggleAutoFeeder(e.target.checked)}
+              />
+              <span className="font-semibold text-ink">{autoFeeder.enabled ? '已开启' : '已关闭'}</span>
+            </label>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-[11px] text-ink-secondary">自动下发绑定的任务模板</label>
+            <select
+              value={autoFeeder.template_id || selectedTemplateId}
+              onChange={(e) => void handleToggleAutoFeeder(autoFeeder.enabled, e.target.value)}
+              className={`${SELECT_CLS} text-xs`}
+            >
+              {taskTemplates.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {autoFeeder.last_note && (
+            <div className="text-[11px] text-ink-muted bg-subtle/60 rounded-lg px-3 py-2 border border-line">
+              最近调度：{autoFeeder.last_note}
+            </div>
+          )}
+        </div>
+
+        {/* Live Idle Nodes Card */}
+        <div className="bg-surface border border-line rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-ink">
+              子 ARTEX 机器空闲状态 ({idleNodes.length}/{nodes.length} 空闲)
+            </h3>
             <button
               type="button"
               disabled={probingIdle}
-              onClick={() => void probeIdleNodes(pausedAsIdle)}
-              className="inline-flex items-center gap-1 text-ink-muted hover:text-ink px-1"
+              onClick={() => void loadDispatchContext()}
+              className={`p-1.5 ${BTN_SECONDARY}`}
+              title="实时探测机器状态"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${probingIdle ? 'animate-spin' : ''}`} /> 刷新
+              <RefreshCw className={`w-3.5 h-3.5 ${probingIdle ? 'animate-spin' : ''}`} />
             </button>
           </div>
-        </div>
 
-        {/* Step 1: Hero Bullet Dropzone (.xlsx / .csv) */}
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragging(false);
-            void handleUploadFiles(e.dataTransfer.files);
-          }}
-          className={`rounded-xl border-2 border-dashed p-5 transition-colors ${
-            dragging
-              ? 'border-brand bg-brand-soft/35'
-              : 'border-line bg-subtle/35 hover:border-line-strong'
-          }`}
-        >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-brand-soft text-brand-fg flex items-center justify-center shrink-0">
-                <FileSpreadsheet className="w-5 h-5" />
-              </div>
-              <div className="space-y-1">
-                <div className="text-sm font-semibold text-ink">拖入或选择 .xlsx / .csv 目标表格（推荐）</div>
-                <p className="text-xs text-ink-muted">
-                  自动提取目标清单与账号密码 · 跨批去重 · 最多缓冲 {queueCap} 份 1:1 派发给空闲节点
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <span className="text-[11px] font-mono px-2 py-1 rounded bg-surface border border-line text-ink-muted">
-                队列 {pendingQueueFiles}/{queueCap}
-              </span>
-              {onNavigate && (
-                <button
-                  type="button"
-                  onClick={() => onNavigate('recon')}
-                  className={`px-3 py-2 inline-flex items-center gap-1.5 text-xs ${BTN_SECONDARY}`}
-                  title="查看历史记录和工作表结构"
-                >
-                  <Archive className="w-3.5 h-3.5 text-brand-fg" />
-                  资产档案
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={uploading}
-                onClick={() => fileInputRef.current?.click()}
-                className={`px-3.5 py-2 inline-flex items-center gap-1.5 text-xs ${BTN_SECONDARY}`}
-              >
-                {uploading ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Paperclip className="w-3.5 h-3.5" />
-                )}
-                选择表格文件
-              </button>
-            </div>
-          </div>
-
-          {stagedFiles.length > 0 && (
-            <div className="mt-4 pt-3 border-t border-line/70 grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
-              {stagedFiles.map((item, idx) => {
-                const dup = item.inspect?.duplicate_targets_count ?? 0;
-                const fresh = item.inspect?.new_targets_count;
-                const credCount = item.inspect?.extracted_credentials_count ?? 0;
+          <div className="divide-y divide-line border border-line rounded-lg">
+            {nodeStatuses.length === 0 ? (
+              <div className="p-4 text-center text-ink-muted">暂无在线节点数据</div>
+            ) : (
+              nodeStatuses.map((ns) => {
+                const trulyIdle = ns.is_idle && ns.running_count === 0;
                 return (
-                  <div
-                    key={item.attachment.id}
-                    className="flex items-start justify-between gap-2 px-3 py-2 rounded-lg border border-line bg-surface"
-                  >
-                    <div className="min-w-0 flex items-start gap-2">
-                      <span className="font-mono text-ink-muted shrink-0 mt-0.5">#{idx + 1}</span>
-                      <FileSpreadsheet className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-                      <div className="min-w-0">
-                        <div className="font-medium text-ink truncate">{item.attachment.original_name}</div>
-                        <div className="text-[11px] text-ink-muted flex flex-wrap gap-x-2 gap-y-0.5">
-                          <span>{formatBytes(item.attachment.size_bytes)}</span>
-                          {item.inspect && item.inspect.scopes.length > 0 && (
-                            <span className="text-emerald-600 dark:text-emerald-400">
-                              {item.inspect.note}
-                            </span>
-                          )}
-                          {dedupTargets && fresh !== undefined && (
-                            <span className={dup > 0 ? 'text-amber-500' : 'text-sky-500'}>
-                              新增 {fresh} 条{dup > 0 ? ` / 过滤 ${dup} 条重复` : ''}
-                            </span>
-                          )}
-                          {extractCredsFromFile && credCount > 0 && (
-                            <span
-                              className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400"
-                              title={(item.inspect?.sample_credentials || [])
-                                .map((c) => `${c.username}@${c.domain}`)
-                                .join(', ')}
-                            >
-                              <KeyRound className="w-3 h-3" /> 识别凭据 {credCount} 组
-                            </span>
-                          )}
-                        </div>
+                  <div key={ns.node_id} className="px-3 py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-medium text-ink truncate">{ns.node_name}</div>
+                      <div className="text-[11px] text-ink-muted">
+                        {!ns.reachable
+                          ? `离线：${ns.error || '不可达'}`
+                          : trulyIdle
+                            ? '无运行中任务 · 可立即派发'
+                            : `运行中 ${ns.running_count} · 排队 ${ns.queued_count} · 仅对无任务机器派发`}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveStaged(item.attachment.id)}
-                      className="p-1 text-ink-muted hover:text-rose-500 shrink-0"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Step 1b: Optional Single-Target Quick Input (when no staged files) */}
-        {stagedFiles.length === 0 && (
-          <div className="flex flex-col sm:flex-row sm:items-center gap-2 text-xs">
-            <label className="inline-flex items-center gap-1.5 text-ink-secondary font-medium shrink-0">
-              <Target className="w-3.5 h-3.5 text-brand-fg" />
-              或直接输入单个目标：
-            </label>
-            <div className="relative flex-1">
-              <input
-                value={directTarget}
-                onChange={(e) => setDirectTarget(e.target.value)}
-                placeholder="输入 URL、域名或 IP/网段（如 https://example.com 或 10.0.0.1/24），不传表格时使用"
-                className={`${INPUT_CLS} text-xs pr-8`}
-              />
-              {directTarget && (
-                <button
-                  type="button"
-                  onClick={() => setDirectTarget('')}
-                  title="清空输入"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Step 2: Intuitive Single-Select Model Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-subtle/40 border border-line text-xs">
-          {llmTemplates.length === 0 ? (
-            <>
-              <span className="inline-flex items-center gap-1.5 text-ink-secondary">
-                <Cpu className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                <span>使用模型：跟随目标节点当前默认 LLM 池</span>
-                <span className="text-ink-muted">（暂未同步中转网关模型）</span>
-              </span>
-              {onNavigate && (
-                <button
-                  type="button"
-                  onClick={() => onNavigate('llm')}
-                  className="text-brand-fg hover:underline font-medium shrink-0"
-                >
-                  去一键同步 New API →
-                </button>
-              )}
-            </>
-          ) : draft.llm_template_ids.length > 1 ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 w-full">
-              <div className="flex flex-wrap items-center gap-1.5 text-ink-secondary">
-                <Cpu className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                <span>多模型故障转移链：</span>
-                {draft.llm_template_ids.map((id, idx) => {
-                  const lt = llmTemplates.find((x) => x.id === id);
-                  return (
                     <span
-                      key={id}
-                      className="px-2 py-0.5 rounded bg-surface border border-line font-medium text-ink"
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
+                        trulyIdle
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-subtle text-ink-muted'
+                      }`}
                     >
-                      #{idx + 1} {lt ? `${lt.name} (${lt.model})` : id}
+                      {!ns.reachable ? '不可达' : trulyIdle ? '空闲待命' : '忙碌跳过'}
                     </span>
-                  );
-                })}
-              </div>
-              <div className="flex items-center gap-3 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    userTouchedLlmRef.current = true;
-                    setDraft((prev) => ({
-                      ...prev,
-                      llm_template_ids: prev.llm_template_ids.slice(0, 1),
-                    }));
-                  }}
-                  className="text-ink-muted hover:text-ink underline"
-                >
-                  切回单选
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAdvancedOpen(true)}
-                  className="text-brand-fg hover:underline font-medium"
-                >
-                  调整链路 →
-                </button>
-              </div>
-            </div>
-          ) : llmTemplates.length > 6 ? (
-            <div className="flex flex-wrap items-center gap-2 w-full">
-              <span className="inline-flex items-center gap-1.5 text-ink-muted shrink-0">
-                <Cpu className="w-3.5 h-3.5 text-emerald-500" />
-                使用模型：
-              </span>
-              <select
-                value={draft.llm_template_ids[0] || ''}
-                onChange={(e) => {
-                  userTouchedLlmRef.current = true;
-                  const val = e.target.value;
-                  setDraft((prev) => ({
-                    ...prev,
-                    llm_template_ids: val ? [val] : [],
-                  }));
-                }}
-                className={`${SELECT_CLS} h-7 text-xs max-w-xs`}
-              >
-                <option value="">跟随目标节点默认 LLM 池</option>
-                {llmTemplates.map((lt) => (
-                  <option key={lt.id} value={lt.id}>
-                    {lt.name} ({lt.model}){lt.is_default ? ' · 默认' : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center gap-2 w-full">
-              <span className="inline-flex items-center gap-1.5 text-ink-muted shrink-0">
-                <Cpu className="w-3.5 h-3.5 text-emerald-500" />
-                使用模型：
-              </span>
-              {llmTemplates.map((lt) => {
-                const active = draft.llm_template_ids[0] === lt.id;
-                return (
-                  <button
-                    key={lt.id}
-                    type="button"
-                    onClick={() => {
-                      userTouchedLlmRef.current = true;
-                      setDraft((prev) => ({
-                        ...prev,
-                        llm_template_ids: [lt.id],
-                      }));
-                    }}
-                    className={`px-2.5 py-0.5 rounded-md border transition-colors ${
-                      active
-                        ? 'bg-primary text-primary-ink border-primary'
-                        : 'bg-surface border-line text-ink-secondary hover:border-line-strong'
-                    }`}
-                  >
-                    {lt.name} ({lt.model})
-                    {lt.is_default ? ' · 默认' : ''}
-                  </button>
-                );
-              })}
-              {draft.llm_template_ids.length > 0 ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    userTouchedLlmRef.current = true;
-                    setDraft((prev) => ({ ...prev, llm_template_ids: [] }));
-                  }}
-                  className="text-ink-muted hover:text-ink underline ml-auto"
-                >
-                  改走节点默认池
-                </button>
-              ) : (
-                <span className="text-ink-muted ml-auto">当前：跟随节点默认 LLM 池</span>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Step 3: Compact Template & Strategy Strip */}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-0.5">
-          <div className="flex flex-wrap items-center gap-2">
-            {taskTemplates.length > 0 && (
-              <select
-                value={selectedTemplateId}
-                onChange={(e) => applySavedTemplate(e.target.value)}
-                className={`${SELECT_CLS} h-7 text-xs w-52`}
-              >
-                <option value="">预设：默认全面安全评估</option>
-                {taskTemplates.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                    {t.category ? ` [${t.category}]` : ''}
-                  </option>
-                ))}
-              </select>
-            )}
-            {selectedTemplateName && (
-              <span className="px-2 py-0.5 rounded bg-subtle border border-line text-ink">
-                模板：{selectedTemplateName}
-              </span>
-            )}
-            {draft.category.trim() && (
-              <span className="px-2 py-0.5 rounded bg-subtle border border-line text-ink-secondary">
-                分类：{draft.category.trim()}
-              </span>
-            )}
-            {activeRulesCount > 0 && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-ink-secondary">
-                <Shield className="w-3 h-3 text-emerald-500" /> 规则 {activeRulesCount} 条
-              </span>
-            )}
-            {activeCredsCount > 0 && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-subtle border border-line text-ink-secondary">
-                <KeyRound className="w-3 h-3 text-sky-500" /> 预设凭据 {activeCredsCount} 组
-              </span>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setAdvancedOpen((v) => !v)}
-            className="inline-flex items-center gap-1.5 text-ink-secondary hover:text-ink font-medium"
-          >
-            {advancedOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-            <SlidersHorizontal className="w-3.5 h-3.5 text-ink-muted" />
-            <span>编辑测试指令与高级选项（描述 · 目标 · 多模型链 · 去重与凭据）</span>
-          </button>
-        </div>
-
-        {/* Collapsible Advanced Strategy, Rules, Credentials & Instructions */}
-        {advancedOpen && (
-          <div className="space-y-4 rounded-xl border border-line bg-subtle/20 p-4 text-xs">
-            {!goalGatePreview.pass && (
-              <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-600 dark:text-amber-300">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>当前任务目标偏短（建议 ≥80 字节），可在下方目标框补充评估范围与预期产出。</span>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5">
-              <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="mt-0.5 shrink-0"
-                  checked={dedupTargets}
-                  onChange={(e) => void handleToggleDedup(e.target.checked)}
-                />
-                <span>
-                  <span className="font-medium text-ink block">跨批次目标去重</span>
-                  <span className="text-[11px] text-ink-muted">跳过已跑过目标</span>
-                </span>
-              </label>
-              <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="mt-0.5 shrink-0"
-                  checked={pausedAsIdle}
-                  onChange={(e) => setPausedAsIdle(e.target.checked)}
-                />
-                <span>
-                  <span className="font-medium text-ink block">暂停视为空闲</span>
-                  <span className="text-[11px] text-ink-muted">含 paused 也接单</span>
-                </span>
-              </label>
-              <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="mt-0.5 shrink-0"
-                  checked={parseScopeFromFile}
-                  onChange={(e) => setParseScopeFromFile(e.target.checked)}
-                />
-                <span>
-                  <span className="font-medium text-ink block">自动写入目标边界</span>
-                  <span className="text-[11px] text-ink-muted">解析 .xlsx 目标进边界</span>
-                </span>
-              </label>
-              <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="mt-0.5 shrink-0"
-                  checked={extractCredsFromFile}
-                  onChange={(e) => setExtractCredsFromFile(e.target.checked)}
-                />
-                <span>
-                  <span className="font-medium text-ink block">读取表格凭据列</span>
-                  <span className="text-[11px] text-ink-muted">自动注入账号密码列</span>
-                </span>
-              </label>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-ink-secondary font-medium mb-1">
-                  任务命名模板（支持 {'{filename}'} / {'{target}'}）
-                </label>
-                <input
-                  value={draft.name_template}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, name_template: e.target.value }))}
-                  placeholder="{filename}"
-                  className={`${INPUT_CLS} font-mono`}
-                />
-              </div>
-              <div>
-                <label className="block text-ink-secondary font-medium mb-1">目标匹配模式</label>
-                <select
-                  value={draft.scope_mode}
-                  onChange={(e) => {
-                    const nextMode = e.target.value as ScopeKindMode;
-                    setDraft((prev) => ({ ...prev, scope_mode: nextMode }));
-                    if (stagedFiles.length > 0) {
-                      void inspectUploaded(
-                        stagedFiles.map((s) => s.attachment.id),
-                        nextMode,
-                        dedupTargets,
-                      ).then((inspectMap) => {
-                        setStagedFiles((prev) =>
-                          prev.map((it) => ({ ...it, inspect: inspectMap[it.attachment.id] ?? it.inspect })),
-                        );
-                      });
-                    }
-                  }}
-                  className={SELECT_CLS}
-                >
-                  {SCOPE_MODE_OPTIONS.map((o) => (
-                    <option key={o.value} value={o.value}>
-                      {o.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <TaskTemplateEditor
-              draft={draft}
-              onChange={(next) => {
-                if (next.llm_template_ids.length !== draft.llm_template_ids.length) {
-                  userTouchedLlmRef.current = true;
-                }
-                setDraft(next);
-              }}
-              existingCategories={existingCategories}
-              clusterCategories={clusterCategories}
-              onRefreshCategories={onRefreshCategories}
-              loadingCategories={loadingCategories}
-              llmTemplates={llmTemplates}
-              onNavigate={onNavigate}
-              notify={notify}
-              hideTemplateName
-            />
-          </div>
-        )}
-
-        {/* Submit */}
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-line">
-          <div className="text-xs text-ink-muted">
-            {stagedFiles.length > 0
-              ? idleNodes.length === 0
-                ? `已装填 ${stagedFiles.length} 份子弹 · 当前暂无空闲节点，提交后需手动续发`
-                : `已装填 ${stagedFiles.length} 份子弹 · 将立即向 ${Math.min(stagedFiles.length, idleNodes.length)} 台空闲 ARTEX 开火${
-                    stagedFiles.length > idleNodes.length ? '，其余文件需手动续发' : ''
-                  }`
-              : !effectiveDirectTarget
-                ? '请先拖入 .xlsx / .csv 目标表格，或在上方输入框填入单个目标'
-                : idleNodes.length > 0
-                  ? `将直接向空闲节点「${idleNodes[0].node_name}」派发目标：${effectiveDirectTarget}`
-                  : '暂无空闲 ARTEX 节点，建议先拖入 .xlsx 子弹入弹夹等待'}
-          </div>
-          <button
-            type="button"
-            disabled={submitting || !draft.goal.trim() || !canDispatch}
-            onClick={() => void handleOneClickDispatch()}
-            className={`px-5 py-2.5 text-sm inline-flex items-center gap-2 ${
-              stagedFiles.length > 0 && idleNodes.length === 0 ? BTN_ACCENT : BTN_PRIMARY
-            }`}
-          >
-            {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-            {stagedFiles.length > 0 && idleNodes.length === 0
-              ? `装入待发弹夹 (${stagedFiles.length} 份)`
-              : stagedFiles.length > 0
-                ? `装弹并立即分发空闲节点 (${Math.min(stagedFiles.length, idleNodes.length)}/${stagedFiles.length})`
-                : '一键开火'}
-          </button>
-        </div>
-
-        {/* Immediate Post-Fire Feedback Card */}
-        {lastDispatchResult && (
-          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3.5 space-y-2.5 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 font-semibold text-ink">
-                <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                <span>刚刚已开火 · {lastDispatchResult.summary}</span>
-                <span className="text-[11px] font-mono font-normal text-ink-muted">
-                  ({lastDispatchResult.at})
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setLastDispatchResult(null)}
-                className="p-1 text-ink-muted hover:text-ink"
-                title="收起提示"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <div className="space-y-1.5">
-              {lastDispatchResult.items.map((item) => (
-                <div
-                  key={item.key}
-                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-surface border border-line"
-                >
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <Sparkles className="w-3.5 h-3.5 text-brand-fg shrink-0" />
-                    <span className="font-medium text-ink truncate max-w-[260px]">{item.label}</span>
-                    {item.nodeName && (
-                      <span className="px-2 py-0.5 rounded bg-subtle border border-line text-ink-secondary">
-                        节点：{item.nodeName}
-                      </span>
-                    )}
-                    {item.taskId && (
-                      <span className="font-mono text-brand-fg">#{item.taskId}</span>
-                    )}
-                    {item.error && (
-                      <span className="text-rose-500 truncate max-w-[240px]" title={item.error}>
-                        {item.error}
-                      </span>
-                    )}
                   </div>
-                  {item.nodeId && item.status !== 'failed' ? (
-                    <button
-                      type="button"
-                      onClick={() => onOpenSession(item.nodeId, item.taskId)}
-                      className="px-2.5 py-1 rounded-md bg-brand-soft text-brand-fg hover:bg-brand/20 font-medium inline-flex items-center gap-1 shrink-0"
-                    >
-                      <span>直达 Agent 实时会话</span>
-                      <ArrowRight className="w-3 h-3" />
-                    </button>
-                  ) : (
-                    <span className="text-ink-muted">
-                      {item.status === 'failed' ? '派发失败' : '待机队列中'}
-                    </span>
-                  )}
-                </div>
-              ))}
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Last Dispatched Result */}
+        {lastResults.length > 0 && (
+          <div className="bg-surface border border-emerald-500/30 rounded-xl p-4 space-y-2.5">
+            <div className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-semibold">
+              <CheckCircle2 className="w-4 h-4" /> 本次派发完成
             </div>
+            {lastResults.map((r) => (
+              <div
+                key={`${r.node_id}:${r.remote_task_id}`}
+                className="flex items-center justify-between gap-2 rounded-lg bg-subtle/50 px-3 py-2 border border-line"
+              >
+                <div className="min-w-0">
+                  <div className="font-semibold text-ink truncate">{r.task_name}</div>
+                  <div className="text-[11px] text-ink-muted truncate">
+                    {r.node_name} · {r.file_name} ({r.scopes_count} Scope)
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onOpenSession(r.node_id, r.remote_task_id)}
+                  className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 shrink-0 ${BTN_ACCENT}`}
+                >
+                  <MessageSquare className="w-3 h-3" /> 看会话
+                </button>
+              </div>
+            ))}
           </div>
         )}
       </div>
 
-      {/* Authorized Asset Magazine & Deduplication Pool */}
-      {batches.length === 0 && pendingQueueFiles === 0 ? (
-        <div className="bg-surface border border-line rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="inline-flex items-center gap-1.5 font-medium text-ink">
-              <Clock className="w-3.5 h-3.5 text-brand-fg" /> 弹药库弹夹
-            </span>
-            <span className="px-2 py-0.5 rounded-full bg-subtle border border-line font-mono text-ink-secondary">
-              待发 {pendingQueueFiles} / {queueCap} 份
-            </span>
-            <span className="px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/30 font-mono text-sky-600 dark:text-sky-300">
-              历史已去重目标 {poolSummary?.total_targets ?? 0} 条
-            </span>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {(poolSummary?.total_targets ?? 0) > 0 && (
-              <>
-                <a
-                  href={withTokenQuery('/api/dispatch/asset-pool/export?format=xlsx')}
-                  className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                >
-                  <Download className="w-3 h-3 text-emerald-500" /> 导出已去重 .xlsx
-                </a>
-                <button
-                  type="button"
-                  onClick={() => setClearPoolConfirmOpen(true)}
-                  className={`px-2.5 py-1 inline-flex items-center gap-1 text-rose-500 ${BTN_SECONDARY}`}
-                >
-                  <Trash2 className="w-3 h-3" /> 清空去重库
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={() => void loadQueueAndPool()}
-              className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-            >
-              <RefreshCw className="w-3 h-3" /> 刷新
+      {/* Calibrate S{N} Sequence Modal */}
+      <Modal
+        open={seqModalOpen}
+        onClose={() => setSeqModalOpen(false)}
+        maxWidth="max-w-sm"
+        title="校准任务自增编号"
+        subtitle="设置下一发新建任务的起始编号（例如填 1 则下一发为 S1-资产文件名）"
+      >
+        <div className="p-4 space-y-3 text-xs">
+          <input
+            type="number"
+            min={1}
+            value={seqEditValue}
+            onChange={(e) => setSeqEditValue(e.target.value)}
+            className={`${INPUT_CLS} text-xs font-mono`}
+          />
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setSeqModalOpen(false)} className={`px-3 py-1.5 ${BTN_SECONDARY}`}>
+              取消
+            </button>
+            <button type="button" onClick={() => void handleResetSeq()} className={`px-3 py-1.5 ${BTN_PRIMARY}`}>
+              确认设置
             </button>
           </div>
         </div>
-      ) : (
-        <div className="bg-surface border border-line rounded-xl p-5 space-y-4 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-sm text-ink">
-                <Clock className="w-4 h-4 text-brand-fg" /> 弹药库弹夹 & 去重池
-              </span>
-              <span className="px-2.5 py-0.5 rounded-full bg-subtle border border-line font-mono text-ink-secondary">
-                待发弹夹 {pendingQueueFiles} / {queueCap} 份
-              </span>
-              <span className="px-2.5 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/30 font-mono text-sky-600 dark:text-sky-300">
-                历史已去重目标 {poolSummary?.total_targets ?? 0} 条
-              </span>
-            </div>
+      </Modal>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <a
-                href={withTokenQuery('/api/dispatch/asset-pool/export?format=xlsx')}
-                className={`px-3 py-1.5 inline-flex items-center gap-1.5 ${BTN_SECONDARY}`}
-              >
-                <Download className="w-3.5 h-3.5 text-emerald-500" /> 导出已去重 .xlsx
-              </a>
-              <button
-                type="button"
-                onClick={() => setClearPoolConfirmOpen(true)}
-                disabled={(poolSummary?.total_targets ?? 0) === 0}
-                className={`px-3 py-1.5 inline-flex items-center gap-1.5 text-rose-500 ${BTN_SECONDARY}`}
-              >
-                <Trash2 className="w-3.5 h-3.5" /> 清空去重库
-              </button>
-              <button
-                type="button"
-                onClick={() => void loadQueueAndPool()}
-                className={`px-2.5 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-              >
-                <RefreshCw className="w-3.5 h-3.5" /> 刷新
-              </button>
-            </div>
-          </div>
-
-          {/* Magazine Capacity Bar */}
-          <div className="w-full h-2 rounded-full bg-subtle overflow-hidden border border-line">
-            <div
-              className="h-full bg-brand transition-all"
-              style={{ width: `${Math.min(100, Math.round((pendingQueueFiles / queueCap) * 100))}%` }}
+      {/* Save As Template Modal */}
+      <Modal
+        open={saveTplModalOpen}
+        onClose={() => setSaveTplModalOpen(false)}
+        maxWidth="max-w-md"
+        title="将当前描述与目标另存为任务模板"
+      >
+        <div className="p-4 space-y-3 text-xs">
+          <div className="space-y-1">
+            <label className="font-medium text-ink">新模板名称 *</label>
+            <input
+              value={newTplName}
+              onChange={(e) => setNewTplName(e.target.value)}
+              placeholder="例如：标准资产专项核查"
+              className={`${INPUT_CLS} text-xs`}
             />
           </div>
-
-          <div className="space-y-3">
-            {batches.slice(0, 6).map((b) => {
-              const busy = busyBatchId === b.id;
-              return (
-                <div key={b.id} className="border border-line rounded-xl overflow-hidden bg-subtle/20">
-                  <div className="px-4 py-2.5 bg-subtle/50 border-b border-line flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-ink">{b.label}</span>
-                      <StatusBadge
-                        status={
-                          b.status === 'completed'
-                            ? 'success'
-                            : b.status === 'active'
-                              ? 'pending'
-                              : b.status === 'cancelled'
-                                ? 'stopped'
-                                : 'partial'
-                        }
-                        label={
-                          b.status === 'completed'
-                            ? '已完成'
-                            : b.status === 'active'
-                              ? '待手动续发'
-                              : b.status === 'cancelled'
-                                ? '已取消'
-                                : '已暂停'
-                        }
-                      />
-                      <span className="font-mono text-ink-muted">
-                        已发 {b.counts.dispatched}/{b.counts.total}
-                        {b.counts.pending > 0 ? ` · 排队 ${b.counts.pending}` : ''}
-                        {b.counts.failed > 0 ? ` · 失败 ${b.counts.failed}` : ''}
-                      </span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={busy || pendingQueueFiles >= queueCap}
-                        onClick={() => {
-                          setAppendTargetBatchId(b.id);
-                          appendInputRef.current?.click();
-                        }}
-                        className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                      >
-                        <Plus className="w-3 h-3" /> 追加 .xlsx
-                      </button>
-                      {b.counts.pending > 0 && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleDispatchBatchNow(b.id)}
-                          className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_PRIMARY}`}
-                        >
-                          {busy ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <Upload className="w-3 h-3" />
-                          )}
-                          立即派发空闲 ({b.counts.pending})
-                        </button>
-                      )}
-                      {b.counts.failed > 0 && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void apiFetch(`/api/dispatch/file-batches/${encodeURIComponent(b.id)}/retry-failed`, {
-                              method: 'POST',
-                              body: '{}',
-                            }).then(() => loadQueueAndPool())
-                          }
-                          className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                        >
-                          <RotateCcw className="w-3 h-3" /> 重试
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleDeleteBatch(b.id)}
-                        className="p-1 text-ink-muted hover:text-rose-500"
-                        title="删除队列记录"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="divide-y divide-line">
-                    {b.items.map((it) => (
-                      <div
-                        key={it.id}
-                        className="px-4 py-2 flex flex-wrap items-center justify-between gap-2 hover:bg-subtle/40"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="font-mono text-ink-muted">#{it.seq}</span>
-                          <span className="font-medium text-ink truncate">{it.file_name}</span>
-                          {it.parsed_scope_note && (
-                            <span className="text-ink-muted truncate max-w-[280px]">
-                              {it.parsed_scope_note}
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <StatusBadge
-                            status={
-                              it.status === 'dispatched'
-                                ? 'success'
-                                : it.status === 'failed'
-                                  ? 'error'
-                                  : it.status === 'dispatching'
-                                    ? 'running'
-                                    : it.status === 'cancelled'
-                                      ? 'stopped'
-                                      : 'partial'
-                            }
-                            label={
-                              it.status === 'dispatched'
-                                ? '已派发'
-                                : it.status === 'failed'
-                                  ? '失败'
-                                  : it.status === 'dispatching'
-                                    ? '下发中'
-                                    : it.status === 'cancelled'
-                                      ? '已取消'
-                                      : '等待空闲'
-                            }
-                          />
-                          {it.assigned_node_name && (
-                            <span className="font-medium text-brand-fg">{it.assigned_node_name}</span>
-                          )}
-                          {it.remote_task_id && it.assigned_node_id && (
-                            <button
-                              type="button"
-                              onClick={() => onOpenSession(it.assigned_node_id, it.remote_task_id)}
-                              className="font-mono text-brand-fg hover:underline inline-flex items-center gap-1"
-                            >
-                              #{it.remote_task_id} <MessageSquare className="w-3 h-3" />
-                            </button>
-                          )}
-                          {it.error && (
-                            <span className="text-rose-500 max-w-[200px] truncate" title={it.error}>
-                              {it.error}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setSaveTplModalOpen(false)} className={`px-3 py-1.5 ${BTN_SECONDARY}`}>
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={savingTpl}
+              onClick={() => void handleSaveAsTemplate()}
+              className={`px-3 py-1.5 ${BTN_PRIMARY}`}
+            >
+              {savingTpl ? '保存中…' : '保存模板'}
+            </button>
           </div>
         </div>
-      )}
-
-      <ConfirmModal
-        open={clearPoolConfirmOpen}
-        onClose={() => setClearPoolConfirmOpen(false)}
-        onConfirm={() => void handleClearAssetPool()}
-        busy={clearingPool}
-        title="清空全局资产去重记录"
-        message={`确认清空已记录的 ${poolSummary?.total_targets ?? 0} 条历史资产指纹吗？清空后再次上传相同目标文件将不再被自动跳过。`}
-        confirmLabel="确认清空"
-      />
+      </Modal>
     </div>
   );
 };

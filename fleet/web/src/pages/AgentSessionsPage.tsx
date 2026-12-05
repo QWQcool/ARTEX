@@ -55,16 +55,22 @@ interface AgentSessionsPageProps {
   focusTarget: { nodeId: string; taskId?: string } | null;
   onClearFocusTarget: () => void;
   onEnterNodePanel: (node: NodePublic, nextPath?: string) => void;
+  onQuickCreateTask?: () => void;
   notify: (type: 'success' | 'error', msg: string) => void;
 }
 
-type HubTab = 'chat' | 'highlights' | 'archive';
+type HubTab = 'chat' | 'highlights' | 'credentials' | 'archive';
 type TaskViewTab = 'chat' | 'llm_records' | 'llm_config' | 'task_intel';
-type TaskAction = 'pause' | 'stop';
+type TaskAction = 'pause' | 'resume' | 'stop';
 type TaskSummary = Pick<SessionIndexRecord,
   'node_id' | 'task_id' | 'node_name' | 'task_name' | 'task_status' | 'input_tokens' | 'output_tokens' |
   'task_created_at' | 'task_started_at' | 'task_finished_at' | 'runtime_seconds' | 'needs_human_decision'>;
-const actionLabels = { pause: '暂停', stop: '停止' };
+const actionLabels = { pause: '暂停', resume: '恢复', stop: '停止' };
+const DEFAULT_QUICK_PHRASES = [
+  '请简要汇报当前任务的进度、已完成事项与待确认问题',
+  '请收敛低收益长尾支线，整理当前有效结论并输出阶段总结报告',
+  '请按结构化清单汇总当前已验证的核心发现与证据',
+];
 const statusLabels: Record<string, string> = {
   running: '运行中', paused: '已暂停', completed: '已完成', done: '已完成',
   stopped: '已停止', failed: '失败', queued: '排队中', pending: '等待中',
@@ -137,9 +143,33 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   focusTarget,
   onClearFocusTarget,
   onEnterNodePanel,
+  onQuickCreateTask,
   notify,
 }) => {
   const [tab, setTab] = useState<HubTab>('chat');
+  const [quickPhrases, setQuickPhrases] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('artex_fleet_quick_phrases');
+      const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+      if (Array.isArray(parsed) && parsed.every((x) => typeof x === 'string')) {
+        return parsed.length > 0 ? parsed : DEFAULT_QUICK_PHRASES;
+      }
+    } catch {
+      // ignore corrupted local storage
+    }
+    return DEFAULT_QUICK_PHRASES;
+  });
+  const [addingPhrase, setAddingPhrase] = useState(false);
+  const [newPhraseInput, setNewPhraseInput] = useState('');
+
+  const saveQuickPhrases = (next: string[]) => {
+    setQuickPhrases(next);
+    try {
+      localStorage.setItem('artex_fleet_quick_phrases', JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
   const [indexRows, setSessionsIndex] = useState<SessionIndexRecord[]>([]);
   const [intel, setIntel] = useState<ClusterHighlightsResponse | null>(null);
   const [collecting, setCollecting] = useState(false);
@@ -155,7 +185,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [pendingAction, setPendingAction] = useState<TaskAction | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
   const [onlyTables, setOnlyTables] = useState(false);
-  const [revealSecrets, setRevealSecrets] = useState(false);
+  const [revealSecrets, setRevealSecrets] = useState(true);
+  const [credProviderFilter, setCredProviderFilter] = useState<string>('all');
+  const [credOnlyFresh, setCredOnlyFresh] = useState<boolean>(false);
+  const [credSelectMode, setCredSelectMode] = useState<boolean>(false);
+  const [credCopyWithHeaders, setCredCopyWithHeaders] = useState<boolean>(false);
+  const [selectedCredIds, setSelectedCredIds] = useState<Record<string, boolean>>({});
+  const [markingHarvested, setMarkingHarvested] = useState<boolean>(false);
 
   // Multi-select checkboxes on the left task pane (drives Broadcast Mode & Batch Archive)
   const [checkedTargets, setCheckedTargets] = useState<
@@ -1077,6 +1113,125 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     onEnterNodePanel(node, `/function/tasks/detail/?id=${encodeURIComponent(taskId)}&tab=sessions`);
   };
 
+  const inferProviderKey = (c: { provider_group?: string; kind: string; secret: string }): string => {
+    if (c.provider_group) return c.provider_group;
+    const s = c.secret || '';
+    if (c.kind === 'openai_key' || s.startsWith('sk-proj-') || s.startsWith('sk-svcacct-')) return 'oai';
+    if (c.kind === 'anthropic_key' || s.startsWith('sk-ant-')) return 'ant';
+    if (c.kind === 'openrouter_key' || s.startsWith('sk-or-v1-')) return 'or';
+    if (c.kind === 'gemini_key' || s.startsWith('AIza')) return 'gemini';
+    if (c.kind === 'groq_key' || s.startsWith('gsk_')) return 'groq';
+    if (c.kind === 'generic_sk' || s.startsWith('sk-')) return 'sk';
+    return 'other';
+  };
+
+  const PROVIDER_ORDER = ['oai', 'ant', 'gemini', 'or', 'groq', 'sk', 'other'] as const;
+  const PROVIDER_LABELS: Record<string, string> = {
+    all: '全部',
+    oai: 'oai (OpenAI)',
+    ant: 'ant (Anthropic)',
+    gemini: 'gemini',
+    or: 'or (OpenRouter)',
+    groq: 'groq',
+    sk: 'sk (通用/中转)',
+    other: '其他凭据',
+  };
+
+  const baseCredentials = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return (intel?.credentials || []).filter((c) => {
+      if (credOnlyFresh && c.is_harvested) return false;
+      if (!q) return true;
+      return (
+        c.secret.toLowerCase().includes(q) ||
+        c.label.toLowerCase().includes(q) ||
+        c.domain.toLowerCase().includes(q) ||
+        c.username.toLowerCase().includes(q) ||
+        c.sources.some((s) => s.node_name.toLowerCase().includes(q) || (s.task_name || '').toLowerCase().includes(q))
+      );
+    });
+  }, [intel?.credentials, credOnlyFresh, search]);
+
+  const providerCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: baseCredentials.length };
+    for (const p of PROVIDER_ORDER) counts[p] = 0;
+    for (const c of baseCredentials) {
+      const k = inferProviderKey(c);
+      counts[k] = (counts[k] || 0) + 1;
+    }
+    return counts;
+  }, [baseCredentials]);
+
+  const visibleCredentials = useMemo(
+    () =>
+      credProviderFilter === 'all'
+        ? baseCredentials
+        : baseCredentials.filter((c) => inferProviderKey(c) === credProviderFilter),
+    [baseCredentials, credProviderFilter],
+  );
+
+  const groupedCredentials = useMemo(() => {
+    const map = new Map<string, typeof visibleCredentials>();
+    for (const p of PROVIDER_ORDER) map.set(p, []);
+    for (const c of visibleCredentials) {
+      const g = inferProviderKey(c);
+      const list = map.get(g) || [];
+      list.push(c);
+      map.set(g, list);
+    }
+    return PROVIDER_ORDER.map((group) => ({
+      group,
+      items: map.get(group) || [],
+    })).filter((g) => g.items.length > 0);
+  }, [visibleCredentials]);
+
+  const formatCredentialLine = (c: { secret: string; domain: string; username: string }) => {
+    const val = revealSecrets ? c.secret : maskSecretValue(c.secret);
+    if (c.domain || c.username) {
+      return `${c.domain ? `${c.domain} ` : ''}${c.username ? `${c.username}:` : ''}${val}`.trim();
+    }
+    return val;
+  };
+
+  const fullPlaintextBlock = useMemo(
+    () =>
+      groupedCredentials
+        .map(({ group, items }) => `${group}:\n${items.map((c) => formatCredentialLine(c)).join('\n')}`)
+        .join('\n\n'),
+    [groupedCredentials, revealSecrets],
+  );
+
+  const copyTextToClipboard = async (text: string, label: string) => {
+    if (!text.trim()) {
+      notify('error', '当前无可复制内容');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      notify('success', `已复制 ${label}`);
+    } catch {
+      notify('error', '浏览器剪贴板写入失败，请直接用鼠标框选复制');
+    }
+  };
+
+  const handleMarkVisibleHarvested = async () => {
+    const secrets = visibleCredentials.map((c) => c.secret).filter(Boolean);
+    if (secrets.length === 0) return;
+    setMarkingHarvested(true);
+    try {
+      await apiFetch('/api/sessions/credentials/harvest', {
+        method: 'POST',
+        body: JSON.stringify({ secrets }),
+      });
+      notify('success', `已将当前 ${secrets.length} 条记录标记为已提取`);
+      await refreshIndex();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setMarkingHarvested(false);
+    }
+  };
+
   const filteredHighlights = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (intel?.highlights || []).filter((h) => {
@@ -1211,7 +1366,20 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     {!online ? '未确认在线' : !known ? '待同步' : runningCount ? `运行中 · ${runningCount}` : '空闲'}
                   </span>
                 </div>
-                {tasks.length === 0 && <p className="text-ink-muted">{known ? '空闲无运行任务' : '暂无可靠的任务状态'}</p>}
+                {tasks.length === 0 && (
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <p className="text-ink-muted">{known ? '空闲无运行任务' : '暂无可靠的任务状态'}</p>
+                    {known && onQuickCreateTask && (
+                      <button
+                        type="button"
+                        onClick={onQuickCreateTask}
+                        className={`px-2 py-0.5 text-[11px] inline-flex items-center gap-1 shrink-0 ${BTN_SECONDARY}`}
+                      >
+                        <Plus className="w-3 h-3" /> 新建任务
+                      </button>
+                    )}
+                  </div>
+                )}
                 {tasks.map((task) => {
                   const seconds = taskRuntimeSeconds(task, now);
                   const longRunning = task.task_status === 'running' && seconds > 8 * 3600;
@@ -1249,6 +1417,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           {[
             { id: 'chat' as HubTab, label: '单任务工作台 & 群发', count: sessionsIndex.length },
             { id: 'highlights' as HubTab, label: '全集群战果汇总', count: intel?.highlights.length },
+            { id: 'credentials' as HubTab, label: '全集群凭据池', count: intel?.credentials.length },
             { id: 'archive' as HubTab, label: '归档全文检索' },
           ].map((t) => (
             <button
@@ -1557,6 +1726,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                       <button type="button" disabled={Boolean(pendingAction)}
                         onClick={() => void changeTaskState('pause')} className={`px-2 py-1 ${BTN_SECONDARY}`}>
                         {pendingAction === 'pause' ? '暂停中…' : '暂停'}
+                      </button>
+                    )}
+                    {activeIndex?.task_status === 'paused' && (
+                      <button type="button" disabled={Boolean(pendingAction)}
+                        onClick={() => void changeTaskState('resume')} className={`px-2 py-1 ${BTN_SECONDARY}`}>
+                        {pendingAction === 'resume' ? '恢复中…' : '继续'}
                       </button>
                     )}
                     {activeIndex && ['running', 'paused', 'queued', 'pending'].includes(activeIndex.task_status) && (
@@ -1956,6 +2131,75 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                               ))}
                             </div>
                           )}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {quickPhrases.map((phrase, idx) => (
+                              <span
+                                key={`${idx}-${phrase}`}
+                                className="inline-flex items-center rounded-full bg-subtle border border-line text-[11px] text-ink-secondary hover:border-brand/50"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveChatText(phrase);
+                                    composerRef.current?.focus();
+                                  }}
+                                  className="px-2.5 py-0.5 max-w-[240px] truncate hover:text-ink"
+                                  title={phrase}
+                                >
+                                  {phrase}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => saveQuickPhrases(quickPhrases.filter((_, i) => i !== idx))}
+                                  className="pr-2 pl-0.5 text-ink-muted hover:text-rose-500"
+                                  title="删除快捷短语"
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            ))}
+                            {addingPhrase ? (
+                              <div className="inline-flex items-center gap-1">
+                                <input
+                                  value={newPhraseInput}
+                                  onChange={(e) => setNewPhraseInput(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' && newPhraseInput.trim()) {
+                                      e.preventDefault();
+                                      saveQuickPhrases([...quickPhrases, newPhraseInput.trim()]);
+                                      setNewPhraseInput('');
+                                      setAddingPhrase(false);
+                                    } else if (e.key === 'Escape') {
+                                      setAddingPhrase(false);
+                                    }
+                                  }}
+                                  placeholder="输入新短语回车保存..."
+                                  className={`${INPUT_CLS} h-6 text-[11px] w-48 px-2`}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (newPhraseInput.trim()) {
+                                      saveQuickPhrases([...quickPhrases, newPhraseInput.trim()]);
+                                      setNewPhraseInput('');
+                                    }
+                                    setAddingPhrase(false);
+                                  }}
+                                  className={`px-2 h-6 text-[11px] ${BTN_SECONDARY}`}
+                                >
+                                  保存
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setAddingPhrase(true)}
+                                className="px-2 py-0.5 rounded-full border border-dashed border-line text-[11px] text-ink-muted hover:text-ink hover:border-line-strong inline-flex items-center gap-1"
+                              >
+                                <Plus className="w-3 h-3" /> 快捷短语
+                              </button>
+                            )}
+                          </div>
                           <div className="flex items-end gap-2">
                             <input
                               ref={chatFileRef}
@@ -2613,7 +2857,241 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         </div>
       )}
 
-      {/* Tab 3: Archive Full-Text Search (with optional Task Isolation filter) */}
+      {/* Tab 3: Grouped Plaintext Credential Pool (oai: / ant: / gemini: / or:) */}
+      {tab === 'credentials' && (
+        <div className="space-y-3 text-xs">
+          {/* Provider Filter Pills */}
+          <div className="bg-surface border border-line rounded-xl p-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['all', ...PROVIDER_ORDER] as const).map((p) => {
+                  const cnt = providerCounts[p] || 0;
+                  if (p !== 'all' && p !== 'oai' && p !== 'ant' && cnt === 0) return null;
+                  const active = credProviderFilter === p;
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => setCredProviderFilter(p)}
+                      className={`px-2.5 py-1 rounded-lg border font-medium transition-colors tabular-nums ${
+                        active
+                          ? 'bg-primary text-primary-ink border-primary'
+                          : 'bg-subtle border-line text-ink-secondary hover:text-ink'
+                      }`}
+                    >
+                      {PROVIDER_LABELS[p]} ({cnt})
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-subtle border border-line cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={credOnlyFresh}
+                    onChange={(e) => setCredOnlyFresh(e.target.checked)}
+                  />
+                  <span>仅看未提取新项</span>
+                </label>
+
+                <button
+                  type="button"
+                  onClick={() => setCredSelectMode((v) => !v)}
+                  className={`px-2.5 py-1 ${credSelectMode ? BTN_ACCENT : BTN_SECONDARY}`}
+                >
+                  {credSelectMode ? '返回纯文本划选' : '手动点选挑拣'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRevealSecrets((v) => !v)}
+                  className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                >
+                  {revealSecrets ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  {revealSecrets ? '打码' : '显示明文'}
+                </button>
+              </div>
+            </div>
+
+            {/* One-Click Copy Toolbar */}
+            <div className="pt-2 border-t border-line/70 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={(providerCounts.oai || 0) === 0}
+                  onClick={() => {
+                    const oaiKeys = baseCredentials
+                      .filter((c) => inferProviderKey(c) === 'oai')
+                      .map((c) => c.secret)
+                      .filter(Boolean);
+                    void copyTextToClipboard(oaiKeys.join('\n'), `全部 OpenAI Key (${oaiKeys.length} 条)`);
+                  }}
+                  className={`px-3 py-1.5 font-medium ${BTN_PRIMARY}`}
+                >
+                  一键复制全部 OpenAI Key ({providerCounts.oai || 0})
+                </button>
+
+                <button
+                  type="button"
+                  disabled={visibleCredentials.length === 0}
+                  onClick={() => {
+                    const txt = credCopyWithHeaders
+                      ? fullPlaintextBlock
+                      : visibleCredentials.map((c) => formatCredentialLine(c)).join('\n');
+                    void copyTextToClipboard(txt, `当前筛选列表 (${visibleCredentials.length} 条)`);
+                  }}
+                  className={`px-3 py-1.5 ${BTN_SECONDARY}`}
+                >
+                  复制当前筛选全部 ({visibleCredentials.length})
+                </button>
+
+                <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={credCopyWithHeaders}
+                    onChange={(e) => setCredCopyWithHeaders(e.target.checked)}
+                  />
+                  <span>复制时带 oai:/ant: 分组头</span>
+                </label>
+
+                {credSelectMode && (
+                  <button
+                    type="button"
+                    disabled={Object.values(selectedCredIds).filter(Boolean).length === 0}
+                    onClick={() => {
+                      const picked = visibleCredentials
+                        .filter((c) => selectedCredIds[c.id])
+                        .map((c) => c.secret)
+                        .filter(Boolean);
+                      void copyTextToClipboard(picked.join('\n'), `已勾选 ${picked.length} 条`);
+                    }}
+                    className={`px-3 py-1.5 ${BTN_ACCENT}`}
+                  >
+                    复制已点选 ({visibleCredentials.filter((c) => selectedCredIds[c.id]).length})
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={markingHarvested || visibleCredentials.length === 0}
+                  onClick={() => void handleMarkVisibleHarvested()}
+                  className={`px-2.5 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" /> 标记当前为已提取
+                </button>
+                <a
+                  href={withTokenQuery(
+                    `/api/sessions/credentials/export?format=csv${nodeFilter ? `&node_id=${encodeURIComponent(nodeFilter)}` : ''}`,
+                  )}
+                  className={`px-2.5 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                >
+                  <Download className="w-3.5 h-3.5" /> 导出 CSV
+                </a>
+              </div>
+            </div>
+          </div>
+
+          {/* Main Credential Display Area */}
+          {groupedCredentials.length === 0 ? (
+            <div className="bg-surface border border-dashed border-line rounded-xl py-14 text-center text-ink-muted">
+              当前筛选条件下暂无记录（可点击右上角「收集全集群会话」同步最新会话内容）。
+            </div>
+          ) : !credSelectMode ? (
+            <div className="grid grid-cols-1 gap-3">
+              {/* Unified pure-text selectable stream + per-group copy */}
+              <div className="bg-surface border border-line rounded-xl overflow-hidden">
+                <div className="px-4 py-2.5 border-b border-line bg-subtle/50 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-ink">
+                    纯文本分组视图（可直接用鼠标上下划拉框选复制）
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {groupedCredentials.map(({ group, items }) => (
+                      <button
+                        key={group}
+                        type="button"
+                        onClick={() =>
+                          void copyTextToClipboard(
+                            items.map((c) => c.secret).filter(Boolean).join('\n'),
+                            `${group} 组 (${items.length} 条)`,
+                          )
+                        }
+                        className={`px-2 py-0.5 text-[11px] ${BTN_SECONDARY}`}
+                      >
+                        复制 {group} ({items.length})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <pre className="p-4 font-mono text-xs leading-6 text-ink select-text overflow-x-auto whitespace-pre-wrap break-all">
+                  {fullPlaintextBlock}
+                </pre>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {groupedCredentials.map(({ group, items }) => (
+                <div key={group} className="bg-surface border border-line rounded-xl overflow-hidden">
+                  <div className="px-4 py-2 border-b border-line bg-subtle/50 flex items-center justify-between">
+                    <span className="font-mono font-semibold text-ink">{group}: ({items.length})</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyTextToClipboard(
+                          items.map((c) => c.secret).filter(Boolean).join('\n'),
+                          `${group} 组 (${items.length} 条)`,
+                        )
+                      }
+                      className={`px-2.5 py-1 text-[11px] ${BTN_SECONDARY}`}
+                    >
+                      复制本组全部
+                    </button>
+                  </div>
+                  <div className="divide-y divide-line">
+                    {items.map((c) => {
+                      const checked = Boolean(selectedCredIds[c.id]);
+                      return (
+                        <label
+                          key={c.id}
+                          className={`px-4 py-2 flex items-center justify-between gap-3 cursor-pointer ${
+                            checked ? 'bg-brand-soft/40' : 'hover:bg-subtle/50'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                setSelectedCredIds((prev) => ({ ...prev, [c.id]: e.target.checked }))
+                              }
+                            />
+                            <span className="font-mono text-ink break-all">{formatCredentialLine(c)}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {c.sources.slice(0, 2).map((src, i) => (
+                              <span
+                                key={i}
+                                className="px-1.5 py-0.5 rounded bg-subtle border border-line text-[10px] text-ink-muted"
+                              >
+                                {src.node_name} · {src.task_name || `#${src.task_id}`}
+                              </span>
+                            ))}
+                            {c.secret && <CopyButton text={c.secret} label="复制" />}
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tab 4: Archive Full-Text Search (with optional Task Isolation filter) */}
       {tab === 'archive' && (
         <div className="space-y-4">
           <div className="bg-surface border border-line rounded-xl p-4 flex flex-wrap gap-3 items-center">
