@@ -818,6 +818,7 @@ export interface NodeIdleStatus {
   queued_count: number;
   paused_count: number;
   total_tasks: number;
+  next_seq?: number;
   in_flight: boolean;
   reason: string;
   error: string;
@@ -1295,4 +1296,36 @@ export interface SplitXlsxResponse {
   skipped_duplicates: number;
   truncated_targets: number;
   selected_sheets: string[];
+}
+
+export type CanonicalTaskStatus = 'running' | 'done' | 'paused' | 'stopped' | 'failed' | 'queued' | 'any';
+
+export interface StatusHookRuleRecord {
+  id: string;
+  name: string;
+  from_status: CanonicalTaskStatus;
+  to_status: Exclude<CanonicalTaskStatus, 'any'>;
+  enabled: boolean;
+  prompt: string;
+  auto_collect_after: boolean;
+  skip_manual_action: boolean;
+  is_builtin?: boolean;
+  updated_at: string;
+}
+
+export interface StatusHookLogRecord {
+  id: string;
+  rule_id: string;
+  rule_name: string;
+  node_id: string;
+  node_name: string;
+  task_id: string;
+  task_name: string;
+  from_status: string;
+  to_status: string;
+  prompt_preview: string;
+  status: 'pending' | 'sent' | 'retrying' | 'failed';
+  error: string;
+  triggered_at: string;
+  completed_at: string;
 }

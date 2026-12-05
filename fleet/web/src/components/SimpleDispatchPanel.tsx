@@ -9,7 +9,6 @@ import {
   Paperclip,
   RefreshCw,
   Send,
-  Settings,
   SlidersHorizontal,
   Upload,
   X,
@@ -87,10 +86,23 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
   const [uploadingLocal, setUploadingLocal] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Monotonic S1, S2... sequence state
-  const [nextSeq, setNextSeq] = useState(1);
-  const [seqModalOpen, setSeqModalOpen] = useState(false);
-  const [seqEditValue, setSeqEditValue] = useState('1');
+  // Per-node S{N}-<title> naming rule switch (persisted locally, default ON)
+  const [useSeqRule, setUseSeqRule] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('artex_dispatch_use_seq_rule') !== '0';
+    } catch {
+      return true;
+    }
+  });
+
+  const updateUseSeqRule = (next: boolean) => {
+    setUseSeqRule(next);
+    try {
+      window.localStorage.setItem('artex_dispatch_use_seq_rule', next ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   // Idle nodes & Auto-feeder state
   const [nodeStatuses, setNodeStatuses] = useState<NodeIdleStatus[]>([]);
@@ -132,14 +144,13 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
 
   const loadDispatchContext = useCallback(async () => {
     setProbingIdle(true);
-    const [stkRes, seqRes, idleRes, feederRes] = await Promise.allSettled([
+    const [stkRes, idleRes, feederRes] = await Promise.allSettled([
       apiFetch<{ items: AmmoStackItem[]; ready_count: number; capacity: number; top_item: AmmoStackItem | null }>(
         '/api/recon/stack?status=ready',
       ),
-      apiFetch<{ current: number; next: number; prefix: string }>('/api/dispatch/next-seq'),
       apiFetch<{ nodes: NodeIdleStatus[] }>('/api/dispatch/idle-status', {
         method: 'POST',
-        body: JSON.stringify({ paused_as_idle: false }),
+        body: JSON.stringify({ paused_as_idle: true }),
       }),
       apiFetch<{ config: AutoFeederConfig }>('/api/dispatch/auto-feeder'),
     ]);
@@ -152,10 +163,6 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
         if (cur && items.some((x) => x.id === cur)) return cur;
         return items[0]?.id || '';
       });
-    }
-
-    if (seqRes.status === 'fulfilled') {
-      setNextSeq(seqRes.value.next || 1);
     }
 
     if (idleRes.status === 'fulfilled') {
@@ -192,20 +199,33 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
 
   const activeFileName = localAttachment?.original_name || activeStackItem?.file_name || '';
 
-  // Auto-generate S{N}-<filename> whenever nextSeq or activeFileName changes (unless user typed custom text)
+  // Default input box to clean attachment filename (without S1- prefix or extension)
   useEffect(() => {
     if (nameManuallyEdited) return;
     if (activeFileName) {
-      setTaskName(`S${nextSeq}-${stripExt(activeFileName)}`);
+      setTaskName(stripExt(activeFileName));
     } else {
-      setTaskName(`S${nextSeq}-新建任务`);
+      setTaskName('');
     }
-  }, [nextSeq, activeFileName, nameManuallyEdited]);
+  }, [activeFileName, nameManuallyEdited]);
 
   const idleNodes = useMemo(
     () => nodeStatuses.filter((s) => s.is_idle && s.running_count === 0),
     [nodeStatuses],
   );
+
+  const previewNode = useMemo(() => {
+    if (targetNodeId) return idleNodes.find((n) => n.node_id === targetNodeId) || null;
+    return idleNodes[0] || null;
+  }, [idleNodes, targetNodeId]);
+
+  const previewFinalTitle = useMemo(() => {
+    const base = (taskName.trim() || (activeFileName ? stripExt(activeFileName) : '任务名称')).trim();
+    if (!useSeqRule) return base;
+    if (/^[sS]\d+(?:[-_\s:：.·]|$)/.test(base)) return base;
+    const seq = previewNode?.next_seq || 1;
+    return `S${seq}-${base}`;
+  }, [taskName, activeFileName, useSeqRule, previewNode]);
 
   const handleUploadLocal = async (file: File | undefined) => {
     if (!file) return;
@@ -239,23 +259,22 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
       const maxCount = !localAttachment && fillAllIdle ? Math.min(idleNodes.length, stackItems.length) : 1;
       const res = await apiFetch<{
         dispatched: DispatchedItemResult[];
-        next_seq: number;
       }>('/api/dispatch/fire-stack', {
         method: 'POST',
         body: JSON.stringify({
           attachment_id: localAttachment?.id || undefined,
           stack_item_id: !localAttachment && maxCount === 1 ? activeStackItem?.id : undefined,
           template_id: selectedTemplateId || undefined,
-          name: maxCount === 1 ? taskName.trim() : undefined,
+          name: maxCount === 1 ? taskName.trim() || undefined : undefined,
           description: description.trim(),
           goal: goal.trim(),
           category: category.trim() || undefined,
           node_ids: targetNodeId ? [targetNodeId] : undefined,
           max_count: maxCount,
+          use_seq_rule: useSeqRule,
         }),
       });
       setLastResults(res.dispatched || []);
-      setNextSeq(res.next_seq || nextSeq + 1);
       setLocalAttachment(null);
       setNameManuallyEdited(false);
       notify(
@@ -283,22 +302,6 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
       setAutoFeeder(res.config);
       notify('success', enabled ? '已开启空闲机器自动取栈顶工作表派发' : '已暂停自动派发守护');
       await loadDispatchContext();
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleResetSeq = async () => {
-    const parsed = Math.max(1, Math.floor(Number(seqEditValue) || 1));
-    try {
-      const res = await apiFetch<{ next: number }>('/api/dispatch/seq', {
-        method: 'PUT',
-        body: JSON.stringify({ next_seq: parsed }),
-      });
-      setNextSeq(res.next);
-      setNameManuallyEdited(false);
-      setSeqModalOpen(false);
-      notify('success', `下一发任务编号已校准为 S${res.next}`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     }
@@ -340,11 +343,11 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
           <div>
             <h3 className="text-base font-semibold text-ink">新建开火任务</h3>
             <p className="text-[11px] text-ink-muted mt-0.5">
-              选择任务模板后默认自动从弹夹栈顶挂载工作表，按 S1、S2 单调自增命名并仅派发给无运行中任务的空闲机器。
+              选择任务模板后默认自动挂载弹夹栈顶工作表，派发给空闲机器时可按目标机器现有最大 S 编号自动接续命名。
             </p>
           </div>
           <span className="px-2.5 py-1 rounded-full bg-brand-soft border border-brand/30 text-brand-fg font-mono font-semibold">
-            当前序列 S{nextSeq} · 栈余 {stackItems.length}/{stackCapacity}
+            弹夹栈余 {stackItems.length}/{stackCapacity}
           </span>
         </div>
 
@@ -399,20 +402,25 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
           </p>
         </div>
 
-        {/* 2. 名称（可选）—— 默认 S1-资产文件名称 */}
+        {/* 2. 名称（纯附件文件名 / 自定义名称 + 按规则生成会话标题开关） */}
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <label className="font-medium text-ink">名称（可选 · 默认按 S{nextSeq}-资产文件名 自增）</label>
-            <button
-              type="button"
-              onClick={() => {
-                setSeqEditValue(String(nextSeq));
-                setSeqModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1 text-[11px] text-brand-fg hover:underline"
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="font-medium text-ink">名称（默认填充任务附件名，可自由修改）</label>
+            <label
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer select-none transition-colors ${
+                useSeqRule
+                  ? 'bg-brand-soft/60 border-brand-fg/30 text-brand-fg'
+                  : 'bg-subtle border-line text-ink-secondary hover:text-ink'
+              }`}
+              title="勾选后，任务下发到目标空闲机器时，自动读取该机器已有任务的最大 S 编号 + 1 作为前缀（如已有 S2、S4 则自动命名为 S5-任务名称）"
             >
-              <Settings className="w-3 h-3" /> 校准编号 (当前 S{nextSeq})
-            </button>
+              <input
+                type="checkbox"
+                checked={useSeqRule}
+                onChange={(e) => updateUseSeqRule(e.target.checked)}
+              />
+              <span>按规则生成会话标题 (S&#123;N&#125;-名称)</span>
+            </label>
           </div>
           <input
             value={taskName}
@@ -420,9 +428,24 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
               setTaskName(e.target.value);
               setNameManuallyEdited(true);
             }}
-            placeholder={`例如：S${nextSeq}-资产文件名称`}
+            placeholder={activeFileName ? stripExt(activeFileName) : '输入任务名称，或挂载任务附件后自动带入附件名称'}
             className={`${INPUT_CLS} text-xs font-medium`}
           />
+          {useSeqRule && (
+            <p className="text-[11px] text-ink-muted">
+              {previewNode ? (
+                <>
+                  下发会话标题预览：<span className="font-medium text-ink">{previewNode.node_name}</span> →{' '}
+                  <span className="font-mono font-semibold text-brand-fg">{previewFinalTitle}</span>
+                  <span className="ml-1.5 text-ink-muted">（自动按目标机器已有最高 S 编号递增，忽略旧乱序或非 S 标题）</span>
+                </>
+              ) : (
+                <>
+                  下发后将自动扫描目标空闲机器已有最高 S 编号 + 1 生成标题（如已有 S1~S4 则命名为 S5-任务名，旧数据无需调整）。
+                </>
+              )}
+            </p>
+          )}
         </div>
 
         {/* 3. 任务分类（可选轻量框） */}
@@ -572,7 +595,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
               <option value="">自动挑选空闲无任务机器 ({idleNodes.length} 台可用)</option>
               {idleNodes.map((n) => (
                 <option key={n.node_id} value={n.node_id}>
-                  仅发给：{n.node_name}（空闲）
+                  仅发给：{n.node_name}（空闲{useSeqRule ? ` · 下一发 S${n.next_seq || 1}` : ''}）
                 </option>
               ))}
             </select>
@@ -585,8 +608,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
                   onChange={(e) => setFillAllIdle(e.target.checked)}
                 />
                 <span>
-                  一次性填满 {Math.min(idleNodes.length, stackItems.length)} 台空闲机（连号 S{nextSeq}~S
-                  {nextSeq + Math.min(idleNodes.length, stackItems.length) - 1}）
+                  一次性填满 {Math.min(idleNodes.length, stackItems.length)} 台空闲机（各机按自身序号递增）
                 </span>
               </label>
             )}
@@ -612,7 +634,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
             <div>
               <h3 className="text-sm font-semibold text-ink">空闲机器全自动补弹下发</h3>
               <p className="text-[11px] text-ink-muted mt-0.5">
-                开启后自动检测无运行任务的空闲 ARTEX 节点，自动取栈顶子弹按 S{nextSeq} 规范命名创建任务。
+                开启后自动检测无运行任务的空闲 ARTEX 节点，自动取栈顶子弹并按各节点下一 S 编号命名创建任务。
               </p>
             </div>
             <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-subtle border border-line cursor-pointer shrink-0">
@@ -678,7 +700,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
                         {!ns.reachable
                           ? `离线：${ns.error || '不可达'}`
                           : trulyIdle
-                            ? '无运行中任务 · 可立即派发'
+                            ? `无运行中任务 · 可立即派发（下一发 S${ns.next_seq || 1}）`
                             : `运行中 ${ns.running_count} · 排队 ${ns.queued_count} · 仅对无任务机器派发`}
                       </div>
                     </div>
@@ -727,33 +749,6 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
           </div>
         )}
       </div>
-
-      {/* Calibrate S{N} Sequence Modal */}
-      <Modal
-        open={seqModalOpen}
-        onClose={() => setSeqModalOpen(false)}
-        maxWidth="max-w-sm"
-        title="校准任务自增编号"
-        subtitle="设置下一发新建任务的起始编号（例如填 1 则下一发为 S1-资产文件名）"
-      >
-        <div className="p-4 space-y-3 text-xs">
-          <input
-            type="number"
-            min={1}
-            value={seqEditValue}
-            onChange={(e) => setSeqEditValue(e.target.value)}
-            className={`${INPUT_CLS} text-xs font-mono`}
-          />
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setSeqModalOpen(false)} className={`px-3 py-1.5 ${BTN_SECONDARY}`}>
-              取消
-            </button>
-            <button type="button" onClick={() => void handleResetSeq()} className={`px-3 py-1.5 ${BTN_PRIMARY}`}>
-              确认设置
-            </button>
-          </div>
-        </div>
-      </Modal>
 
       {/* Save As Template Modal */}
       <Modal

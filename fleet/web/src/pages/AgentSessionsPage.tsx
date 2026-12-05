@@ -23,6 +23,7 @@ import {
   Terminal,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import { apiFetch, apiUploadRawFile, openNodeSessionStream, withTokenQuery } from '../api';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -38,11 +39,14 @@ import type {
   ArchivedSearchItem,
   BroadcastResultItem,
   BroadcastTemplateRecord,
+  CanonicalTaskStatus,
   ClusterHighlightsResponse,
   ClusterSummary,
   LLMTemplatePublic,
   NodePublic,
   SessionIndexRecord,
+  StatusHookLogRecord,
+  StatusHookRuleRecord,
   TaskIntentItem,
   TaskLLMRecordItem,
   TaskLLMStateResponse,
@@ -75,8 +79,21 @@ const DEFAULT_QUICK_PHRASES = [
 ];
 const statusLabels: Record<string, string> = {
   running: '运行中', paused: '已暂停', completed: '已完成', done: '已完成',
-  stopped: '已停止', failed: '失败', queued: '排队中', pending: '等待中',
+  stopped: '已停止', failed: '失败', timeout: '已超时', queued: '排队中', pending: '等待中',
+  any: '任意状态',
 };
+
+function canonicalTaskStatus(raw?: string): string {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'running' || s === 'in_progress' || s === 'active') return 'running';
+  if (s === 'done' || s === 'completed' || s === 'success') return 'done';
+  if (s === 'paused') return 'paused';
+  if (s === 'stopped' || s === 'cancelled' || s === 'canceled') return 'stopped';
+  if (s === 'failed' || s === 'error' || s === 'timeout') return 'failed';
+  if (s === 'queued' || s === 'pending') return 'queued';
+  return s;
+}
 
 type SessionChannel =
   | { kind: 'main'; seg?: number }
@@ -287,6 +304,21 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [broadcastTplIsDefault, setBroadcastTplIsDefault] = useState(false);
   const [editingBroadcastTpl, setEditingBroadcastTpl] = useState(false);
   const [savingBroadcastTpl, setSavingBroadcastTpl] = useState(false);
+
+  // Task Status Transition Auto-Prompt Hooks state
+  const [statusHooksModalOpen, setStatusHooksModalOpen] = useState(false);
+  const [statusHookRules, setStatusHookRules] = useState<StatusHookRuleRecord[]>([]);
+  const [statusHookLogs, setStatusHookLogs] = useState<StatusHookLogRecord[]>([]);
+  const [selectedHookId, setSelectedHookId] = useState<string>('hook-running-to-done');
+  const [hookDraftName, setHookDraftName] = useState('');
+  const [hookDraftFrom, setHookDraftFrom] = useState<CanonicalTaskStatus>('running');
+  const [hookDraftTo, setHookDraftTo] = useState<Exclude<CanonicalTaskStatus, 'any'>>('done');
+  const [hookDraftEnabled, setHookDraftEnabled] = useState(false);
+  const [hookDraftPrompt, setHookDraftPrompt] = useState('');
+  const [hookDraftAutoCollect, setHookDraftAutoCollect] = useState(true);
+  const [hookDraftSkipManual, setHookDraftSkipManual] = useState(true);
+  const [savingHookRule, setSavingHookRule] = useState(false);
+  const [creatingCustomHook, setCreatingCustomHook] = useState(false);
   const chatFileRef = useRef<HTMLInputElement>(null);
   const broadcastFileRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -358,6 +390,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           setSelectedBroadcastTplId(def.id);
           setBroadcastText((cur) => cur || def.content);
         }
+      })
+      .catch(() => {});
+    void apiFetch<{ rules: StatusHookRuleRecord[]; logs: StatusHookLogRecord[] }>('/api/sessions/status-hooks')
+      .then((res) => {
+        const list = res.rules || [];
+        setStatusHookRules(list);
+        setStatusHookLogs(res.logs || []);
       })
       .catch(() => {});
     const timer = window.setInterval(() => {
@@ -447,7 +486,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     const q = search.trim().toLowerCase();
     const rows = sessionsIndex.filter((s) => {
       if (nodeFilter && s.node_id !== nodeFilter) return false;
-      if (statusFilter && s.task_status.toLowerCase() !== statusFilter) return false;
+      if (statusFilter && canonicalTaskStatus(s.task_status) !== statusFilter) return false;
       if (!q) return true;
       return (
         s.node_name.toLowerCase().includes(q) ||
@@ -1691,6 +1730,159 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }));
   }, [taskSummaries, snapshots, nodes]);
 
+  const enabledStatusHooksCount = useMemo(
+    () => statusHookRules.filter((r) => r.enabled).length,
+    [statusHookRules],
+  );
+
+  const selectHookIntoDraft = useCallback((rule: StatusHookRuleRecord) => {
+    setCreatingCustomHook(false);
+    setSelectedHookId(rule.id);
+    setHookDraftName(rule.name);
+    setHookDraftFrom(rule.from_status);
+    setHookDraftTo(rule.to_status);
+    setHookDraftEnabled(rule.enabled);
+    setHookDraftPrompt(rule.prompt);
+    setHookDraftAutoCollect(rule.auto_collect_after);
+    setHookDraftSkipManual(rule.skip_manual_action);
+  }, []);
+
+  const loadStatusHooksData = useCallback(
+    async (preserveSelection = true) => {
+      try {
+        const res = await apiFetch<{ rules: StatusHookRuleRecord[]; logs: StatusHookLogRecord[] }>(
+          '/api/sessions/status-hooks',
+        );
+        const list = res.rules || [];
+        setStatusHookRules(list);
+        setStatusHookLogs(res.logs || []);
+        if (list.length > 0 && !creatingCustomHook) {
+          const hit = preserveSelection ? list.find((r) => r.id === selectedHookId) || list[0] : list[0];
+          if (hit) selectHookIntoDraft(hit);
+        }
+      } catch (err) {
+        notify('error', err instanceof Error ? err.message : String(err));
+      }
+    },
+    [creatingCustomHook, notify, selectHookIntoDraft, selectedHookId],
+  );
+
+  const openStatusHooksModal = async () => {
+    setStatusHooksModalOpen(true);
+    await loadStatusHooksData(true);
+  };
+
+  const handleToggleHookRuleQuick = async (rule: StatusHookRuleRecord, nextEnabled: boolean) => {
+    try {
+      const res = await apiFetch<{ rule: StatusHookRuleRecord; rules: StatusHookRuleRecord[] }>(
+        '/api/sessions/status-hooks',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            id: rule.id,
+            name: rule.name,
+            from_status: rule.from_status,
+            to_status: rule.to_status,
+            enabled: nextEnabled,
+            prompt: rule.prompt,
+            auto_collect_after: rule.auto_collect_after,
+            skip_manual_action: rule.skip_manual_action,
+          }),
+        },
+      );
+      setStatusHookRules(res.rules || []);
+      if (selectedHookId === rule.id && !creatingCustomHook) {
+        setHookDraftEnabled(nextEnabled);
+      }
+      notify('success', `${nextEnabled ? '已启用' : '已关闭'}规则「${rule.name}」`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSaveHookDraft = async () => {
+    if (!hookDraftPrompt.trim()) {
+      notify('error', '请填写状态切换后自动发送给主 Agent 的提示词');
+      return;
+    }
+    setSavingHookRule(true);
+    try {
+      const res = await apiFetch<{ rule: StatusHookRuleRecord; rules: StatusHookRuleRecord[] }>(
+        '/api/sessions/status-hooks',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            id: creatingCustomHook ? undefined : selectedHookId,
+            name: hookDraftName.trim() || `${statusLabels[hookDraftFrom] || hookDraftFrom} → ${statusLabels[hookDraftTo] || hookDraftTo}`,
+            from_status: hookDraftFrom,
+            to_status: hookDraftTo,
+            enabled: hookDraftEnabled,
+            prompt: hookDraftPrompt.trim(),
+            auto_collect_after: hookDraftAutoCollect,
+            skip_manual_action: hookDraftSkipManual,
+          }),
+        },
+      );
+      setStatusHookRules(res.rules || []);
+      selectHookIntoDraft(res.rule);
+      notify('success', `已保存规则「${res.rule.name}」`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingHookRule(false);
+    }
+  };
+
+  const handleDeleteCustomHook = async (id: string) => {
+    try {
+      const res = await apiFetch<{ rules: StatusHookRuleRecord[] }>(
+        `/api/sessions/status-hooks/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+      );
+      const list = res.rules || [];
+      setStatusHookRules(list);
+      if (list.length > 0) selectHookIntoDraft(list[0]);
+      notify('success', '已删除自定义状态触发规则');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSaveHookPromptAsTemplate = async () => {
+    if (!hookDraftPrompt.trim()) {
+      notify('error', '当前提示词为空');
+      return;
+    }
+    const tplName = (hookDraftName.trim() || '状态自动指令模板').slice(0, 40);
+    try {
+      const res = await apiFetch<{ templates: BroadcastTemplateRecord[] }>(
+        '/api/sessions/broadcast-templates',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: tplName,
+            content: hookDraftPrompt.trim(),
+            is_default: false,
+          }),
+        },
+      );
+      setBroadcastTemplates(res.templates || []);
+      notify('success', `已将当前提示词保存至模板库「${tplName}」`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleClearHookLogs = async () => {
+    try {
+      await apiFetch('/api/sessions/status-hooks-logs', { method: 'DELETE' });
+      setStatusHookLogs([]);
+      notify('success', '已清空自动触发历史记录');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const nodePicker = (
     <select aria-label="节点筛选" value={nodeFilter} onChange={(e) => setNodeFilter(e.target.value)}
       className={`${SELECT_CLS} min-w-0 h-8 px-1.5 text-xs`}>
@@ -1716,6 +1908,23 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
+          <button
+            type="button"
+            onClick={() => void openStatusHooksModal()}
+            className={`px-3.5 py-2 flex items-center gap-1.5 ${
+              enabledStatusHooksCount > 0 ? BTN_ACCENT : BTN_SECONDARY
+            }`}
+            title="配置任务状态变更（如 运行中 → 已完成）时自动下发给主 Agent 的提示词规则"
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span>状态自动指令</span>
+            {enabledStatusHooksCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                {enabledStatusHooksCount}
+              </span>
+            )}
+          </button>
+
           <button
             type="button"
             disabled={collecting || nodes.length === 0}
@@ -1850,8 +2059,19 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                 <select aria-label="状态筛选" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}
                   className={`${SELECT_CLS} min-w-0 h-8 px-1 text-xs`}>
                   <option value="">全部状态</option>
-                  {Array.from(new Set(sessionsIndex.map((s) => s.task_status.toLowerCase()).filter(Boolean))).map((status) => (
-                    <option key={status} value={status}>{statusLabels[status] || status}</option>
+                  {(
+                    [
+                      { value: 'running', label: '运行中' },
+                      { value: 'done', label: '已完成' },
+                      { value: 'paused', label: '已暂停' },
+                      { value: 'stopped', label: '已停止' },
+                      { value: 'failed', label: '失败 / 超时' },
+                      { value: 'queued', label: '排队中' },
+                    ] as const
+                  ).map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
                   ))}
                 </select>
                 <select aria-label="任务排序" value={sort} onChange={(e) => setSort(e.target.value)}
@@ -4281,6 +4501,316 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               <Megaphone className="w-3.5 h-3.5" />
               {broadcastSending ? '正在并发群发…' : `立即群发 (${checkedList.length} 个任务)`}
             </button>
+          </div>
+        </div>
+      </Modal>
+      {/* Status Transition Auto-Prompt Rules Modal */}
+      <Modal
+        open={statusHooksModalOpen}
+        onClose={() => setStatusHooksModalOpen(false)}
+        maxWidth="max-w-4xl"
+        title="任务状态变更自动指令（生命周期自动会话）"
+        subtitle="当检测到子节点任务发生指定状态切换（如 运行中 → 已完成）时，自动向该任务主 Agent 下发可自定义的模板指令，并在回复完成后自动归集最新战果与凭据。首次开启不误触历史存量任务。"
+      >
+        <div className="p-5 space-y-4 text-xs">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            {/* Left Column: Transition Rules List */}
+            <div className="lg:col-span-5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-ink">1. 状态流转触发规则</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreatingCustomHook(true);
+                    setHookDraftName('');
+                    setHookDraftFrom('running');
+                    setHookDraftTo('done');
+                    setHookDraftEnabled(true);
+                    setHookDraftPrompt('');
+                    setHookDraftAutoCollect(true);
+                    setHookDraftSkipManual(true);
+                  }}
+                  className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                >
+                  <Plus className="w-3 h-3" /> 自定义流转规则
+                </button>
+              </div>
+
+              <div className="space-y-2 max-h-80 overflow-y-auto pr-0.5">
+                {statusHookRules.map((rule) => {
+                  const selected = !creatingCustomHook && selectedHookId === rule.id;
+                  return (
+                    <div
+                      key={rule.id}
+                      onClick={() => selectHookIntoDraft(rule)}
+                      className={`rounded-xl border p-3 cursor-pointer transition-colors space-y-1.5 ${
+                        selected
+                          ? 'border-brand bg-brand-soft/40'
+                          : 'border-line bg-subtle/30 hover:bg-subtle/70'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-ink truncate">{rule.name}</span>
+                        <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                          <label className="inline-flex items-center gap-1 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={rule.enabled}
+                              onChange={(e) => void handleToggleHookRuleQuick(rule, e.target.checked)}
+                            />
+                            <span
+                              className={`text-[11px] font-semibold ${
+                                rule.enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-ink-muted'
+                              }`}
+                            >
+                              {rule.enabled ? '已开启' : '未启用'}
+                            </span>
+                          </label>
+                          {!rule.is_builtin && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteCustomHook(rule.id)}
+                              className="text-ink-muted hover:text-rose-500"
+                              title="删除此自定义规则"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 text-[11px]">
+                        <span className="px-2 py-0.5 rounded bg-surface border border-line font-medium text-ink-secondary">
+                          {statusLabels[rule.from_status] || rule.from_status}
+                        </span>
+                        <span className="text-ink-muted">→</span>
+                        <span className="px-2 py-0.5 rounded bg-surface border border-line font-medium text-brand-fg">
+                          {statusLabels[rule.to_status] || rule.to_status}
+                        </span>
+                      </div>
+
+                      <p className="text-[11px] text-ink-muted line-clamp-2">{rule.prompt}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Right Column: Rule Prompt & Template Editor */}
+            <div className="lg:col-span-7 rounded-xl border border-line bg-subtle/20 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2.5">
+                <span className="font-semibold text-ink">
+                  {creatingCustomHook ? '新建自定义状态流转规则' : `2. 编辑规则：${hookDraftName || '未命名规则'}`}
+                </span>
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface border border-line cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={hookDraftEnabled}
+                    onChange={(e) => setHookDraftEnabled(e.target.checked)}
+                  />
+                  <span className="font-semibold text-ink">保存时启用此规则</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div className="space-y-1">
+                  <label className="text-[11px] text-ink-secondary">规则名称</label>
+                  <input
+                    value={hookDraftName}
+                    onChange={(e) => setHookDraftName(e.target.value)}
+                    placeholder="例如：运行完成自动复核收口"
+                    className={`${INPUT_CLS} h-8 text-xs`}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-ink-secondary">切换前状态</label>
+                  <select
+                    value={hookDraftFrom}
+                    disabled={!creatingCustomHook && Boolean(statusHookRules.find((r) => r.id === selectedHookId)?.is_builtin)}
+                    onChange={(e) => setHookDraftFrom(e.target.value as CanonicalTaskStatus)}
+                    className={`${SELECT_CLS} h-8 text-xs`}
+                  >
+                    <option value="running">运行中</option>
+                    <option value="paused">已暂停</option>
+                    <option value="queued">排队中</option>
+                    <option value="any">任意前置状态</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-ink-secondary">切换后目标状态</label>
+                  <select
+                    value={hookDraftTo}
+                    disabled={!creatingCustomHook && Boolean(statusHookRules.find((r) => r.id === selectedHookId)?.is_builtin)}
+                    onChange={(e) => setHookDraftTo(e.target.value as Exclude<CanonicalTaskStatus, 'any'>)}
+                    className={`${SELECT_CLS} h-8 text-xs`}
+                  >
+                    <option value="done">已完成</option>
+                    <option value="paused">已暂停</option>
+                    <option value="failed">失败 / 超时</option>
+                    <option value="stopped">已停止</option>
+                    <option value="running">运行中</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Template Quick-Apply Bar */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-ink-secondary">快速套用自定义信息模板（点击填入下方输入框）：</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveHookPromptAsTemplate()}
+                    className="text-[11px] text-brand-fg hover:underline"
+                  >
+                    + 将当前提示词沉淀到模板库
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {broadcastTemplates.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => setHookDraftPrompt(tpl.content)}
+                      className={`px-2.5 py-1 text-[11px] ${BTN_SECONDARY}`}
+                    >
+                      {tpl.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Prompt Body */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="font-medium text-ink">自动发送给主 Agent 的提示词内容 *</label>
+                  <div className="flex flex-wrap items-center gap-1 text-[10px] text-ink-muted">
+                    <span>可用变量：</span>
+                    {['{task_name}', '{node_name}', '{from_status}', '{to_status}'].map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => setHookDraftPrompt((cur) => `${cur}${cur ? ' ' : ''}${v}`)}
+                        className="px-1.5 py-0.5 rounded bg-surface border border-line font-mono hover:text-ink"
+                      >
+                        {v}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <textarea
+                  rows={5}
+                  value={hookDraftPrompt}
+                  onChange={(e) => setHookDraftPrompt(e.target.value)}
+                  placeholder="输入状态切换后自动发给该任务主 Agent 的指令..."
+                  className={`${TEXTAREA_CLS} text-xs`}
+                />
+              </div>
+
+              <div className="space-y-1.5 pt-1">
+                <label className="flex items-center gap-2 text-ink-secondary cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={hookDraftAutoCollect}
+                    onChange={(e) => setHookDraftAutoCollect(e.target.checked)}
+                  />
+                  <span>Agent 回复结束后，自动同步该任务最新战果汇总与凭据池数据</span>
+                </label>
+                <label className="flex items-center gap-2 text-ink-secondary cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={hookDraftSkipManual}
+                    onChange={(e) => setHookDraftSkipManual(e.target.checked)}
+                  />
+                  <span>人工在控制面板手动点击「暂停 / 停止」时不触发（仅任务自行切换状态时触发）</span>
+                </label>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-line">
+                <button
+                  type="button"
+                  disabled={savingHookRule}
+                  onClick={() => void handleSaveHookDraft()}
+                  className={`px-4 py-1.5 font-semibold ${BTN_PRIMARY}`}
+                >
+                  {savingHookRule ? '保存中…' : '保存当前规则配置'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Recent Auto-Trigger Execution Logs */}
+          <div className="pt-3 border-t border-line space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-ink">最近自动触发下发记录 ({statusHookLogs.length})</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void loadStatusHooksData(true)}
+                  className={`px-2 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                >
+                  <RefreshCw className="w-3 h-3" /> 刷新记录
+                </button>
+                {statusHookLogs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearHookLogs()}
+                    className={`px-2 py-1 text-[11px] ${BTN_SECONDARY}`}
+                  >
+                    清空记录
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {statusHookLogs.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-line py-5 text-center text-ink-muted">
+                暂无自动触发记录（启用上方规则后，后台每 30s 巡检发现状态跳变即会自动向对应任务主 Agent 发送指令）。
+              </div>
+            ) : (
+              <div className="rounded-lg border border-line max-h-40 overflow-y-auto divide-y divide-line">
+                {statusHookLogs.map((log) => (
+                  <div key={log.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium text-ink">{log.node_name}</span>
+                        <span className="font-mono text-brand-fg">{log.task_name}</span>
+                        <span className="text-[11px] text-ink-muted">
+                          ({statusLabels[log.from_status] || log.from_status} →{' '}
+                          {statusLabels[log.to_status] || log.to_status})
+                        </span>
+                        <span className="text-[11px] text-ink-muted">· {log.rule_name}</span>
+                      </div>
+                      <div className="text-[11px] text-ink-muted truncate">
+                        {log.error ? `异常：${log.error}` : log.prompt_preview}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-[11px] text-ink-muted tabular-nums">
+                        {new Date(log.triggered_at).toLocaleTimeString()}
+                      </span>
+                      <StatusBadge
+                        status={
+                          log.status === 'sent'
+                            ? 'success'
+                            : log.status === 'failed'
+                              ? 'failed'
+                              : 'deploying'
+                        }
+                        label={
+                          log.status === 'sent'
+                            ? '已送达'
+                            : log.status === 'retrying'
+                              ? '忙碌重试中'
+                              : log.status === 'failed'
+                                ? '失败'
+                                : '发送中'
+                        }
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </Modal>

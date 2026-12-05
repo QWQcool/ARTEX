@@ -16,6 +16,7 @@ import type {
   AuthType,
   BackupRecord,
   BroadcastTemplateRecord,
+  CanonicalTaskStatus,
   DeployMode,
   DispatchRecord,
   DispatchedAssetTargetRecord,
@@ -61,6 +62,8 @@ import type {
   ReconRunSummary,
   ScopeKindMode,
   SessionIndexRecord,
+  StatusHookLogRecord,
+  StatusHookRuleRecord,
   Sub2ApiConfigPatch,
   Sub2ApiConfigPublic,
   Sub2ApiSecrets,
@@ -83,6 +86,32 @@ export const DEFAULT_ENABLED_MODULES: FleetEnabledModules = {
   cluster: true,
   logs: true,
 };
+
+export function normalizeTaskLifecycleStatus(rawStatus: unknown): Exclude<CanonicalTaskStatus, 'any'> | '' {
+  const s = String(rawStatus || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'running' || s === 'in_progress' || s === 'active') return 'running';
+  if (s === 'done' || s === 'completed' || s === 'success') return 'done';
+  if (s === 'paused') return 'paused';
+  if (s === 'stopped' || s === 'cancelled' || s === 'canceled') return 'stopped';
+  if (s === 'failed' || s === 'error' || s === 'timeout') return 'failed';
+  if (s === 'queued' || s === 'pending') return 'queued';
+  return '';
+}
+
+export function computeNextNodeTaskSeq(names: string[]): number {
+  let maxSeq = 0;
+  for (const raw of names) {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) continue;
+    const m = /^[sS](\d+)(?:[-_\s:：.·]|$)/.exec(trimmed);
+    if (m) {
+      const n = Number.parseInt(m[1], 10);
+      if (Number.isSafeInteger(n) && n > maxSeq) maxSeq = n;
+    }
+  }
+  return maxSeq + 1;
+}
 
 export function normalizeEnabledModules(raw: unknown): FleetEnabledModules {
   const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
@@ -600,6 +629,34 @@ export class FleetDB {
         secret_hash TEXT PRIMARY KEY,
         harvested_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS task_status_baseline (
+        node_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        last_status TEXT NOT NULL,
+        manual_target_status TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (node_id, task_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS status_hook_logs (
+        id TEXT PRIMARY KEY,
+        rule_id TEXT NOT NULL,
+        rule_name TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        node_name TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        task_name TEXT NOT NULL,
+        from_status TEXT NOT NULL,
+        to_status TEXT NOT NULL,
+        prompt_preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        error TEXT NOT NULL DEFAULT '',
+        triggered_at TEXT NOT NULL,
+        completed_at TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_status_hook_logs_ts ON status_hook_logs(triggered_at DESC);
     `);
 
     this.seedDefaultAssetTemplate();
@@ -3599,5 +3656,302 @@ export class FleetDB {
     }
     this.saveBroadcastTemplatesList(next);
     return true;
+  }
+
+  computeNextSeqForNode(nodeId: string, remoteTaskNames: string[] = []): number {
+    const sessRows = this.db
+      .prepare('SELECT task_name FROM session_index WHERE node_id = ?')
+      .all(nodeId) as Array<{ task_name: string }>;
+    const dispRows = this.db
+      .prepare('SELECT group_label FROM dispatch_records WHERE node_id = ?')
+      .all(nodeId) as Array<{ group_label: string }>;
+    const names = [
+      ...remoteTaskNames,
+      ...sessRows.map((r) => String(r.task_name || '')),
+      ...dispRows.map((r) => String(r.group_label || '')),
+    ];
+    return computeNextNodeTaskSeq(names);
+  }
+
+  private defaultStatusHookRules(ts = nowIso()): StatusHookRuleRecord[] {
+    return [
+      {
+        id: 'hook-running-to-done',
+        name: '运行完成自动复核收口',
+        from_status: 'running',
+        to_status: 'done',
+        enabled: false,
+        prompt:
+          '任务已进入完成状态。请对本任务全过程做最终复核盘点：1) 汇总所有已获取的凭据/API Key 及其存活状态、可用模型与结论；2) 按结构化 Markdown 表格输出最终有效成果清单；3) 若有高复用价值的完整链路，请总结保存为可复用 skill。',
+        auto_collect_after: true,
+        skip_manual_action: true,
+        is_builtin: true,
+        updated_at: ts,
+      },
+      {
+        id: 'hook-running-to-paused',
+        name: '进入暂停自动汇报卡点',
+        from_status: 'running',
+        to_status: 'paused',
+        enabled: false,
+        prompt:
+          '检测到任务已进入暂停状态。请简要说明当前暂停或等待决策的具体原因、已验证的关键进展，以及你建议的最小授权方案。',
+        auto_collect_after: true,
+        skip_manual_action: true,
+        is_builtin: true,
+        updated_at: ts,
+      },
+      {
+        id: 'hook-running-to-failed',
+        name: '失败或超时抢救盘点',
+        from_status: 'running',
+        to_status: 'failed',
+        enabled: false,
+        prompt:
+          '检测到任务异常或超时结束。请立即抢救性盘点目前已确认有效的全部阶段成果、凭据/Key 清单，以及尚未测完的高价值目标。',
+        auto_collect_after: true,
+        skip_manual_action: true,
+        is_builtin: true,
+        updated_at: ts,
+      },
+      {
+        id: 'hook-paused-to-running',
+        name: '恢复运行补充约束',
+        from_status: 'paused',
+        to_status: 'running',
+        enabled: false,
+        prompt: '任务已恢复运行。请优先围绕高确定性目标推进，及时收敛低收益长尾支线。',
+        auto_collect_after: false,
+        skip_manual_action: false,
+        is_builtin: true,
+        updated_at: ts,
+      },
+    ];
+  }
+
+  private saveStatusHookRulesList(list: StatusHookRuleRecord[]): void {
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES ('status_hook_rules', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(JSON.stringify(list), nowIso());
+  }
+
+  listStatusHookRules(): StatusHookRuleRecord[] {
+    const row = this.db
+      .prepare("SELECT value FROM settings WHERE key = 'status_hook_rules'")
+      .get() as { value?: string } | undefined;
+    const builtins = this.defaultStatusHookRules();
+    if (!row?.value) {
+      this.saveStatusHookRulesList(builtins);
+      return builtins;
+    }
+    const parsed = parseJsonObject<StatusHookRuleRecord[]>(row.value, []);
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      this.saveStatusHookRulesList(builtins);
+      return builtins;
+    }
+    return parsed;
+  }
+
+  seedStatusBaselineFromKnownTasks(): void {
+    const ts = nowIso();
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO task_status_baseline (node_id, task_id, last_status, manual_target_status, updated_at)
+       VALUES (?, ?, ?, '', ?)`,
+    );
+    this.withWriteTransaction(() => {
+      for (const s of this.listSessionIndex()) {
+        const st = normalizeTaskLifecycleStatus(s.task_status);
+        if (s.node_id && s.task_id && st) {
+          stmt.run(s.node_id, s.task_id, st, ts);
+        }
+      }
+      for (const snap of this.listSnapshots()) {
+        for (const t of snap.tasks || []) {
+          const tid = String(t.id ?? t.task_id ?? '').trim();
+          const st = normalizeTaskLifecycleStatus(t.status ?? t.task_status);
+          if (snap.node_id && tid && st) {
+            stmt.run(snap.node_id, tid, st, ts);
+          }
+        }
+      }
+    });
+  }
+
+  upsertStatusHookRule(input: {
+    id?: string;
+    name: string;
+    from_status: CanonicalTaskStatus;
+    to_status: Exclude<CanonicalTaskStatus, 'any'>;
+    enabled: boolean;
+    prompt: string;
+    auto_collect_after?: boolean;
+    skip_manual_action?: boolean;
+  }): StatusHookRuleRecord {
+    const list = this.listStatusHookRules();
+    const ts = nowIso();
+    const id = input.id?.trim() || crypto.randomUUID();
+    const idx = list.findIndex((r) => r.id === id);
+    const prev = idx >= 0 ? list[idx] : undefined;
+    const record: StatusHookRuleRecord = {
+      id,
+      name: input.name.trim() || `${input.from_status} → ${input.to_status}`,
+      from_status: input.from_status,
+      to_status: input.to_status,
+      enabled: Boolean(input.enabled),
+      prompt: input.prompt.trim(),
+      auto_collect_after: input.auto_collect_after !== undefined ? Boolean(input.auto_collect_after) : (prev?.auto_collect_after ?? true),
+      skip_manual_action: input.skip_manual_action !== undefined ? Boolean(input.skip_manual_action) : (prev?.skip_manual_action ?? true),
+      is_builtin: prev?.is_builtin ?? false,
+      updated_at: ts,
+    };
+    if (idx >= 0) {
+      list[idx] = record;
+    } else {
+      list.push(record);
+    }
+    this.saveStatusHookRulesList(list);
+    if (record.enabled && !prev?.enabled) {
+      this.seedStatusBaselineFromKnownTasks();
+    }
+    return record;
+  }
+
+  deleteStatusHookRule(id: string): boolean {
+    const list = this.listStatusHookRules();
+    const target = list.find((r) => r.id === id);
+    if (!target || target.is_builtin) return false;
+    const next = list.filter((r) => r.id !== id);
+    this.saveStatusHookRulesList(next);
+    return true;
+  }
+
+  getTaskStatusBaseline(
+    nodeId: string,
+    taskId: string,
+  ): { last_status: string; manual_target_status: string } | null {
+    const row = this.db
+      .prepare('SELECT last_status, manual_target_status FROM task_status_baseline WHERE node_id = ? AND task_id = ?')
+      .get(nodeId, taskId) as { last_status: string; manual_target_status: string } | undefined;
+    return row || null;
+  }
+
+  setTaskStatusBaseline(nodeId: string, taskId: string, status: string, manualTargetStatus = ''): void {
+    this.db
+      .prepare(
+        `INSERT INTO task_status_baseline (node_id, task_id, last_status, manual_target_status, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(node_id, task_id) DO UPDATE SET
+           last_status = excluded.last_status,
+           manual_target_status = excluded.manual_target_status,
+           updated_at = excluded.updated_at`,
+      )
+      .run(nodeId, taskId, status, manualTargetStatus, nowIso());
+  }
+
+  markTaskManualTargetStatus(nodeId: string, taskId: string, targetStatus: string): void {
+    const existing = this.getTaskStatusBaseline(nodeId, taskId);
+    const ts = nowIso();
+    if (existing) {
+      this.db
+        .prepare('UPDATE task_status_baseline SET manual_target_status = ?, updated_at = ? WHERE node_id = ? AND task_id = ?')
+        .run(targetStatus, ts, nodeId, taskId);
+    } else {
+      this.db
+        .prepare(
+          'INSERT INTO task_status_baseline (node_id, task_id, last_status, manual_target_status, updated_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run(nodeId, taskId, targetStatus, targetStatus, ts);
+    }
+  }
+
+  addStatusHookLog(input: {
+    rule_id: string;
+    rule_name: string;
+    node_id: string;
+    node_name: string;
+    task_id: string;
+    task_name: string;
+    from_status: string;
+    to_status: string;
+    prompt_preview: string;
+  }): StatusHookLogRecord {
+    const id = crypto.randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO status_hook_logs (
+          id, rule_id, rule_name, node_id, node_name, task_id, task_name,
+          from_status, to_status, prompt_preview, status, error, triggered_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, '')`,
+      )
+      .run(
+        id,
+        input.rule_id,
+        input.rule_name,
+        input.node_id,
+        input.node_name,
+        input.task_id,
+        input.task_name,
+        input.from_status,
+        input.to_status,
+        input.prompt_preview.slice(0, 240),
+        ts,
+      );
+    return {
+      id,
+      ...input,
+      prompt_preview: input.prompt_preview.slice(0, 240),
+      status: 'pending',
+      error: '',
+      triggered_at: ts,
+      completed_at: '',
+    };
+  }
+
+  updateStatusHookLog(
+    id: string,
+    patch: { status: 'pending' | 'sent' | 'retrying' | 'failed'; error?: string; completed?: boolean },
+  ): void {
+    const completedAt = patch.completed ? nowIso() : '';
+    this.db
+      .prepare(
+        `UPDATE status_hook_logs SET
+          status = ?,
+          error = ?,
+          completed_at = CASE WHEN ? <> '' THEN ? ELSE completed_at END
+         WHERE id = ?`,
+      )
+      .run(patch.status, patch.error || '', completedAt, completedAt, id);
+  }
+
+  listStatusHookLogs(limit = 50): StatusHookLogRecord[] {
+    const clamp = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    const rows = this.db
+      .prepare('SELECT * FROM status_hook_logs ORDER BY triggered_at DESC LIMIT ?')
+      .all(clamp) as Row[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      rule_id: String(r.rule_id),
+      rule_name: String(r.rule_name),
+      node_id: String(r.node_id),
+      node_name: String(r.node_name),
+      task_id: String(r.task_id),
+      task_name: String(r.task_name),
+      from_status: String(r.from_status),
+      to_status: String(r.to_status),
+      prompt_preview: String(r.prompt_preview || ''),
+      status: (r.status as StatusHookLogRecord['status']) || 'pending',
+      error: String(r.error || ''),
+      triggered_at: String(r.triggered_at),
+      completed_at: String(r.completed_at || ''),
+    }));
+  }
+
+  clearStatusHookLogs(): number {
+    const info = this.db.prepare('DELETE FROM status_hook_logs').run();
+    return Number(info.changes);
   }
 }

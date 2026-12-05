@@ -83,7 +83,18 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
     const q = search.trim().toLowerCase();
     return items.filter((item) => {
       if (nodeFilter && item.node_id !== nodeFilter) return false;
-      if (statusFilter && item.task_status.toLowerCase() !== statusFilter.toLowerCase()) return false;
+      if (statusFilter) {
+        const st = item.task_status.toLowerCase();
+        if (statusFilter === 'done') {
+          if (st !== 'done' && st !== 'completed' && st !== 'success') return false;
+        } else if (statusFilter === 'failed') {
+          if (st !== 'failed' && st !== 'error' && st !== 'timeout') return false;
+        } else if (statusFilter === 'queued') {
+          if (st !== 'queued' && st !== 'pending') return false;
+        } else if (st !== statusFilter.toLowerCase()) {
+          return false;
+        }
+      }
       if (!q) return true;
       return (
         item.node_name.toLowerCase().includes(q) ||
@@ -263,11 +274,11 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
           >
             <option value="">全部状态</option>
             <option value="running">运行中</option>
-            <option value="done">已完成 (done)</option>
-            <option value="completed">已完成</option>
+            <option value="done">已完成</option>
             <option value="paused">已暂停</option>
             <option value="stopped">已停止</option>
-            <option value="failed">失败</option>
+            <option value="failed">失败 / 超时</option>
+            <option value="queued">排队中</option>
           </select>
         </div>
         <div className="relative flex-1 min-w-52">

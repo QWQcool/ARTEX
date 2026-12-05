@@ -5,7 +5,12 @@ import path from 'node:path';
 import { probeDirectArtexUrl, type ArtexClient } from './artex-client.js';
 import type { FleetConfig } from './config.js';
 import { generateArtexPassword, generateRandomSecret, sha256File } from './crypto.js';
-import { normalizeHeartbeatSeconds, normalizeTargetGatePair, type FleetDB } from './db.js';
+import {
+  normalizeHeartbeatSeconds,
+  normalizeTargetGatePair,
+  normalizeTaskLifecycleStatus,
+  type FleetDB,
+} from './db.js';
 import {
   buildMultiGroupDispatchPlan,
   formatAttachmentsDescriptionBlock,
@@ -43,6 +48,7 @@ import type {
   NodePublic,
   NodeSecrets,
   SessionIndexRecord,
+  StatusHookRuleRecord,
   TargetGateMode,
   TaskCredentialInput,
 } from './types.js';
@@ -1224,6 +1230,7 @@ export class FleetOrchestrator {
       const snap = await this.artexClient.fetchClusterSnapshot(node);
       if (this.pendingSnapshots.get(node.id) === request) {
         this.db.upsertSnapshot({ ...snap, node_id: node.id, synced_at: nowIso(), sync_error: '' });
+        this.evaluateTaskStatusTransitions(node, snap.tasks);
       }
       return snap;
     } catch (err) {
@@ -1772,6 +1779,7 @@ export class FleetOrchestrator {
             collected_at: nowIso(),
             error: '',
           });
+          this.evaluateTaskStatusTransitions(node, [task]);
           collected++;
         });
       } catch (err) {
@@ -1976,6 +1984,8 @@ export class FleetOrchestrator {
   }
 
   async suspendTask(node: NodePublic, taskId: string, action: 'pause' | 'resume' | 'stop') {
+    const manualStatus = action === 'pause' ? 'paused' : action === 'stop' ? 'stopped' : 'running';
+    this.db.markTaskManualTargetStatus(node.id, taskId, manualStatus);
     const status = await this.artexClient.suspendTask(node, taskId, action);
     for (const suspended of this.sessionReads) suspended.add(`${node.id}:${taskId}`);
     this.pendingSnapshots.delete(node.id);
@@ -1985,6 +1995,170 @@ export class FleetOrchestrator {
       this.db.recordTaskSuspension(node.id, taskId, status);
     }
     return { ok: true, status };
+  }
+
+  evaluateTaskStatusTransitions(node: NodePublic, tasks: Array<Record<string, unknown>>): void {
+    if (!Array.isArray(tasks) || tasks.length === 0) return;
+    let rules: StatusHookRuleRecord[] = [];
+    try {
+      rules = this.db.listStatusHookRules();
+    } catch {
+      return;
+    }
+    const enabledRules = rules.filter((r) => r.enabled && r.prompt.trim() !== '');
+
+    for (const t of tasks) {
+      const taskId = String(t.id ?? t.task_id ?? '').trim();
+      if (!taskId) continue;
+      const curStatus = normalizeTaskLifecycleStatus(t.status ?? t.task_status);
+      if (!curStatus) continue;
+      const taskName = String(t.name ?? t.task_name ?? t.description ?? `Task #${taskId}`).trim();
+
+      let baseline: { last_status: string; manual_target_status: string } | null = null;
+      try {
+        baseline = this.db.getTaskStatusBaseline(node.id, taskId);
+      } catch {
+        return;
+      }
+
+      if (!baseline) {
+        try {
+          this.db.setTaskStatusBaseline(node.id, taskId, curStatus, '');
+        } catch {
+          // ignore closed db during test teardown
+        }
+        continue;
+      }
+
+      if (baseline.last_status === curStatus) {
+        continue;
+      }
+
+      const prevStatus = baseline.last_status;
+      const wasManual = baseline.manual_target_status === curStatus;
+      try {
+        this.db.setTaskStatusBaseline(node.id, taskId, curStatus, '');
+      } catch {
+        return;
+      }
+
+      if (enabledRules.length === 0) continue;
+
+      for (const rule of enabledRules) {
+        const fromMatches = rule.from_status === 'any' || rule.from_status === prevStatus;
+        if (!fromMatches || rule.to_status !== curStatus) continue;
+        if (rule.skip_manual_action && wasManual) continue;
+        void this.dispatchStatusHookPrompt(node, taskId, taskName, prevStatus, curStatus, rule);
+      }
+    }
+  }
+
+  private async dispatchStatusHookPrompt(
+    node: NodePublic,
+    taskId: string,
+    taskName: string,
+    fromStatus: string,
+    toStatus: string,
+    rule: StatusHookRuleRecord,
+  ): Promise<void> {
+    const renderedPrompt = rule.prompt
+      .replace(/\{task_name\}/g, taskName)
+      .replace(/\{task_id\}/g, taskId)
+      .replace(/\{node_name\}/g, node.name)
+      .replace(/\{from_status\}/g, fromStatus)
+      .replace(/\{to_status\}/g, toStatus)
+      .trim();
+    if (!renderedPrompt) return;
+
+    let logRec;
+    try {
+      logRec = this.db.addStatusHookLog({
+        rule_id: rule.id,
+        rule_name: rule.name,
+        node_id: node.id,
+        node_name: node.name,
+        task_id: taskId,
+        task_name: taskName,
+        from_status: fromStatus,
+        to_status: toStatus,
+        prompt_preview: renderedPrompt,
+      });
+    } catch {
+      return;
+    }
+
+    const sleepUnref = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, ms);
+        t.unref();
+      });
+
+    const maxAttempts = 4;
+    let sent = false;
+    let lastErr = '';
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        await this.artexClient.sendChatMessage(node, taskId, renderedPrompt);
+        sent = true;
+        break;
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : String(err);
+        const isBusy = /409|processing|busy/i.test(lastErr);
+        if (!isBusy || attempt === maxAttempts) break;
+        try {
+          this.db.updateStatusHookLog(logRec.id, { status: 'retrying', error: lastErr });
+        } catch {
+          return;
+        }
+        await sleepUnref(12_000 * attempt);
+      }
+    }
+
+    try {
+      if (!sent) {
+        this.db.updateStatusHookLog(logRec.id, { status: 'failed', error: lastErr, completed: true });
+        this.db.addLog({
+          level: 'warn',
+          category: 'session',
+          node_id: node.id,
+          node_name: node.name,
+          title: `状态自动指令发送失败：${taskName} (${fromStatus} → ${toStatus})`,
+          detail: lastErr,
+        });
+        return;
+      }
+
+      this.db.updateStatusHookLog(logRec.id, { status: 'sent', completed: true });
+      this.db.addLog({
+        level: 'info',
+        category: 'session',
+        node_id: node.id,
+        node_name: node.name,
+        title: `状态自动指令已下发：${taskName} (${fromStatus} → ${toStatus})`,
+        detail: `[${rule.name}] ${renderedPrompt.slice(0, 160)}`,
+      });
+    } catch {
+      return;
+    }
+
+    if (rule.auto_collect_after) {
+      void (async () => {
+        for (let poll = 0; poll < 18; poll++) {
+          await sleepUnref(10_000);
+          try {
+            const st = await this.artexClient.getChatStatus(node, taskId);
+            if (!st.running) break;
+          } catch {
+            break;
+          }
+        }
+        try {
+          await this.collectSessionIndex([node.id]);
+        } catch {
+          // ignore background collect failure
+        }
+      })();
+    }
   }
 
   startBatchTaskControlJob(
@@ -2170,12 +2344,16 @@ export class FleetOrchestrator {
         let runningCount = 0;
         let queuedCount = 0;
         let pausedCount = 0;
+        const remoteTaskNames: string[] = [];
         for (const t of tasks) {
           const st = String(t.status || '').toLowerCase();
           if (st === 'running' || st === 'in_progress' || st === 'active') runningCount++;
           else if (st === 'queued' || st === 'pending') queuedCount++;
           else if (st === 'paused') pausedCount++;
+          const nm = String(t.name ?? t.task_name ?? '').trim();
+          if (nm) remoteTaskNames.push(nm);
         }
+        const nextNodeSeq = this.db.computeNextSeqForNode(node.id, remoteTaskNames);
         const isIdle =
           !inFlight &&
           runningCount === 0 &&
@@ -2197,6 +2375,7 @@ export class FleetOrchestrator {
           queued_count: queuedCount,
           paused_count: pausedCount,
           total_tasks: tasks.length,
+          next_seq: nextNodeSeq,
           in_flight: inFlight,
           reason,
           error: '',
@@ -2564,6 +2743,7 @@ export class FleetOrchestrator {
     category?: string;
     node_ids?: string[];
     max_count?: number;
+    use_seq_rule?: boolean;
   }): Promise<{
     dispatched: Array<{
       node_id: string;
@@ -2588,7 +2768,7 @@ export class FleetOrchestrator {
 
     const nodeStatuses = await this.probeNodesIdleStatus({
       node_ids: opts.node_ids,
-      paused_as_idle: false,
+      paused_as_idle: true,
     });
     const idleStatuses = nodeStatuses.filter((s) => s.is_idle && s.running_count === 0 && !this.inFlightFileNodes.has(s.node_id));
     if (idleStatuses.length === 0) {
@@ -2645,10 +2825,17 @@ export class FleetOrchestrator {
         const parsed = extractScopesFromAttachmentBuffer(src.fileName, file.buffer, scopeMode);
         const fileCredentials = extractCredentialsFromBuffer(src.fileName, file.buffer);
 
-        const seq = this.db.allocateNextDispatchSeq();
+        const seq = idleStatuses[idx].next_seq || this.db.computeNextSeqForNode(node.id);
+        this.db.allocateNextDispatchSeq();
         const baseFileName = src.fileName.replace(/\.[^.]+$/, '') || src.fileName;
         const customName = pairCount === 1 && opts.name && opts.name.trim() ? opts.name.trim() : '';
-        const taskName = customName || `S${seq}-${baseFileName}`;
+        const rawTitle = customName || baseFileName;
+        const useSeqRule = opts.use_seq_rule !== false;
+        const taskName = useSeqRule
+          ? /^[sS]\d+(?:[-_\s:：.·]|$)/.test(rawTitle)
+            ? rawTitle
+            : `S${seq}-${rawTitle}`
+          : rawTitle;
 
         const uploaded = await this.artexClient.uploadChatFiles(
           node,
@@ -2719,6 +2906,7 @@ export class FleetOrchestrator {
         const created = await this.artexClient.createTask(node, body);
         const remoteId = String(created.id ?? '');
         if (!remoteId) throw new Error('节点未返回有效任务 ID');
+        this.db.setTaskStatusBaseline(node.id, remoteId, 'running', '');
 
         let writtenScopes = 0;
         if (parsed.scopes.length > 0) {
@@ -2792,7 +2980,7 @@ export class FleetOrchestrator {
       return 0;
     }
     try {
-      const nodeStatuses = await this.probeNodesIdleStatus({ paused_as_idle: false });
+      const nodeStatuses = await this.probeNodesIdleStatus({ paused_as_idle: true });
       const idleNodes = nodeStatuses.filter((s) => s.is_idle && s.running_count === 0);
       if (idleNodes.length === 0) {
         this.db.saveAutoFeederConfig({ last_run_at: ts, last_note: '当前所有在线节点均有运行中任务' });

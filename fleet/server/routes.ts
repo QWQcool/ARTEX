@@ -1747,6 +1747,19 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
   });
 
+  app.post('/api/dispatch/idle-status', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const node_ids = Array.isArray(body.node_ids) ? (body.node_ids as string[]) : undefined;
+      const tag_filter = typeof body.tag_filter === 'string' ? body.tag_filter.trim() : undefined;
+      const paused_as_idle = body.paused_as_idle !== undefined ? Boolean(body.paused_as_idle) : true;
+      const nodes = await orchestrator.probeNodesIdleStatus({ node_ids, tag_filter, paused_as_idle });
+      res.json({ nodes });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.get('/api/dispatch/file-batches', (req, res) => {
     const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 30));
     res.json({
@@ -4533,6 +4546,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
         category: typeof body.category === 'string' ? body.category : undefined,
         node_ids: Array.isArray(body.node_ids) ? (body.node_ids as string[]) : undefined,
         max_count: body.max_count !== undefined ? Number(body.max_count) : 1,
+        use_seq_rule: typeof body.use_seq_rule === 'boolean' ? body.use_seq_rule : true,
       });
       if (db.getReconConfig().auto_forge_enabled) {
         reconForge.maybeTriggerAutoForge();
@@ -4743,6 +4757,56 @@ export function createApiApp(deps: RouterDeps): express.Express {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  app.get('/api/sessions/status-hooks', (_req, res) => {
+    res.json({
+      rules: db.listStatusHookRules(),
+      logs: db.listStatusHookLogs(40),
+    });
+  });
+
+  app.post('/api/sessions/status-hooks', (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const validStatuses = new Set(['running', 'done', 'paused', 'stopped', 'failed', 'queued', 'any']);
+    const fromStatus = String(body.from_status || '').trim().toLowerCase();
+    const toStatus = String(body.to_status || '').trim().toLowerCase();
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+    if (!validStatuses.has(fromStatus) || !validStatuses.has(toStatus) || toStatus === 'any') {
+      res.status(400).json({ error: '请选择有效的源状态与目标状态' });
+      return;
+    }
+    if (Boolean(body.enabled) && !prompt) {
+      res.status(400).json({ error: '启用规则前请填写自动发送给 Agent 的提示词内容' });
+      return;
+    }
+    const rule = db.upsertStatusHookRule({
+      id: typeof body.id === 'string' ? body.id : undefined,
+      name: typeof body.name === 'string' ? body.name : '',
+      from_status: fromStatus as Parameters<typeof db.upsertStatusHookRule>[0]['from_status'],
+      to_status: toStatus as Parameters<typeof db.upsertStatusHookRule>[0]['to_status'],
+      enabled: Boolean(body.enabled),
+      prompt,
+      auto_collect_after: typeof body.auto_collect_after === 'boolean' ? body.auto_collect_after : undefined,
+      skip_manual_action: typeof body.skip_manual_action === 'boolean' ? body.skip_manual_action : undefined,
+    });
+    scheduler?.reconfigure();
+    res.json({ rule, rules: db.listStatusHookRules() });
+  });
+
+  app.delete('/api/sessions/status-hooks/:id', (req, res) => {
+    const deleted = db.deleteStatusHookRule(req.params.id);
+    if (!deleted) {
+      res.status(400).json({ error: '内置规则不可删除（可直接关闭开关），或规则不存在' });
+      return;
+    }
+    scheduler?.reconfigure();
+    res.json({ ok: true, rules: db.listStatusHookRules() });
+  });
+
+  app.delete('/api/sessions/status-hooks-logs', (_req, res) => {
+    const cleared = db.clearStatusHookLogs();
+    res.json({ ok: true, cleared });
   });
 
   // ── Serve Built Frontend SPA ──────────────────────────────────────────────

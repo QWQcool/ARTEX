@@ -446,3 +446,160 @@ test('session collection, pause/resume actions, and grouped credential audit sta
   assert.equal((await post(endpoint('1'), { action: 'resume' }, token)).status, 200);
   assert.equal(read('1').task_status, 'running');
 });
+
+test('per-node S-sequence rule and status transition auto-prompt hooks work accurately', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.resolve('fleet-hooks-'));
+  const masterKey = randomBytes(32);
+  const db = new FleetDB(':memory:', masterKey);
+  t.after(() => {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const config = {
+    ...loadConfig(),
+    dataDir: tmpDir,
+    attachmentsDir: path.join(tmpDir, 'attachments'),
+    adminPassword: randomBytes(16).toString('hex'),
+  };
+  fs.mkdirSync(config.attachmentsDir, { recursive: true });
+
+  const node = db.createNode({ name: 'node-alpha', host: '127.0.0.1', ssh_user: 'admin' });
+  db.updateNodeRuntime(node.id, { status: 'running', artex_initialized: true });
+
+  const addWorkbook = (fileName: string) => {
+    const buf = buildMultiSheetXlsxBuffer([
+      { name: '域名汇总_新批', headers: ['#', '域名'], rows: [[1, 'alpha.example.org']] },
+    ]);
+    const id = randomBytes(8).toString('hex');
+    const dir = path.join(config.attachmentsDir, id);
+    fs.mkdirSync(dir, { recursive: true });
+    const stored = path.join(dir, fileName);
+    fs.writeFileSync(stored, buf);
+    const att = db.addAttachment({
+      id,
+      template_id: '',
+      original_name: fileName,
+      stored_path: stored,
+      mime_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      size_bytes: buf.length,
+      sha256: randomBytes(16).toString('hex'),
+    });
+    db.pushAmmoStackItem({
+      file_name: fileName,
+      attachment_id: att.id,
+      domain_count: 1,
+      instance_count: 1,
+    });
+  };
+
+  addWorkbook('wave_one.xlsx');
+  addWorkbook('wave_two.xlsx');
+
+  let remoteTasks: Array<Record<string, unknown>> = [
+    { id: '10', name: 'legacy-item', status: 'done' },
+    { id: '11', name: 's2', status: 'done' },
+    { id: '12', name: 's4', status: 'done' },
+  ];
+  const sentMessages: Array<{ taskId: string; message: string }> = [];
+
+  const tunnels = new TunnelManager(db);
+  const client = new ArtexClient(db, tunnels);
+  client.listTasks = async () => remoteTasks;
+  client.uploadChatFiles = async (_n, _tid, _seg, files) =>
+    files.map((f) => ({ name: f.name, path: `/tmp/${f.name}`, abs: `/tmp/${f.name}`, size: f.buffer.length }));
+  client.listLLMProfiles = async () => [];
+  client.createTask = async (_n, payload) => {
+    const id = String(100 + remoteTasks.length);
+    remoteTasks.push({ id, name: String(payload.name), status: 'done' });
+    return { id };
+  };
+  client.addTaskScope = async () => {};
+  client.sendChatMessage = async (_n, taskId, message) => {
+    sentMessages.push({ taskId, message });
+    return { reply: 'ok', mode: 'llm' };
+  };
+
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, client);
+  const panel = http.createServer(createApiApp({ config, db, masterKey, tunnels, artexClient: client, orchestrator }));
+  const url = await listen(panel);
+  t.after(() => panel.close());
+
+  const login = await fetch(`${url}/api/panel-auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: config.adminPassword }),
+  });
+  const { token } = (await login.json()) as { token: string };
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+  // 1. Verify idle-status computes next_seq = 5 (ignoring legacy-item and skipping gap between s2 and s4)
+  const idleRes = await fetch(`${url}/api/dispatch/idle-status`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ paused_as_idle: false }),
+  });
+  const idleJson = (await idleRes.json()) as { nodes: Array<{ next_seq?: number }> };
+  assert.equal(idleJson.nodes[0].next_seq, 5);
+
+  // 2. Dispatch with use_seq_rule=true -> S5-wave_two
+  const fireRuleOn = await fetch(`${url}/api/dispatch/fire-stack`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ name: 'wave_two', use_seq_rule: true }),
+  });
+  assert.equal(fireRuleOn.status, 201);
+  const fireRuleOnJson = (await fireRuleOn.json()) as { dispatched: Array<{ task_name: string }> };
+  assert.equal(fireRuleOnJson.dispatched[0].task_name, 'S5-wave_two');
+
+  // 3. Dispatch with use_seq_rule=false -> plain title without S-prefix
+  const fireRuleOff = await fetch(`${url}/api/dispatch/fire-stack`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ name: 'plain_custom_title', use_seq_rule: false }),
+  });
+  assert.equal(fireRuleOff.status, 201);
+  const fireRuleOffJson = (await fireRuleOff.json()) as { dispatched: Array<{ task_name: string }> };
+  assert.equal(fireRuleOffJson.dispatched[0].task_name, 'plain_custom_title');
+
+  // 4. Verify status transition hook: seed baseline (s2=done, s3=running), enable running->done, flip s3->done
+  remoteTasks = [
+    { id: '11', name: 's2', status: 'done' },
+    { id: '13', name: 's3', status: 'running' },
+  ];
+  orchestrator.evaluateTaskStatusTransitions(node, remoteTasks);
+
+  const saveHookRes = await fetch(`${url}/api/sessions/status-hooks`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      id: 'hook-running-to-done',
+      name: '完成自动汇总',
+      from_status: 'running',
+      to_status: 'done',
+      enabled: true,
+      prompt: '任务 {task_name} 已完成，请输出汇总表',
+      auto_collect_after: false,
+      skip_manual_action: true,
+    }),
+  });
+  assert.equal(saveHookRes.status, 200);
+  assert.equal(sentMessages.length, 0);
+
+  // Flip s3 from running -> done; s2 remains done (must not fire for s2)
+  remoteTasks = [
+    { id: '11', name: 's2', status: 'done' },
+    { id: '13', name: 's3', status: 'done' },
+  ];
+  orchestrator.evaluateTaskStatusTransitions(node, remoteTasks);
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0].taskId, '13');
+  assert.equal(sentMessages[0].message, '任务 s3 已完成，请输出汇总表');
+
+  // Re-evaluating with unchanged status must not re-send
+  orchestrator.evaluateTaskStatusTransitions(node, remoteTasks);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(sentMessages.length, 1);
+});

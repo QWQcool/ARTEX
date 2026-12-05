@@ -5,6 +5,14 @@ const STYLE_MAP: Record<string, string> = {
     'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30',
   completed:
     'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30',
+  done:
+    'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30',
+  paused:
+    'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30',
+  queued:
+    'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30',
+  timeout:
+    'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30',
   success:
     'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30',
   online:
@@ -40,6 +48,10 @@ const STYLE_MAP: Record<string, string> = {
 const LABEL_MAP: Record<string, string> = {
   running: '运行中',
   completed: '已完成',
+  done: '已完成',
+  paused: '已暂停',
+  queued: '排队中',
+  timeout: '已超时',
   success: '成功',
   online: '在线就绪',
   deploying: '部署中',

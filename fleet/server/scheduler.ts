@@ -69,8 +69,9 @@ export class AutoSyncScheduler {
       this.fileWatchTimer = null;
     }
     const settings = this.db.getFleetSettings();
-    if (settings.auto_sync_enabled) {
-      const intervalMs = Math.max(10, settings.auto_sync_interval_sec) * 1000;
+    const hasEnabledHooks = this.db.listStatusHookRules().some((r) => r.enabled);
+    if (settings.auto_sync_enabled || hasEnabledHooks) {
+      const intervalMs = Math.max(10, settings.auto_sync_interval_sec || 30) * 1000;
       this.timer = setInterval(() => {
         void this.tick();
       }, intervalMs);
