@@ -428,6 +428,16 @@ test('session collection, pause/resume actions, and grouped credential audit sta
   };
   assert.equal(hlJson2.credentials.find((c) => c.secret === sampleOai)?.is_harvested, true);
 
+  const unmarkRes = await post('/api/sessions/credentials/unharvest', { secrets: [sampleOai] }, token);
+  assert.equal(unmarkRes.status, 200);
+  const hlRes3 = await fetch(`${url}/api/sessions/highlights`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const hlJson3 = (await hlRes3.json()) as {
+    credentials: Array<{ provider_group?: string; secret: string; is_harvested?: boolean }>;
+  };
+  assert.equal(hlJson3.credentials.find((c) => c.secret === sampleOai)?.is_harvested, false);
+
   // Verify pause -> paused, then resume -> running
   const endpoint = (id: string) => `/api/nodes/${node.id}/tasks/${id}/action`;
   assert.equal((await post(endpoint('1'), { action: 'pause' }, token)).status, 200);

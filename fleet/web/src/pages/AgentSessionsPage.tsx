@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   Cpu,
   Download,
   ExternalLink,
@@ -189,11 +190,36 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [onlyTables, setOnlyTables] = useState(false);
   const [revealSecrets, setRevealSecrets] = useState(true);
   const [credProviderFilter, setCredProviderFilter] = useState<string>('all');
-  const [credOnlyFresh, setCredOnlyFresh] = useState<boolean>(false);
+  const [credReadFilter, setCredReadFilter] = useState<'all' | 'unread' | 'read'>(() => {
+    try {
+      const saved = window.localStorage.getItem('artex_cred_read_filter');
+      if (saved === 'unread' || saved === 'read' || saved === 'all') return saved;
+    } catch {
+      // ignore storage access issues
+    }
+    return 'all';
+  });
+  const [promptMarkOnCopy, setPromptMarkOnCopy] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('artex_cred_prompt_mark_on_copy');
+      if (saved === '0') return false;
+      if (saved === '1') return true;
+    } catch {
+      // ignore storage access issues
+    }
+    return true;
+  });
   const [credSelectMode, setCredSelectMode] = useState<boolean>(false);
   const [credCopyWithHeaders, setCredCopyWithHeaders] = useState<boolean>(false);
   const [selectedCredIds, setSelectedCredIds] = useState<Record<string, boolean>>({});
+  const [dragSelectedCredIds, setDragSelectedCredIds] = useState<string[]>([]);
+  const [pendingCopiedMark, setPendingCopiedMark] = useState<{
+    label: string;
+    secrets: string[];
+    totalCopied: number;
+  } | null>(null);
   const [markingHarvested, setMarkingHarvested] = useState<boolean>(false);
+  const plaintextBoxRef = useRef<HTMLDivElement | null>(null);
 
   // Multi-select checkboxes on the left task pane (drives Broadcast Mode & Batch Archive)
   const [checkedTargets, setCheckedTargets] = useState<
@@ -1226,10 +1252,28 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     other: '其他凭据',
   };
 
-  const baseCredentials = useMemo(() => {
+  const updateCredReadFilter = (next: 'all' | 'unread' | 'read') => {
+    setCredReadFilter(next);
+    try {
+      window.localStorage.setItem('artex_cred_read_filter', next);
+    } catch {
+      // ignore storage access issues
+    }
+  };
+
+  const updatePromptMarkOnCopy = (next: boolean) => {
+    setPromptMarkOnCopy(next);
+    if (!next) setPendingCopiedMark(null);
+    try {
+      window.localStorage.setItem('artex_cred_prompt_mark_on_copy', next ? '1' : '0');
+    } catch {
+      // ignore storage access issues
+    }
+  };
+
+  const queryFilteredCredentials = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (intel?.credentials || []).filter((c) => {
-      if (credOnlyFresh && c.is_harvested) return false;
       if (!q) return true;
       return (
         c.secret.toLowerCase().includes(q) ||
@@ -1239,7 +1283,37 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         c.sources.some((s) => s.node_name.toLowerCase().includes(q) || (s.task_name || '').toLowerCase().includes(q))
       );
     });
-  }, [intel?.credentials, credOnlyFresh, search]);
+  }, [intel?.credentials, search]);
+
+  const totalProviderCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: queryFilteredCredentials.length };
+    for (const p of PROVIDER_ORDER) counts[p] = 0;
+    for (const c of queryFilteredCredentials) {
+      const k = inferProviderKey(c);
+      counts[k] = (counts[k] || 0) + 1;
+    }
+    return counts;
+  }, [queryFilteredCredentials]);
+
+  const readStatusCounts = useMemo(() => {
+    const scoped =
+      credProviderFilter === 'all'
+        ? queryFilteredCredentials
+        : queryFilteredCredentials.filter((c) => inferProviderKey(c) === credProviderFilter);
+    let unread = 0;
+    let read = 0;
+    for (const c of scoped) {
+      if (c.is_harvested) read++;
+      else unread++;
+    }
+    return { all: scoped.length, unread, read };
+  }, [queryFilteredCredentials, credProviderFilter]);
+
+  const baseCredentials = useMemo(() => {
+    if (credReadFilter === 'unread') return queryFilteredCredentials.filter((c) => !c.is_harvested);
+    if (credReadFilter === 'read') return queryFilteredCredentials.filter((c) => Boolean(c.is_harvested));
+    return queryFilteredCredentials;
+  }, [queryFilteredCredentials, credReadFilter]);
 
   const providerCounts = useMemo(() => {
     const counts: Record<string, number> = { all: baseCredentials.length };
@@ -1259,6 +1333,11 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     [baseCredentials, credProviderFilter],
   );
 
+  const visibleCredById = useMemo(
+    () => new Map(visibleCredentials.map((c) => [c.id, c])),
+    [visibleCredentials],
+  );
+
   const groupedCredentials = useMemo(() => {
     const map = new Map<string, typeof visibleCredentials>();
     for (const p of PROVIDER_ORDER) map.set(p, []);
@@ -1274,48 +1353,150 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     })).filter((g) => g.items.length > 0);
   }, [visibleCredentials]);
 
-  const formatCredentialLine = (c: { secret: string; domain: string; username: string }) => {
-    const val = revealSecrets ? c.secret : maskSecretValue(c.secret);
+  const formatCredentialLine = (
+    c: { secret: string; domain: string; username: string },
+    forcePlain = false,
+  ) => {
+    const val = forcePlain || revealSecrets ? c.secret : maskSecretValue(c.secret);
     if (c.domain || c.username) {
       return `${c.domain ? `${c.domain} ` : ''}${c.username ? `${c.username}:` : ''}${val}`.trim();
     }
     return val;
   };
 
-  const fullPlaintextBlock = useMemo(
-    () =>
-      groupedCredentials
-        .map(({ group, items }) => `${group}:\n${items.map((c) => formatCredentialLine(c)).join('\n')}`)
-        .join('\n\n'),
-    [groupedCredentials, revealSecrets],
-  );
+  const writeTextToClipboard = async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback below for plain HTTP origins (e.g. http://192.3.1.47:9090)
+    }
+    const sel = window.getSelection();
+    const savedRanges: Range[] = [];
+    if (sel && sel.rangeCount > 0) {
+      for (let i = 0; i < sel.rangeCount; i++) {
+        savedRanges.push(sel.getRangeAt(i).cloneRange());
+      }
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'true');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    } finally {
+      if (sel && savedRanges.length > 0) {
+        try {
+          sel.removeAllRanges();
+          for (const r of savedRanges) sel.addRange(r);
+        } catch {
+          // ignore selection restoration issues
+        }
+      }
+    }
+  };
 
-  const copyTextToClipboard = async (text: string, label: string) => {
+  const copyCredentialsBatch = async (
+    items: NonNullable<ClusterHighlightsResponse['credentials']>,
+    label: string,
+    opts?: { withGroupHeaders?: boolean },
+  ) => {
+    if (items.length === 0) {
+      notify('error', '当前无可复制内容');
+      return;
+    }
+    let text = '';
+    if (opts?.withGroupHeaders) {
+      const byGroup = new Map<string, typeof items>();
+      for (const p of PROVIDER_ORDER) byGroup.set(p, []);
+      for (const item of items) {
+        const g = inferProviderKey(item);
+        byGroup.get(g)!.push(item);
+      }
+      text = PROVIDER_ORDER.filter((g) => (byGroup.get(g)?.length || 0) > 0)
+        .map((g) => `${g}:\n${byGroup.get(g)!.map((c) => formatCredentialLine(c, true)).join('\n')}`)
+        .join('\n\n');
+    } else {
+      text = items
+        .map((c) => (c.secret ? c.secret : formatCredentialLine(c, true)))
+        .filter(Boolean)
+        .join('\n');
+    }
     if (!text.trim()) {
       notify('error', '当前无可复制内容');
       return;
     }
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await writeTextToClipboard(text);
+    if (!ok) {
+      notify('error', '浏览器剪贴板写入失败，请用鼠标框选后按 Ctrl+C 复制');
+      return;
+    }
+    const unreadSecrets = Array.from(
+      new Set(items.filter((c) => !c.is_harvested && c.secret?.trim()).map((c) => c.secret.trim())),
+    );
+    if (promptMarkOnCopy && unreadSecrets.length > 0) {
+      setPendingCopiedMark({
+        label,
+        secrets: unreadSecrets,
+        totalCopied: items.length,
+      });
+      notify('success', `已复制 ${label}，请确认是否标记为已复制`);
+    } else {
       notify('success', `已复制 ${label}`);
-    } catch {
-      notify('error', '浏览器剪贴板写入失败，请直接用鼠标框选复制');
     }
   };
 
-  const handleMarkVisibleHarvested = async () => {
-    const secrets = visibleCredentials.map((c) => c.secret).filter(Boolean);
-    if (secrets.length === 0) return;
+  const setCredentialsHarvestState = async (
+    secrets: string[],
+    harvested: boolean,
+    customSuccessMsg?: string,
+  ) => {
+    const cleanSecrets = Array.from(new Set(secrets.map((s) => (s || '').trim()).filter(Boolean)));
+    if (cleanSecrets.length === 0) return;
     setMarkingHarvested(true);
+    const secretSet = new Set(cleanSecrets);
+    setIntel((prev) =>
+      prev
+        ? {
+            ...prev,
+            credentials: prev.credentials.map((c) =>
+              secretSet.has((c.secret || '').trim()) ? { ...c, is_harvested: harvested } : c,
+            ),
+          }
+        : prev,
+    );
     try {
-      await apiFetch('/api/sessions/credentials/harvest', {
-        method: 'POST',
-        body: JSON.stringify({ secrets }),
-      });
-      notify('success', `已将当前 ${secrets.length} 条记录标记为已提取`);
-      await Promise.all([refreshIndex(), loadHubData()]);
+      await apiFetch(
+        harvested ? '/api/sessions/credentials/harvest' : '/api/sessions/credentials/unharvest',
+        {
+          method: 'POST',
+          body: JSON.stringify({ secrets: cleanSecrets }),
+        },
+      );
+      notify(
+        'success',
+        customSuccessMsg ||
+          (harvested
+            ? `已将 ${cleanSecrets.length} 条记录标记为已复制/已读`
+            : `已将 ${cleanSecrets.length} 条记录恢复为未读`),
+      );
+      void loadHubData();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
+      await loadHubData();
     } finally {
       setMarkingHarvested(false);
     }
@@ -1323,14 +1504,117 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
   const handleResetHarvested = async () => {
     setMarkingHarvested(true);
+    setIntel((prev) =>
+      prev
+        ? {
+            ...prev,
+            credentials: prev.credentials.map((c) => ({ ...c, is_harvested: false })),
+          }
+        : prev,
+    );
     try {
       await apiFetch('/api/sessions/credentials/harvest', { method: 'DELETE' });
-      notify('success', '已重置全部已提取标记');
+      setPendingCopiedMark(null);
+      notify('success', '已重置全部已读/已复制标记');
       await loadHubData();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
+      await loadHubData();
     } finally {
       setMarkingHarvested(false);
+    }
+  };
+
+  const computeSelectedCredIds = useCallback((): string[] => {
+    const container = plaintextBoxRef.current;
+    const sel = window.getSelection();
+    if (!container || !sel || sel.isCollapsed || sel.rangeCount === 0) return [];
+    const range = sel.getRangeAt(0);
+    if (!container.contains(range.commonAncestorContainer) && !range.intersectsNode(container)) {
+      return [];
+    }
+    const ids: string[] = [];
+    const rows = container.querySelectorAll<HTMLElement>('[data-cred-id]');
+    rows.forEach((row) => {
+      const textSpan = row.querySelector<HTMLElement>('[data-cred-text]');
+      if (!textSpan || !sel.containsNode(textSpan, true)) return;
+      const sub = document.createRange();
+      sub.selectNodeContents(textSpan);
+      const endsBeforeOrAtStart = range.compareBoundaryPoints(Range.START_TO_END, sub) <= 0;
+      const startsAfterOrAtEnd = range.compareBoundaryPoints(Range.END_TO_START, sub) >= 0;
+      if (!endsBeforeOrAtStart && !startsAfterOrAtEnd) {
+        const id = row.getAttribute('data-cred-id');
+        if (id) ids.push(id);
+      }
+    });
+    return ids;
+  }, []);
+
+  useEffect(() => {
+    if (tab !== 'credentials' || credSelectMode) {
+      setDragSelectedCredIds((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    let timer = 0;
+    const syncSelection = () => {
+      const next = computeSelectedCredIds();
+      setDragSelectedCredIds((prev) =>
+        prev.length === next.length && prev.every((v, idx) => v === next[idx]) ? prev : next,
+      );
+    };
+    const onSelectionChange = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) {
+        if (timer) window.clearTimeout(timer);
+        setDragSelectedCredIds((prev) => (prev.length === 0 ? prev : []));
+        return;
+      }
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(syncSelection, 80);
+    };
+    window.addEventListener('mouseup', syncSelection);
+    window.addEventListener('keyup', syncSelection);
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => {
+      if (timer) window.clearTimeout(timer);
+      window.removeEventListener('mouseup', syncSelection);
+      window.removeEventListener('keyup', syncSelection);
+      document.removeEventListener('selectionchange', onSelectionChange);
+    };
+  }, [tab, credSelectMode, computeSelectedCredIds]);
+
+  const dragSelectedCredentials = useMemo(
+    () =>
+      dragSelectedCredIds
+        .map((id) => visibleCredById.get(id))
+        .filter((x): x is NonNullable<typeof x> => Boolean(x)),
+    [dragSelectedCredIds, visibleCredById],
+  );
+
+  const handlePlaintextNativeCopy = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    const ids = computeSelectedCredIds();
+    if (ids.length === 0) return;
+    const picked = ids
+      .map((id) => visibleCredById.get(id))
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    if (picked.length === 0) return;
+    // If masked preview is active during multi-row drag copy, substitute real plaintext automatically
+    if (!revealSecrets && picked.length >= 1) {
+      const plain = picked.map((c) => formatCredentialLine(c, true)).join('\n');
+      if (plain && e.clipboardData) {
+        e.preventDefault();
+        e.clipboardData.setData('text/plain', plain);
+      }
+    }
+    const unreadSecrets = Array.from(
+      new Set(picked.filter((c) => !c.is_harvested && c.secret?.trim()).map((c) => c.secret.trim())),
+    );
+    if (promptMarkOnCopy && unreadSecrets.length > 0) {
+      setPendingCopiedMark({
+        label: `鼠标框选 (${picked.length} 条)`,
+        secrets: unreadSecrets,
+        totalCopied: picked.length,
+      });
     }
   };
 
@@ -2982,13 +3266,16 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       {/* Tab 3: Grouped Plaintext Credential Pool (oai: / ant: / gemini: / or:) */}
       {tab === 'credentials' && (
         <div className="space-y-3 text-xs">
-          {/* Provider Filter Pills */}
-          <div className="bg-surface border border-line rounded-xl p-3 space-y-3">
+          {/* Compact Top Filter Card (Provider Pills + 3-State Read Filter + Utilities) */}
+          <div className="bg-surface border border-line rounded-xl p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 {(['all', ...PROVIDER_ORDER] as const).map((p) => {
                   const cnt = providerCounts[p] || 0;
-                  if (p !== 'all' && p !== 'oai' && p !== 'ant' && cnt === 0) return null;
+                  const totalCnt = totalProviderCounts[p] || 0;
+                  if (p !== 'all' && p !== 'oai' && p !== 'ant' && totalCnt === 0 && credProviderFilter !== p) {
+                    return null;
+                  }
                   const active = credProviderFilter === p;
                   return (
                     <button
@@ -3008,14 +3295,32 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-subtle border border-line cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={credOnlyFresh}
-                    onChange={(e) => setCredOnlyFresh(e.target.checked)}
-                  />
-                  <span>仅看未提取新项</span>
-                </label>
+                {/* 3-State Read/Copied Segmented Capsule */}
+                <div className="inline-flex items-center rounded-lg bg-subtle border border-line p-0.5">
+                  {(
+                    [
+                      { key: 'unread', label: '未读新项', cnt: readStatusCounts.unread },
+                      { key: 'all', label: '全部', cnt: readStatusCounts.all },
+                      { key: 'read', label: '已复制/已读', cnt: readStatusCounts.read },
+                    ] as const
+                  ).map((opt) => {
+                    const active = credReadFilter === opt.key;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => updateCredReadFilter(opt.key)}
+                        className={`px-2.5 py-1 rounded-md font-medium transition-colors tabular-nums ${
+                          active
+                            ? 'bg-surface text-ink shadow-sm border border-line/80'
+                            : 'text-ink-secondary hover:text-ink'
+                        }`}
+                      >
+                        {opt.label} ({opt.cnt})
+                      </button>
+                    );
+                  })}
+                </div>
 
                 <button
                   type="button"
@@ -3028,96 +3333,29 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                 <button
                   type="button"
                   onClick={() => setRevealSecrets((v) => !v)}
-                  className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                  className={`px-2.5 py-1 inline-flex items-center gap-1 ${
+                    revealSecrets ? BTN_SECONDARY : BTN_ACCENT
+                  }`}
                 >
                   {revealSecrets ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  {revealSecrets ? '打码' : '显示明文'}
-                </button>
-              </div>
-            </div>
-
-            {/* One-Click Copy Toolbar */}
-            <div className="pt-2 border-t border-line/70 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={(providerCounts.oai || 0) === 0}
-                  onClick={() => {
-                    const oaiKeys = baseCredentials
-                      .filter((c) => inferProviderKey(c) === 'oai')
-                      .map((c) => c.secret)
-                      .filter(Boolean);
-                    void copyTextToClipboard(oaiKeys.join('\n'), `全部 OpenAI Key (${oaiKeys.length} 条)`);
-                  }}
-                  className={`px-3 py-1.5 font-medium ${BTN_PRIMARY}`}
-                >
-                  一键复制全部 OpenAI Key ({providerCounts.oai || 0})
+                  {revealSecrets ? '打码预览' : '恢复明文'}
                 </button>
 
                 <button
                   type="button"
-                  disabled={visibleCredentials.length === 0}
-                  onClick={() => {
-                    const txt = credCopyWithHeaders
-                      ? fullPlaintextBlock
-                      : visibleCredentials.map((c) => formatCredentialLine(c)).join('\n');
-                    void copyTextToClipboard(txt, `当前筛选列表 (${visibleCredentials.length} 条)`);
-                  }}
-                  className={`px-3 py-1.5 ${BTN_SECONDARY}`}
-                >
-                  复制当前筛选全部 ({visibleCredentials.length})
-                </button>
-
-                <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={credCopyWithHeaders}
-                    onChange={(e) => setCredCopyWithHeaders(e.target.checked)}
-                  />
-                  <span>复制时带 oai:/ant: 分组头</span>
-                </label>
-
-                {credSelectMode && (
-                  <button
-                    type="button"
-                    disabled={Object.values(selectedCredIds).filter(Boolean).length === 0}
-                    onClick={() => {
-                      const picked = visibleCredentials
-                        .filter((c) => selectedCredIds[c.id])
-                        .map((c) => c.secret)
-                        .filter(Boolean);
-                      void copyTextToClipboard(picked.join('\n'), `已勾选 ${picked.length} 条`);
-                    }}
-                    className={`px-3 py-1.5 ${BTN_ACCENT}`}
-                  >
-                    复制已点选 ({visibleCredentials.filter((c) => selectedCredIds[c.id]).length})
-                  </button>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={markingHarvested || visibleCredentials.length === 0}
-                  onClick={() => void handleMarkVisibleHarvested()}
-                  className={`px-2.5 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" /> 标记当前为已提取
-                </button>
-                <button
-                  type="button"
-                  disabled={markingHarvested}
+                  disabled={markingHarvested || queryFilteredCredentials.every((c) => !c.is_harvested)}
                   onClick={() => void handleResetHarvested()}
-                  className={`px-2.5 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                  title="清空已提取标记，恢复全部凭据为未提取状态"
+                  className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                  title="清空全部已读/已复制标记，恢复为未读新项"
                 >
                   <RotateCcw className="w-3.5 h-3.5" /> 重置标记
                 </button>
+
                 <a
                   href={withTokenQuery(
                     `/api/sessions/credentials/export?format=csv${nodeFilter ? `&node_id=${encodeURIComponent(nodeFilter)}` : ''}`,
                   )}
-                  className={`px-2.5 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                  className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
                 >
                   <Download className="w-3.5 h-3.5" /> 导出 CSV
                 </a>
@@ -3127,59 +3365,491 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
           {/* Main Credential Display Area */}
           {groupedCredentials.length === 0 ? (
-            <div className="bg-surface border border-dashed border-line rounded-xl py-14 text-center text-ink-muted">
-              {loadingIntel
-                ? '正在加载全集群凭据池数据...'
-                : '当前筛选条件下暂无记录（可点击右上角「收集全集群会话」同步最新会话内容）。'}
+            <div className="bg-surface border border-dashed border-line rounded-xl py-14 text-center text-ink-muted space-y-2">
+              <div>
+                {loadingIntel
+                  ? '正在加载全集群凭据池数据...'
+                  : credReadFilter === 'read' && readStatusCounts.all > 0
+                    ? '当前还没有标记为「已复制/已读」的记录。'
+                    : credReadFilter === 'unread' && readStatusCounts.all > 0
+                      ? `当前筛选下的 ${readStatusCounts.all} 条记录已全部标为已读！`
+                      : '当前筛选条件下暂无记录（可点击右上角「收集全集群会话」同步最新会话内容）。'}
+              </div>
+              {!loadingIntel && credReadFilter !== 'all' && readStatusCounts.all > 0 && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => updateCredReadFilter('all')}
+                    className={`px-3 py-1 ${BTN_SECONDARY}`}
+                  >
+                    切换到「全部 ({readStatusCounts.all})」查看
+                  </button>
+                </div>
+              )}
             </div>
           ) : !credSelectMode ? (
-            <div className="grid grid-cols-1 gap-3">
-              {/* Unified pure-text selectable stream + per-group copy */}
-              <div className="bg-surface border border-line rounded-xl overflow-hidden">
-                <div className="px-4 py-2.5 border-b border-line bg-subtle/50 flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold text-ink">
-                    纯文本分组视图（可直接用鼠标上下划拉框选复制）
-                  </span>
+            <div className="bg-surface border border-line rounded-xl">
+              {/* Sticky Single Consolidated Toolbar + Contextual Selection/Confirm Bars */}
+              <div className="sticky top-0 z-20 bg-surface/95 backdrop-blur border-b border-line rounded-t-xl">
+                <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-ink">
+                      纯文本分组视图（可直接拖鼠标框选复制）
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-muted">
+                      <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500" /> 未读
+                      <span className="ml-1">✓ 已复制/已读（标记不进入鼠标选区）</span>
+                    </span>
+                  </div>
+
+                  {/* Consolidated Top-Right Copy Bar + Post-Copy Mark Switch */}
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={visibleCredentials.length === 0}
+                      onClick={() =>
+                        void copyCredentialsBatch(
+                          visibleCredentials,
+                          `当前全部 (${visibleCredentials.length} 条)`,
+                          { withGroupHeaders: credCopyWithHeaders },
+                        )
+                      }
+                      className={`px-2.5 py-1 text-[11px] font-medium inline-flex items-center gap-1 ${BTN_PRIMARY}`}
+                    >
+                      <Copy className="w-3 h-3" /> 复制全部 ({visibleCredentials.length})
+                    </button>
+
                     {groupedCredentials.map(({ group, items }) => (
                       <button
                         key={group}
                         type="button"
                         onClick={() =>
-                          void copyTextToClipboard(
-                            items.map((c) => c.secret).filter(Boolean).join('\n'),
+                          void copyCredentialsBatch(
+                            items,
                             `${group} 组 (${items.length} 条)`,
+                            { withGroupHeaders: credCopyWithHeaders },
                           )
                         }
-                        className={`px-2 py-0.5 text-[11px] ${BTN_SECONDARY}`}
+                        className={`px-2 py-1 text-[11px] ${BTN_SECONDARY}`}
                       >
                         复制 {group} ({items.length})
                       </button>
                     ))}
+
+                    <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-subtle border border-line text-[11px] text-ink-secondary cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={credCopyWithHeaders}
+                        onChange={(e) => setCredCopyWithHeaders(e.target.checked)}
+                      />
+                      <span>带分组头</span>
+                    </label>
+
+                    <label
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer select-none transition-colors ${
+                        promptMarkOnCopy
+                          ? 'bg-brand-soft/60 border-brand-fg/30 text-brand-fg'
+                          : 'bg-subtle border-line text-ink-secondary hover:text-ink'
+                      }`}
+                      title="开启后，点击复制按钮或框选按 Ctrl+C 复制未读项时，会提示你确认是否标记为已复制/已读"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={promptMarkOnCopy}
+                        onChange={(e) => updatePromptMarkOnCopy(e.target.checked)}
+                      />
+                      <span>复制后确认标为已复制</span>
+                    </label>
                   </div>
                 </div>
-                <pre className="p-4 font-mono text-xs leading-6 text-ink select-text overflow-x-auto whitespace-pre-wrap break-all">
-                  {fullPlaintextBlock}
-                </pre>
+
+                {/* Masked Mode Warning Banner */}
+                {!revealSecrets && (
+                  <div className="px-4 py-1.5 border-t border-amber-500/30 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-700 dark:text-amber-300">
+                    <span>
+                      当前处于打码预览模式（右上角复制按钮与 Ctrl+C 仍会自动复制真实明文，但屏幕显示为掩码）。
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRevealSecrets(true)}
+                      className="font-semibold underline hover:opacity-80"
+                    >
+                      立即切换为明文显示
+                    </button>
+                  </div>
+                )}
+
+                {/* Mouse Box-Selection Action Bar */}
+                {dragSelectedCredentials.length > 0 && (
+                  <div
+                    onMouseDown={(e) => e.preventDefault()}
+                    className="px-4 py-2 border-t border-brand-fg/25 bg-brand-soft/45 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div className="flex items-center gap-2 text-ink">
+                      <span className="font-semibold text-brand-fg">
+                        已鼠标框选 {dragSelectedCredentials.length} 条
+                      </span>
+                      <span className="text-[11px] text-ink-secondary">
+                        （未读 {dragSelectedCredentials.filter((c) => !c.is_harvested).length} · 已读{' '}
+                        {dragSelectedCredentials.filter((c) => c.is_harvested).length}）
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyCredentialsBatch(
+                            dragSelectedCredentials,
+                            `框选记录 (${dragSelectedCredentials.length} 条)`,
+                            { withGroupHeaders: credCopyWithHeaders },
+                          )
+                        }
+                        className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_PRIMARY}`}
+                      >
+                        <Copy className="w-3 h-3" /> 复制框选 ({dragSelectedCredentials.length})
+                      </button>
+                      <button
+                        type="button"
+                        disabled={markingHarvested}
+                        onClick={() => {
+                          const secrets = dragSelectedCredentials.map((c) => c.secret).filter(Boolean);
+                          void setCredentialsHarvestState(
+                            secrets,
+                            true,
+                            `已将框选的 ${secrets.length} 条记录设为已读`,
+                          );
+                          window.getSelection()?.removeAllRanges();
+                          setDragSelectedCredIds([]);
+                        }}
+                        className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_ACCENT}`}
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" /> 框选设为已读
+                      </button>
+                      {dragSelectedCredentials.some((c) => c.is_harvested) && (
+                        <button
+                          type="button"
+                          disabled={markingHarvested}
+                          onClick={() => {
+                            const secrets = dragSelectedCredentials
+                              .filter((c) => c.is_harvested)
+                              .map((c) => c.secret)
+                              .filter(Boolean);
+                            void setCredentialsHarvestState(
+                              secrets,
+                              false,
+                              `已将框选的 ${secrets.length} 条记录恢复为未读`,
+                            );
+                            window.getSelection()?.removeAllRanges();
+                            setDragSelectedCredIds([]);
+                          }}
+                          className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                        >
+                          <RotateCcw className="w-3 h-3" /> 恢复未读
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          window.getSelection()?.removeAllRanges();
+                          setDragSelectedCredIds([]);
+                        }}
+                        className="px-2 py-1 text-[11px] text-ink-muted hover:text-ink"
+                      >
+                        取消框选
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Post-Copy Confirmation Bar */}
+                {pendingCopiedMark && (
+                  <div
+                    onMouseDown={(e) => e.preventDefault()}
+                    className="px-4 py-2 border-t border-emerald-500/30 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5 text-ink">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <span>
+                        已复制 <strong>{pendingCopiedMark.label}</strong>（其中{' '}
+                        <strong>{pendingCopiedMark.secrets.length}</strong> 条未读）— 确认将它们标记为「已复制/已读」吗？
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={markingHarvested}
+                        onClick={() => {
+                          const toMark = pendingCopiedMark.secrets;
+                          setPendingCopiedMark(null);
+                          void setCredentialsHarvestState(
+                            toMark,
+                            true,
+                            `已将刚复制的 ${toMark.length} 条记录标为已复制/已读`,
+                          );
+                        }}
+                        className={`px-3 py-1 text-[11px] font-medium ${BTN_PRIMARY}`}
+                      >
+                        确认标记为已复制 ({pendingCopiedMark.secrets.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPendingCopiedMark(null)}
+                        className={`px-2.5 py-1 text-[11px] ${BTN_SECONDARY}`}
+                      >
+                        跳过本次
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updatePromptMarkOnCopy(false)}
+                        className="px-2 py-1 text-[11px] text-ink-muted hover:text-ink"
+                      >
+                        关闭此提示
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Drag-Selectable Pure Text Stream with Non-Selectable Visual Read Markers */}
+              <div
+                ref={plaintextBoxRef}
+                onCopy={handlePlaintextNativeCopy}
+                className="p-4 text-xs leading-6 overflow-x-auto rounded-b-xl"
+              >
+                {groupedCredentials.map(({ group, items }, groupIdx) => {
+                  const unreadInGroup = items.filter((c) => !c.is_harvested).length;
+                  return (
+                    <div key={group} className={groupIdx > 0 ? 'mt-4' : ''}>
+                      <div className="leading-6">
+                        <span
+                          className="select-none inline-block w-4 mr-1.5"
+                          style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
+                          aria-hidden="true"
+                        />
+                        <span className="select-text font-mono font-semibold text-ink">{group}:</span>
+                        <span
+                          className="select-none ml-2 text-[11px] font-sans text-ink-muted"
+                          style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
+                        >
+                          ({items.length} 条 · 未读 {unreadInGroup})
+                        </span>
+                      </div>
+
+                      {items.map((c) => (
+                        <div
+                          key={c.id}
+                          data-cred-id={c.id}
+                          className="group px-1 -mx-1 rounded leading-6 hover:bg-subtle/60 transition-colors"
+                        >
+                          {/* Non-selectable per-row status toggle */}
+                          <span
+                            role="button"
+                            tabIndex={-1}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() =>
+                              void setCredentialsHarvestState(
+                                [c.secret],
+                                !c.is_harvested,
+                                !c.is_harvested ? '已标为已复制/已读' : '已恢复为未读',
+                              )
+                            }
+                            title={
+                              c.is_harvested
+                                ? '已复制/已读（点击恢复为未读）'
+                                : '未读新项（点击标记为已读）'
+                            }
+                            className="select-none inline-flex items-center justify-center w-4 mr-1.5 cursor-pointer align-middle"
+                            style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
+                          >
+                            {c.is_harvested ? (
+                              <span className="text-[11px] text-ink-muted font-sans">✓</span>
+                            ) : (
+                              <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                            )}
+                          </span>
+
+                          {/* ONLY this pure credential text participates in mouse drag selection */}
+                          <span
+                            data-cred-text="1"
+                            className={`select-text font-mono break-all ${
+                              c.is_harvested ? 'text-ink-muted opacity-50' : 'text-ink'
+                            }`}
+                          >
+                            {formatCredentialLine(c)}
+                          </span>
+
+                          {/* Non-selectable subtle right-side read badge & hover source */}
+                          {c.is_harvested && (
+                            <span
+                              className="select-none ml-2 px-1.5 py-0.5 rounded bg-subtle text-[10px] font-sans text-ink-muted/80 align-middle"
+                              style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
+                            >
+                              已复制
+                            </span>
+                          )}
+                          {c.sources[0] && (
+                            <span
+                              className="select-none ml-2 text-[10px] font-sans text-ink-muted opacity-0 group-hover:opacity-100 transition-opacity align-middle"
+                              style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
+                            >
+                              {c.sources[0].node_name} · {c.sources[0].task_name || `#${c.sources[0].task_id}`}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           ) : (
             <div className="space-y-3">
+              {/* Manual Pick Mode Toolbar */}
+              <div className="sticky top-0 z-20 bg-surface/95 backdrop-blur border border-line rounded-xl p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-ink">
+                      手动点选挑拣（已勾选 {visibleCredentials.filter((c) => selectedCredIds[c.id]).length} /{' '}
+                      {visibleCredentials.length}）
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next: Record<string, boolean> = { ...selectedCredIds };
+                        for (const c of visibleCredentials) next[c.id] = true;
+                        setSelectedCredIds(next);
+                      }}
+                      className={`px-2 py-0.5 text-[11px] ${BTN_SECONDARY}`}
+                    >
+                      全选当前
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCredIds({})}
+                      className={`px-2 py-0.5 text-[11px] ${BTN_SECONDARY}`}
+                    >
+                      清空勾选
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={visibleCredentials.filter((c) => selectedCredIds[c.id]).length === 0}
+                      onClick={() => {
+                        const picked = visibleCredentials.filter((c) => selectedCredIds[c.id]);
+                        void copyCredentialsBatch(picked, `已勾选记录 (${picked.length} 条)`, {
+                          withGroupHeaders: credCopyWithHeaders,
+                        });
+                      }}
+                      className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_PRIMARY}`}
+                    >
+                      <Copy className="w-3 h-3" /> 复制已勾选 (
+                      {visibleCredentials.filter((c) => selectedCredIds[c.id]).length})
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={
+                        markingHarvested || visibleCredentials.filter((c) => selectedCredIds[c.id]).length === 0
+                      }
+                      onClick={() => {
+                        const secrets = visibleCredentials
+                          .filter((c) => selectedCredIds[c.id])
+                          .map((c) => c.secret)
+                          .filter(Boolean);
+                        void setCredentialsHarvestState(secrets, true);
+                      }}
+                      className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_ACCENT}`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" /> 设为已读
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={
+                        markingHarvested ||
+                        visibleCredentials.filter((c) => selectedCredIds[c.id] && c.is_harvested).length === 0
+                      }
+                      onClick={() => {
+                        const secrets = visibleCredentials
+                          .filter((c) => selectedCredIds[c.id] && c.is_harvested)
+                          .map((c) => c.secret)
+                          .filter(Boolean);
+                        void setCredentialsHarvestState(secrets, false);
+                      }}
+                      className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                    >
+                      <RotateCcw className="w-3 h-3" /> 恢复未读
+                    </button>
+
+                    <label
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer select-none ${
+                        promptMarkOnCopy
+                          ? 'bg-brand-soft/60 border-brand-fg/30 text-brand-fg'
+                          : 'bg-subtle border-line text-ink-secondary'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={promptMarkOnCopy}
+                        onChange={(e) => updatePromptMarkOnCopy(e.target.checked)}
+                      />
+                      <span>复制后确认标为已复制</span>
+                    </label>
+                  </div>
+                </div>
+
+                {pendingCopiedMark && (
+                  <div className="pt-2 border-t border-emerald-500/30 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-ink">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <span>
+                        已复制 <strong>{pendingCopiedMark.label}</strong>（含{' '}
+                        <strong>{pendingCopiedMark.secrets.length}</strong> 条未读）— 确认标记为已复制吗？
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={markingHarvested}
+                        onClick={() => {
+                          const toMark = pendingCopiedMark.secrets;
+                          setPendingCopiedMark(null);
+                          void setCredentialsHarvestState(toMark, true);
+                        }}
+                        className={`px-3 py-1 text-[11px] font-medium ${BTN_PRIMARY}`}
+                      >
+                        确认标记 ({pendingCopiedMark.secrets.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPendingCopiedMark(null)}
+                        className={`px-2.5 py-1 text-[11px] ${BTN_SECONDARY}`}
+                      >
+                        跳过
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {groupedCredentials.map(({ group, items }) => (
                 <div key={group} className="bg-surface border border-line rounded-xl overflow-hidden">
                   <div className="px-4 py-2 border-b border-line bg-subtle/50 flex items-center justify-between">
-                    <span className="font-mono font-semibold text-ink">{group}: ({items.length})</span>
+                    <span className="font-mono font-semibold text-ink">
+                      {group}: ({items.length} 条 · 未读 {items.filter((x) => !x.is_harvested).length})
+                    </span>
                     <button
                       type="button"
                       onClick={() =>
-                        void copyTextToClipboard(
-                          items.map((c) => c.secret).filter(Boolean).join('\n'),
-                          `${group} 组 (${items.length} 条)`,
-                        )
+                        void copyCredentialsBatch(items, `${group} 组 (${items.length} 条)`, {
+                          withGroupHeaders: credCopyWithHeaders,
+                        })
                       }
                       className={`px-2.5 py-1 text-[11px] ${BTN_SECONDARY}`}
                     >
-                      复制本组全部
+                      复制本组 ({items.length})
                     </button>
                   </div>
                   <div className="divide-y divide-line">
@@ -3200,7 +3870,18 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 setSelectedCredIds((prev) => ({ ...prev, [c.id]: e.target.checked }))
                               }
                             />
-                            <span className="font-mono text-ink break-all">{formatCredentialLine(c)}</span>
+                            <span
+                              className={`font-mono break-all ${
+                                c.is_harvested ? 'text-ink-muted opacity-55' : 'text-ink'
+                              }`}
+                            >
+                              {formatCredentialLine(c)}
+                            </span>
+                            {c.is_harvested && (
+                              <span className="px-1.5 py-0.5 rounded bg-subtle border border-line text-[10px] text-ink-muted shrink-0">
+                                已复制
+                              </span>
+                            )}
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             {c.sources.slice(0, 2).map((src, i) => (
@@ -3211,7 +3892,18 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 {src.node_name} · {src.task_name || `#${src.task_id}`}
                               </span>
                             ))}
-                            {c.secret && <CopyButton text={c.secret} label="复制" />}
+                            {c.secret && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  void copyCredentialsBatch([c], '单条记录');
+                                }}
+                                className={`px-2 py-0.5 text-[11px] ${BTN_SECONDARY}`}
+                              >
+                                复制
+                              </button>
+                            )}
                           </div>
                         </label>
                       );

@@ -2865,6 +2865,18 @@ export function createApiApp(deps: RouterDeps): express.Express {
     res.json({ ok: true, marked });
   });
 
+  app.post('/api/sessions/credentials/unharvest', (req, res) => {
+    const secrets = Array.isArray(req.body?.secrets)
+      ? (req.body.secrets as unknown[]).map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
+    if (secrets.length === 0) {
+      res.status(400).json({ error: '请提供待恢复未读的凭据列表' });
+      return;
+    }
+    const unmarked = db.unmarkCredentialsHarvested(secrets);
+    res.json({ ok: true, unmarked });
+  });
+
   app.delete('/api/sessions/credentials/harvest', (_req, res) => {
     const cleared = db.clearHarvestedCredentials();
     res.json({ ok: true, cleared });

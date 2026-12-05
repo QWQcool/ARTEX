@@ -3492,6 +3492,21 @@ export class FleetDB {
     });
   }
 
+  unmarkCredentialsHarvested(secrets: string[]): number {
+    const stmt = this.db.prepare('DELETE FROM harvested_credentials WHERE secret_hash = ?');
+    return this.withWriteTransaction(() => {
+      let count = 0;
+      for (const s of secrets) {
+        const clean = (s || '').trim();
+        if (!clean) continue;
+        const hash = crypto.createHash('sha256').update(clean).digest('hex');
+        const info = stmt.run(hash);
+        if (Number(info.changes) > 0) count++;
+      }
+      return count;
+    });
+  }
+
   clearHarvestedCredentials(): number {
     const info = this.db.prepare('DELETE FROM harvested_credentials').run();
     return Number(info.changes);
