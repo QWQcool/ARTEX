@@ -52,6 +52,7 @@ import {
 } from './templates.js';
 import type { TunnelManager } from './tunnel.js';
 import type {
+  AccessMode,
   BatchDispatchParams,
   BatchTaskLLMUpdateResult,
   BroadcastTarget,
@@ -67,6 +68,7 @@ import type {
   GatewayProtocol,
   LLMTemplateInput,
   NodeInput,
+  NodePublic,
   ReconConfigPatch,
   ReconPresetId,
   ReconPromptInput,
@@ -390,7 +392,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
   });
 
   app.post('/api/nodes', (req, res) => {
-    const body = req.body as Partial<NodeInput>;
+    const body = (req.body || {}) as Partial<NodeInput> & { allow_duplicate?: boolean };
     const rawArtexUrl = typeof body.artex_url === 'string' ? body.artex_url.trim() : '';
     let derivedHost = body.host?.trim() || '';
     let derivedPort = body.artex_port;
@@ -411,6 +413,57 @@ export function createApiApp(deps: RouterDeps): express.Express {
       res.status(400).json({ error: '服务器地址或 ARTEX URL 不能为空' });
       return;
     }
+
+    const desiredAccessMode: AccessMode = body.access_mode || (derivedUrl ? 'direct' : 'tunnel');
+    const existing = !body.allow_duplicate
+      ? db.findExistingNodeForUpsert({
+          host: derivedHost,
+          artex_url: derivedUrl,
+          artex_port: derivedPort,
+          access_mode: desiredAccessMode,
+        })
+      : null;
+
+    if (existing) {
+      const customName = body.name?.trim() || '';
+      const shouldRename = customName !== '' && customName.toLowerCase() !== derivedHost.toLowerCase();
+      const mergedTags = Array.from(new Set([...(existing.tags || []), ...(Array.isArray(body.tags) ? body.tags : [])]));
+      const patch: Partial<NodeInput> = {
+        name: shouldRename ? customName : existing.name,
+        host: derivedHost,
+        artex_port: derivedPort ?? existing.artex_port,
+        access_mode: desiredAccessMode,
+        tags: mergedTags,
+      };
+      if (derivedUrl) patch.artex_url = derivedUrl;
+      if (body.ssh_port !== undefined) patch.ssh_port = body.ssh_port;
+      if (body.ssh_user) patch.ssh_user = body.ssh_user;
+      if (body.auth_type) patch.auth_type = body.auth_type;
+      if (body.ssh_password) patch.ssh_password = body.ssh_password;
+      if (body.ssh_private_key) patch.ssh_private_key = body.ssh_private_key;
+      if (body.ssh_passphrase) patch.ssh_passphrase = body.ssh_passphrase;
+      if (body.use_sudo !== undefined) patch.use_sudo = body.use_sudo;
+      if (body.sudo_password) patch.sudo_password = body.sudo_password;
+      if (body.deploy_dir) patch.deploy_dir = body.deploy_dir;
+      if (body.deploy_mode) patch.deploy_mode = body.deploy_mode;
+      if (body.artex_bind_addr) patch.artex_bind_addr = body.artex_bind_addr;
+      if (body.artex_password) patch.artex_password = body.artex_password;
+
+      tunnels.closeTunnel(existing.id);
+      nodeProxies?.closeProxy(existing.id);
+      const updated = db.updateNode(existing.id, patch)!;
+      db.addLog({
+        level: 'info',
+        category: 'node',
+        node_id: updated.id,
+        node_name: updated.name,
+        title: `合并更新已有节点「${updated.name}」`,
+        detail: `${updated.artex_url || `${updated.host}:${updated.artex_port}`} (${updated.access_mode})`,
+      });
+      res.status(201).json({ node: updated, merged: true });
+      return;
+    }
+
     const created = db.createNode({
       name: body.name?.trim() || derivedHost,
       host: derivedHost,
@@ -428,7 +481,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       artex_bind_addr: body.artex_bind_addr || '127.0.0.1',
       artex_port: derivedPort ?? 8787,
       artex_url: derivedUrl,
-      access_mode: body.access_mode || (derivedUrl ? 'direct' : 'tunnel'),
+      access_mode: desiredAccessMode,
       artex_password: body.artex_password,
     });
     db.addLog({
@@ -439,7 +492,169 @@ export function createApiApp(deps: RouterDeps): express.Express {
       title: `接入节点「${created.name}」`,
       detail: `${created.host}:${created.artex_port} (${created.access_mode})`,
     });
-    res.status(201).json({ node: created });
+    res.status(201).json({ node: created, merged: false });
+  });
+
+  app.post('/api/nodes/deduplicate', (_req, res) => {
+    const out = db.deduplicateNodes();
+    for (const id of out.removed_ids) {
+      tunnels.closeTunnel(id);
+      nodeProxies?.closeProxy(id);
+    }
+    res.json(out);
+  });
+
+  app.post('/api/nodes/batch-connect-url', async (req, res) => {
+    const rawText = typeof req.body?.urls_text === 'string' ? req.body.urls_text : '';
+    const sharedPassword = typeof req.body?.artex_password === 'string' ? req.body.artex_password : '';
+    const tags = Array.isArray(req.body?.tags)
+      ? (req.body.tags as unknown[]).map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
+    const dryRun = Boolean(req.body?.dry_run);
+
+    const parsedEntries: Array<{ rawLine: string; customName: string; rawUrl: string; linePassword: string }> = [];
+    const seenUrls = new Set<string>();
+
+    for (const line of rawText.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      // Support formats:
+      // 1) http://1.2.3.4/suffix/
+      // 2) node-alias http://1.2.3.4/suffix/
+      // 3) http://1.2.3.4/suffix/ | customPass
+      const pipeParts = trimmed.split('|').map((p: string) => p.trim());
+      const left = pipeParts[0] || '';
+      const linePw = pipeParts[1] !== undefined && pipeParts[1] !== '' ? pipeParts[1] : sharedPassword;
+      const urlMatch = /(https?:\/\/\S+)/i.exec(left);
+      if (!urlMatch) {
+        parsedEntries.push({ rawLine: trimmed, customName: '', rawUrl: left, linePassword: linePw });
+        continue;
+      }
+      const rawUrl = urlMatch[1];
+      const prefix = left.slice(0, urlMatch.index).trim();
+      const norm = normalizeArtexBaseUrl(rawUrl);
+      const dedupKey = norm.ok ? norm.url.toLowerCase() : rawUrl.toLowerCase();
+      if (seenUrls.has(dedupKey)) continue;
+      seenUrls.add(dedupKey);
+      parsedEntries.push({ rawLine: trimmed, customName: prefix, rawUrl, linePassword: linePw });
+    }
+
+    if (parsedEntries.length === 0) {
+      res.status(400).json({ error: '请粘贴至少一行有效的 http:// 或 https:// ARTEX 地址' });
+      return;
+    }
+
+    const results: Array<{
+      raw_url: string;
+      normalized_url: string;
+      ok: boolean;
+      action: 'probed' | 'created' | 'merged' | 'failed';
+      node?: NodePublic;
+      version: string;
+      auth_ok: boolean;
+      tasks_count: number;
+      error: string;
+    }> = new Array(parsedEntries.length);
+
+    const touchedNodeIds: string[] = [];
+
+    await runWithConcurrency(parsedEntries, 4, async (entry, idx) => {
+      const probe = await probeDirectArtexUrl(entry.rawUrl, entry.linePassword);
+      if (!probe.ok) {
+        results[idx] = {
+          raw_url: entry.rawUrl,
+          normalized_url: probe.normalized_url || entry.rawUrl,
+          ok: false,
+          action: 'failed',
+          version: probe.version,
+          auth_ok: probe.auth_ok,
+          tasks_count: probe.tasks_count,
+          error: probe.error || '连通性测试失败',
+        };
+        return;
+      }
+
+      if (dryRun) {
+        results[idx] = {
+          raw_url: entry.rawUrl,
+          normalized_url: probe.normalized_url,
+          ok: true,
+          action: 'probed',
+          version: probe.version,
+          auth_ok: probe.auth_ok,
+          tasks_count: probe.tasks_count,
+          error: '',
+        };
+        return;
+      }
+
+      const existing = db.findExistingNodeForUpsert({
+        host: probe.host,
+        artex_url: probe.normalized_url,
+        artex_port: probe.port,
+        access_mode: 'direct',
+      });
+
+      let savedNode: NodePublic;
+      let action: 'created' | 'merged';
+
+      if (existing) {
+        const shouldRename =
+          entry.customName !== '' && entry.customName.toLowerCase() !== probe.host.toLowerCase();
+        tunnels.closeTunnel(existing.id);
+        nodeProxies?.closeProxy(existing.id);
+        savedNode = db.updateNode(existing.id, {
+          name: shouldRename ? entry.customName : existing.name,
+          host: probe.host,
+          artex_port: probe.port,
+          artex_url: probe.normalized_url,
+          access_mode: 'direct',
+          tags: Array.from(new Set([...(existing.tags || []), ...tags])),
+          ...(entry.linePassword ? { artex_password: entry.linePassword } : {}),
+        })!;
+        action = 'merged';
+      } else {
+        savedNode = db.createNode({
+          name: entry.customName || probe.host,
+          host: probe.host,
+          artex_port: probe.port,
+          artex_url: probe.normalized_url,
+          access_mode: 'direct',
+          tags,
+          artex_password: entry.linePassword || undefined,
+        });
+        action = 'created';
+      }
+
+      db.updateNodeRuntime(savedNode.id, {
+        status: 'running',
+        artex_version: probe.version || savedNode.artex_version,
+        artex_initialized: probe.initialized || probe.auth_ok,
+        last_seen_at: new Date().toISOString(),
+        last_error: '',
+      });
+      savedNode = db.getNode(savedNode.id)!;
+      touchedNodeIds.push(savedNode.id);
+
+      results[idx] = {
+        raw_url: entry.rawUrl,
+        normalized_url: probe.normalized_url,
+        ok: true,
+        action,
+        node: savedNode,
+        version: probe.version,
+        auth_ok: probe.auth_ok,
+        tasks_count: probe.tasks_count,
+        error: '',
+      };
+    });
+
+    if (!dryRun && touchedNodeIds.length > 0) {
+      void orchestrator.syncClusterQuiet(touchedNodeIds);
+      void orchestrator.collectSessionIndex(touchedNodeIds).catch(() => undefined);
+    }
+
+    res.json({ results });
   });
 
   app.post('/api/nodes/bulk-import', (req, res) => {

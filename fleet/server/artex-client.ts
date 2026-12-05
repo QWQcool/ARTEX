@@ -57,6 +57,22 @@ export function normalizeArtexBaseUrl(
   };
 }
 
+interface GateCookieTarget {
+  origin: string;
+  cookie: string;
+}
+
+const gateModeByNormalizedUrl = new Map<string, GateCookieTarget>();
+
+function extractSingleSegmentGate(norm: NormalizedArtexUrl): GateCookieTarget | null {
+  const m = /^\/([a-zA-Z0-9_-]+)$/.exec(norm.basePath || '');
+  if (!m) return null;
+  return {
+    origin: norm.parsed.origin,
+    cookie: `artex_gate=${m[1]}`,
+  };
+}
+
 export async function probeDirectArtexUrl(
   rawUrl: string,
   password?: string,
@@ -79,11 +95,28 @@ export async function probeDirectArtexUrl(
   const normalizedUrl = norm.url;
   const host = norm.host;
   const port = norm.port;
+  let apiBase = normalizedUrl;
+  let gateHeaders: Record<string, string> = {};
 
   try {
-    const hRes = await fetch(`${normalizedUrl}/api/health`, {
+    let hRes = await fetch(`${apiBase}/api/health`, {
       signal: AbortSignal.timeout(10_000),
     });
+    if (!hRes.ok && hRes.status === 404) {
+      const gate = extractSingleSegmentGate(norm);
+      if (gate) {
+        const fallbackRes = await fetch(`${gate.origin}/api/health`, {
+          headers: { Cookie: gate.cookie },
+          signal: AbortSignal.timeout(10_000),
+        }).catch(() => null);
+        if (fallbackRes && fallbackRes.ok) {
+          hRes = fallbackRes;
+          apiBase = gate.origin;
+          gateHeaders = { Cookie: gate.cookie };
+          gateModeByNormalizedUrl.set(normalizedUrl, gate);
+        }
+      }
+    }
     if (!hRes.ok) {
       return {
         ok: false,
@@ -114,7 +147,8 @@ export async function probeDirectArtexUrl(
 
     let initialized = false;
     try {
-      const stRes = await fetch(`${normalizedUrl}/api/auth/status`, {
+      const stRes = await fetch(`${apiBase}/api/auth/status`, {
+        headers: gateHeaders,
         signal: AbortSignal.timeout(8000),
       });
       if (stRes.ok) {
@@ -130,9 +164,9 @@ export async function probeDirectArtexUrl(
     let tasksCount = 0;
 
     if (password && password.trim() !== '') {
-      const loginRes = await fetch(`${normalizedUrl}/api/auth/login`, {
+      const loginRes = await fetch(`${apiBase}/api/auth/login`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...gateHeaders },
         body: JSON.stringify({ username: 'ARTEX', password }),
         signal: AbortSignal.timeout(10_000),
       });
@@ -157,12 +191,12 @@ export async function probeDirectArtexUrl(
       initialized = true;
 
       const [authedHealth, tasksRes] = await Promise.allSettled([
-        fetch(`${normalizedUrl}/api/health`, {
-          headers: { Authorization: `Bearer ${loginJson.token}` },
+        fetch(`${apiBase}/api/health`, {
+          headers: { Authorization: `Bearer ${loginJson.token}`, ...gateHeaders },
           signal: AbortSignal.timeout(8000),
         }),
-        fetch(`${normalizedUrl}/api/tasks`, {
-          headers: { Authorization: `Bearer ${loginJson.token}` },
+        fetch(`${apiBase}/api/tasks`, {
+          headers: { Authorization: `Bearer ${loginJson.token}`, ...gateHeaders },
           signal: AbortSignal.timeout(10_000),
         }),
       ]);
@@ -271,6 +305,17 @@ export class ArtexClient {
     return info.url;
   }
 
+  private async resolveApiEndpoint(node: NodePublic): Promise<{ apiBase: string; cookie?: string }> {
+    const base = await this.resolveBaseUrl(node);
+    if (node.access_mode === 'direct') {
+      const cached = gateModeByNormalizedUrl.get(base);
+      if (cached) {
+        return { apiBase: cached.origin, cookie: cached.cookie };
+      }
+    }
+    return { apiBase: base };
+  }
+
   private async request<T>(
     node: NodePublic,
     method: string,
@@ -278,20 +323,39 @@ export class ArtexClient {
     opts: { token?: string; body?: unknown; timeoutMs?: number } = {},
   ): Promise<{ status: number; data: T }> {
     const base = await this.resolveBaseUrl(node);
-    const url = `${base}${apiPath}`;
-    const headers: Record<string, string> = {};
-    if (opts.token) {
-      headers.Authorization = `Bearer ${opts.token}`;
-    }
-    if (opts.body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-    }
-    const res = await fetch(url, {
+    const target = await this.resolveApiEndpoint(node);
+    const buildHeaders = (cookie?: string): Record<string, string> => {
+      const h: Record<string, string> = {};
+      if (opts.token) h.Authorization = `Bearer ${opts.token}`;
+      if (opts.body !== undefined) h['Content-Type'] = 'application/json';
+      if (cookie) h.Cookie = cookie;
+      return h;
+    };
+
+    let res = await fetch(`${target.apiBase}${apiPath}`, {
       method,
-      headers,
+      headers: buildHeaders(target.cookie),
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
       signal: AbortSignal.timeout(opts.timeoutMs ?? 15000),
     });
+
+    if (res.status === 404 && node.access_mode === 'direct' && !target.cookie) {
+      const norm = normalizeArtexBaseUrl(base);
+      const gate = norm.ok ? extractSingleSegmentGate(norm) : null;
+      if (gate) {
+        const retryRes = await fetch(`${gate.origin}${apiPath}`, {
+          method,
+          headers: buildHeaders(gate.cookie),
+          body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+          signal: AbortSignal.timeout(opts.timeoutMs ?? 15000),
+        }).catch(() => null);
+        if (retryRes && retryRes.status !== 404) {
+          gateModeByNormalizedUrl.set(base, gate);
+          res = retryRes;
+        }
+      }
+    }
+
     const text = await res.text();
     let data: unknown = {};
     if (text) {
@@ -919,8 +983,8 @@ export class ArtexClient {
   ): Promise<Array<{ name: string; path: string; size: number; abs?: string }>> {
     if (files.length === 0) return [];
     const token = await this.ensureJWT(node);
-    const base = await this.resolveBaseUrl(node);
-    const url = `${base}/api/chat/upload?scope=${encodeURIComponent(scope)}&id=${encodeURIComponent(id)}`;
+    const target = await this.resolveApiEndpoint(node);
+    const url = `${target.apiBase}/api/chat/upload?scope=${encodeURIComponent(scope)}&id=${encodeURIComponent(id)}`;
     const fd = new FormData();
     for (const f of files) {
       const blob = new Blob([new Uint8Array(f.buffer)], {
@@ -928,9 +992,11 @@ export class ArtexClient {
       });
       fd.append('file', blob, f.name);
     }
+    const uploadHeaders: Record<string, string> = { Authorization: `Bearer ${token}` };
+    if (target.cookie) uploadHeaders.Cookie = target.cookie;
     const res = await fetch(url, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
+      headers: uploadHeaders,
       body: fd,
       signal: AbortSignal.timeout(60000),
     });
@@ -1084,14 +1150,16 @@ export class ArtexClient {
     signal?: AbortSignal,
   ): Promise<Response> {
     const token = await this.ensureJWT(node);
-    const base = await this.resolveBaseUrl(node);
-    const url = `${base}/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${since}`;
+    const target = await this.resolveApiEndpoint(node);
+    const url = `${target.apiBase}/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${since}`;
+    const streamHeaders: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'text/event-stream',
+    };
+    if (target.cookie) streamHeaders.Cookie = target.cookie;
     return fetch(url, {
       method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'text/event-stream',
-      },
+      headers: streamHeaders,
       signal,
     });
   }

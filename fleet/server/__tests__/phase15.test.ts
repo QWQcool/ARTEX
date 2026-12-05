@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
-import { ArtexClient } from '../artex-client.js';
+import { ArtexClient, probeDirectArtexUrl } from '../artex-client.js';
 import { loadConfig } from '../config.js';
 import { FleetDB } from '../db.js';
 import { FleetOrchestrator } from '../deployer.js';
@@ -602,4 +602,87 @@ test('per-node S-sequence rule and status transition auto-prompt hooks work accu
   orchestrator.evaluateTaskStatusTransitions(node, remoteTasks);
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(sentMessages.length, 1);
+});
+
+test('node onboarding deduplicates same-IP hosts, supports deduplicate cleanup, and falls back to artex_gate cookie', async (t) => {
+  const masterKey = randomBytes(32);
+  const db = new FleetDB(':memory:', masterKey);
+  t.after(() => db.close());
+
+  const config = { ...loadConfig(), adminPassword: randomBytes(16).toString('hex') };
+  const tunnels = new TunnelManager(db);
+  const client = new ArtexClient(db, tunnels);
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, client);
+
+  // Mock legacy gate-cookie server: /mygate/api/health -> 404, but /api/health with Cookie: artex_gate=mygate -> 200
+  const gateServer = http.createServer((req, res) => {
+    const cookie = String(req.headers.cookie || '');
+    if (req.url === '/api/health' && cookie.includes('artex_gate=mygate')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, version: 'gate-v1' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not Found');
+  });
+  gateServer.listen(0, '127.0.0.1');
+  await once(gateServer, 'listening');
+  t.after(() => gateServer.close());
+  const gatePort = (gateServer.address() as { port: number }).port;
+
+  const gateProbe = await probeDirectArtexUrl(`http://127.0.0.1:${gatePort}/mygate/`);
+  assert.equal(gateProbe.ok, true);
+  assert.equal(gateProbe.version, 'gate-v1');
+
+  const panel = http.createServer(createApiApp({ config, db, masterKey, tunnels, artexClient: client, orchestrator }));
+  panel.listen(0, '127.0.0.1');
+  await once(panel, 'listening');
+  t.after(() => panel.close());
+  const url = `http://127.0.0.1:${(panel.address() as { port: number }).port}`;
+
+  const login = await fetch(`${url}/api/panel-auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: config.adminPassword }),
+  });
+  const { token } = (await login.json()) as { token: string };
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+  // Seed an existing SSH node on 10.20.30.40 with custom alias 'prod-104-artex'
+  const n1Res = await fetch(`${url}/api/nodes`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ name: 'prod-104-artex', host: '10.20.30.40', access_mode: 'tunnel' }),
+  });
+  assert.equal(n1Res.status, 201);
+  const n1 = (await n1Res.json()) as { node: { id: string; name: string }; merged: boolean };
+  assert.equal(n1.merged, false);
+
+  // Onboarding direct URL on same IP 10.20.30.40 merges into existing node and preserves 'prod-104-artex' name
+  const n2Res = await fetch(`${url}/api/nodes`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ artex_url: 'http://10.20.30.40/suffix99/', access_mode: 'direct' }),
+  });
+  assert.equal(n2Res.status, 201);
+  const n2 = (await n2Res.json()) as { node: { id: string; name: string; access_mode: string; artex_url: string }; merged: boolean };
+  assert.equal(n2.merged, true);
+  assert.equal(n2.node.id, n1.node.id);
+  assert.equal(n2.node.name, 'prod-104-artex');
+  assert.equal(n2.node.access_mode, 'direct');
+  assert.equal(n2.node.artex_url, 'http://10.20.30.40/suffix99');
+
+  // If historical duplicate rows existed (e.g. created with allow_duplicate=true), /api/nodes/deduplicate merges them
+  await fetch(`${url}/api/nodes`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ name: '10.20.30.40', artex_url: 'http://10.20.30.40/suffix99/', allow_duplicate: true }),
+  });
+  assert.equal(db.listNodes().length, 2);
+
+  const dedupRes = await fetch(`${url}/api/nodes/deduplicate`, { method: 'POST', headers });
+  const dedupJson = (await dedupRes.json()) as { removed_ids: string[]; kept_nodes: Array<{ name: string }> };
+  assert.equal(dedupJson.removed_ids.length, 1);
+  assert.equal(dedupJson.kept_nodes.length, 1);
+  assert.equal(dedupJson.kept_nodes[0].name, 'prod-104-artex');
 });

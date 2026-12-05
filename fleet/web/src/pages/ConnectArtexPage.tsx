@@ -45,14 +45,35 @@ export const ConnectArtexPage: React.FC<ConnectArtexPageProps> = ({
   const [tab, setTab] = useState<ConnectTab>('existing');
   const [existingMode, setExistingMode] = useState<ExistingMode>('direct');
 
-  // Mode A1: Direct URL (zero SSH)
+  // Mode A1: Direct URL (zero SSH) — supports Single & Multi-line Batch URL Onboarding
+  const [directInputMode, setDirectInputMode] = useState<'single' | 'batch'>('batch');
   const [directName, setDirectName] = useState('');
   const [directUrl, setDirectUrl] = useState('');
   const [directPassword, setDirectPassword] = useState('');
   const [directTags, setDirectTags] = useState('');
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<DirectProbeResult | null>(null);
+  const [probedSignature, setProbedSignature] = useState('');
   const [connectingDirect, setConnectingDirect] = useState(false);
+
+  const [batchUrlsText, setBatchUrlsText] = useState('');
+  const [batchPassword, setBatchPassword] = useState('');
+  const [batchTags, setBatchTags] = useState('');
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchResults, setBatchResults] = useState<
+    Array<{
+      raw_url: string;
+      normalized_url: string;
+      ok: boolean;
+      action: 'probed' | 'created' | 'merged' | 'failed';
+      node?: NodePublic;
+      version: string;
+      auth_ok: boolean;
+      tasks_count: number;
+      error: string;
+    }> | null
+  >(null);
+  const [deduplicating, setDeduplicating] = useState(false);
 
   // Mode A2: SSH Tunnel Adoption
   const [sshName, setSshName] = useState('');
@@ -118,7 +139,8 @@ export const ConnectArtexPage: React.FC<ConnectArtexPageProps> = ({
       .filter(Boolean);
 
   const handleProbeDirect = async (): Promise<DirectProbeResult | null> => {
-    if (!directUrl.trim()) {
+    const trimmedUrl = directUrl.trim();
+    if (!trimmedUrl) {
       notify('error', '请输入完整 ARTEX URL');
       return null;
     }
@@ -128,11 +150,12 @@ export const ConnectArtexPage: React.FC<ConnectArtexPageProps> = ({
       const res = await apiFetch<{ probe: DirectProbeResult }>('/api/nodes/probe-url', {
         method: 'POST',
         body: JSON.stringify({
-          artex_url: directUrl.trim(),
+          artex_url: trimmedUrl,
           artex_password: directPassword,
         }),
       });
       setProbeResult(res.probe);
+      setProbedSignature(res.probe.ok ? `${trimmedUrl}::${directPassword}` : '');
       if (res.probe.ok) {
         notify(
           'success',
@@ -153,32 +176,39 @@ export const ConnectArtexPage: React.FC<ConnectArtexPageProps> = ({
 
   const handleConnectDirect = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!directUrl.trim()) {
+    const trimmedUrl = directUrl.trim();
+    if (!trimmedUrl) {
       notify('error', '请输入 ARTEX URL');
       return;
     }
     setConnectingDirect(true);
     try {
-      const probeRes = await apiFetch<{ probe: DirectProbeResult }>('/api/nodes/probe-url', {
-        method: 'POST',
-        body: JSON.stringify({
-          artex_url: directUrl.trim(),
-          artex_password: directPassword,
-        }),
-      });
-      setProbeResult(probeRes.probe);
-      if (!probeRes.probe.ok) {
-        notify('error', probeRes.probe.error || '连通性测试失败，未添加节点');
-        return;
+      const curSig = `${trimmedUrl}::${directPassword}`;
+      let effectiveProbe = probeResult && probeResult.ok && probedSignature === curSig ? probeResult : null;
+      if (!effectiveProbe) {
+        const probeRes = await apiFetch<{ probe: DirectProbeResult }>('/api/nodes/probe-url', {
+          method: 'POST',
+          body: JSON.stringify({
+            artex_url: trimmedUrl,
+            artex_password: directPassword,
+          }),
+        });
+        setProbeResult(probeRes.probe);
+        if (!probeRes.probe.ok) {
+          notify('error', probeRes.probe.error || '连通性测试失败，未添加节点');
+          return;
+        }
+        effectiveProbe = probeRes.probe;
+        setProbedSignature(curSig);
       }
 
-      const created = await apiFetch<{ node: NodePublic }>('/api/nodes', {
+      const created = await apiFetch<{ node: NodePublic; merged?: boolean }>('/api/nodes', {
         method: 'POST',
         body: JSON.stringify({
-          name: directName.trim() || probeRes.probe.host,
-          host: probeRes.probe.host,
-          artex_port: probeRes.probe.port,
-          artex_url: probeRes.probe.normalized_url,
+          name: directName.trim() || effectiveProbe.host,
+          host: effectiveProbe.host,
+          artex_port: effectiveProbe.port,
+          artex_url: effectiveProbe.normalized_url,
           access_mode: 'direct',
           tags: parseTags(directTags),
           artex_password: directPassword || undefined,
@@ -195,12 +225,93 @@ export const ConnectArtexPage: React.FC<ConnectArtexPageProps> = ({
       setDirectUrl('');
       setDirectPassword('');
       setDirectTags('');
-      notify('success', `已接入直连 ARTEX 实例: ${created.node.name}`);
+      setProbeResult(null);
+      setProbedSignature('');
+      notify(
+        'success',
+        created.merged
+          ? `已自动合并更新已有同 IP 节点: ${created.node.name}`
+          : `已接入直连 ARTEX 实例: ${created.node.name}`,
+      );
       await onRefresh();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
       setConnectingDirect(false);
+    }
+  };
+
+  const handleBatchConnectUrl = async (dryRun: boolean) => {
+    if (!batchUrlsText.trim()) {
+      notify('error', '请至少粘贴一行 ARTEX WebUI URL');
+      return;
+    }
+    setBatchRunning(true);
+    try {
+      const res = await apiFetch<{
+        results: NonNullable<typeof batchResults>;
+      }>('/api/nodes/batch-connect-url', {
+        method: 'POST',
+        body: JSON.stringify({
+          urls_text: batchUrlsText,
+          artex_password: batchPassword,
+          tags: parseTags(batchTags),
+          dry_run: dryRun,
+        }),
+      });
+      const list = res.results || [];
+      setBatchResults(list);
+      const okCnt = list.filter((r) => r.ok).length;
+      const failCnt = list.length - okCnt;
+      const mergedCnt = list.filter((r) => r.action === 'merged').length;
+      if (dryRun) {
+        notify(
+          failCnt === 0 ? 'success' : okCnt > 0 ? 'success' : 'error',
+          `批量连通探测完成：成功 ${okCnt} 台 / 失败 ${failCnt} 台`,
+        );
+      } else {
+        notify(
+          okCnt > 0 ? 'success' : 'error',
+          `批量接入完成：成功 ${okCnt} 台${mergedCnt > 0 ? `（含自动合并更新 ${mergedCnt} 台已有节点）` : ''}${failCnt > 0 ? `，失败 ${failCnt} 台` : ''}`,
+        );
+        if (okCnt > 0) {
+          await onRefresh();
+        }
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBatchRunning(false);
+    }
+  };
+
+  const hasDuplicateHosts = React.useMemo(() => {
+    const seen = new Set<string>();
+    for (const n of nodes) {
+      const h = (n.host || '').trim().toLowerCase();
+      if (!h || h === '127.0.0.1' || h === 'localhost') continue;
+      if (seen.has(h)) return true;
+      seen.add(h);
+    }
+    return false;
+  }, [nodes]);
+
+  const handleDeduplicateNodes = async () => {
+    setDeduplicating(true);
+    try {
+      const res = await apiFetch<{ removed_ids: string[]; removed_names: string[] }>('/api/nodes/deduplicate', {
+        method: 'POST',
+      });
+      if (res.removed_ids.length === 0) {
+        notify('success', '当前没有重复节点需要合并');
+      } else {
+        notify('success', `已自动合并清理 ${res.removed_ids.length} 个重复节点`);
+      }
+      await onRefresh();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeduplicating(false);
     }
   };
 
@@ -364,105 +475,247 @@ export const ConnectArtexPage: React.FC<ConnectArtexPageProps> = ({
             </div>
 
             {existingMode === 'direct' ? (
-              <form onSubmit={handleConnectDirect} className="space-y-4 text-xs">
-                <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-                  <div>
-                    <label className="block text-ink-muted mb-1">节点名称</label>
-                    <input
-                      value={directName}
-                      onChange={(e) => setDirectName(e.target.value)}
-                      placeholder="my-artex-01"
-                      className={INPUT_CLS}
-                    />
-                  </div>
-                  <div className="md:col-span-2">
-                    <label className="block text-ink-muted mb-1">ARTEX WebUI URL *</label>
-                    <input
-                      required
-                      value={directUrl}
-                      onChange={(e) => {
-                        setDirectUrl(e.target.value);
-                        setProbeResult(null);
-                      }}
-                      placeholder="http://1.2.3.4:8787 或 http://192.3.8.154/随机后缀/"
-                      className={`${INPUT_CLS} font-mono`}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-ink-muted mb-1">管理员密码</label>
-                    <input
-                      type="password"
-                      value={directPassword}
-                      onChange={(e) => {
-                        setDirectPassword(e.target.value);
-                        setProbeResult(null);
-                      }}
-                      placeholder="ARTEX 登录密码"
-                      className={INPUT_CLS}
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="w-full sm:w-64">
-                    <input
-                      value={directTags}
-                      onChange={(e) => setDirectTags(e.target.value)}
-                      placeholder="标签，如: custom, direct"
-                      className={`${INPUT_CLS} text-xs`}
-                    />
-                  </div>
-
-                  <div className="flex items-center gap-2">
+              <div className="space-y-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-line/60">
+                  <div className="inline-flex rounded-lg bg-subtle border border-line p-0.5">
                     <button
                       type="button"
-                      disabled={probing || connectingDirect}
-                      onClick={() => void handleProbeDirect()}
-                      className={`px-3.5 py-2 flex items-center gap-1.5 ${BTN_SECONDARY}`}
+                      onClick={() => setDirectInputMode('batch')}
+                      className={`px-3 py-1 rounded-md font-medium transition-colors ${
+                        directInputMode === 'batch' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
+                      }`}
                     >
-                      {probing ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <RefreshCw className="w-3.5 h-3.5" />
-                      )}
-                      连通测试
+                      多行批量 URL 接入（推荐）
                     </button>
                     <button
-                      type="submit"
-                      disabled={probing || connectingDirect}
-                      className={`px-4 py-2 flex items-center gap-1.5 ${BTN_PRIMARY}`}
+                      type="button"
+                      onClick={() => setDirectInputMode('single')}
+                      className={`px-3 py-1 rounded-md font-medium transition-colors ${
+                        directInputMode === 'single' ? 'bg-surface text-ink shadow-sm' : 'text-ink-muted hover:text-ink'
+                      }`}
                     >
-                      {connectingDirect && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      接入集群
+                      单台精细接入
                     </button>
                   </div>
+                  <span className="text-[11px] text-ink-muted">
+                    同 IP / 同 URL 已存在的节点会自动合并更新，不会产生重复节点
+                  </span>
                 </div>
 
-                {probeResult && (
-                  <div
-                    className={`rounded-lg border px-3 py-2 flex flex-wrap items-center gap-3 text-xs ${
-                      probeResult.ok
-                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300'
-                    }`}
-                  >
-                    {probeResult.ok ? (
-                      <>
-                        <CheckCircle2 className="w-4 h-4 shrink-0" />
-                        <span className="font-mono">{probeResult.normalized_url}</span>
-                        <span>版本: {probeResult.version || '-'}</span>
-                        <span>登录校验: {probeResult.auth_ok ? '通过' : '未验证密码'}</span>
-                        {probeResult.auth_ok && <span>任务数: {probeResult.tasks_count}</span>}
-                      </>
-                    ) : (
-                      <>
-                        <XCircle className="w-4 h-4 shrink-0" />
-                        <span>{probeResult.error}</span>
-                      </>
+                {directInputMode === 'batch' ? (
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-ink-muted mb-1">
+                        批量粘贴 ARTEX WebUI URL（每行一台，支持带随机后缀路径，可选格式：`节点别名 http://IP/后缀/`） *
+                      </label>
+                      <textarea
+                        rows={5}
+                        value={batchUrlsText}
+                        onChange={(e) => setBatchUrlsText(e.target.value)}
+                        placeholder={`http://104.223.119.143/tc2cye5y84/\nhttp://104.223.119.142/d9d5f0561ba48507/\nhttp://192.3.8.154/lxr17ohs7de2f0/`}
+                        className={`${TEXTAREA_CLS} font-mono text-xs`}
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-end justify-between gap-3">
+                      <div className="flex flex-wrap items-end gap-3 flex-1 min-w-[260px]">
+                        <div className="w-full sm:w-64">
+                          <label className="block text-ink-muted mb-1">统一管理员密码</label>
+                          <input
+                            type="password"
+                            value={batchPassword}
+                            onChange={(e) => setBatchPassword(e.target.value)}
+                            placeholder="ARTEX 登录密码（若各台不同可在行末加 | 密码）"
+                            className={INPUT_CLS}
+                          />
+                        </div>
+                        <div className="w-full sm:w-56">
+                          <label className="block text-ink-muted mb-1">公共标签（可选）</label>
+                          <input
+                            value={batchTags}
+                            onChange={(e) => setBatchTags(e.target.value)}
+                            placeholder="如: direct, prod"
+                            className={INPUT_CLS}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={batchRunning}
+                          onClick={() => void handleBatchConnectUrl(true)}
+                          className={`px-3.5 py-2 flex items-center gap-1.5 ${BTN_SECONDARY}`}
+                        >
+                          {batchRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                          批量连通测试
+                        </button>
+                        <button
+                          type="button"
+                          disabled={batchRunning}
+                          onClick={() => void handleBatchConnectUrl(false)}
+                          className={`px-4 py-2 flex items-center gap-1.5 font-semibold ${BTN_PRIMARY}`}
+                        >
+                          {batchRunning && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          一键批量接入集群
+                        </button>
+                      </div>
+                    </div>
+
+                    {batchResults && batchResults.length > 0 && (
+                      <div className="rounded-xl border border-line overflow-hidden divide-y divide-line">
+                        {batchResults.map((r, i) => (
+                          <div key={i} className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 bg-subtle/20">
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                              {r.ok ? (
+                                <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                              ) : (
+                                <XCircle className="w-4 h-4 text-rose-500 shrink-0" />
+                              )}
+                              <span className="font-mono text-ink break-all">{r.normalized_url || r.raw_url}</span>
+                              {r.node && (
+                                <span className="px-1.5 py-0.5 rounded bg-brand-soft text-brand-fg font-medium">
+                                  {r.node.name}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] shrink-0">
+                              {r.ok ? (
+                                <>
+                                  <span className="text-ink-secondary">版本: {r.version || '-'}</span>
+                                  <span className="text-ink-secondary">
+                                    登录: {r.auth_ok ? `通过 (${r.tasks_count} 任务)` : '未校验'}
+                                  </span>
+                                  <StatusBadge
+                                    status="success"
+                                    label={
+                                      r.action === 'merged'
+                                        ? '合并更新已有节点'
+                                        : r.action === 'created'
+                                          ? '新接入成功'
+                                          : '连通正常'
+                                    }
+                                  />
+                                </>
+                              ) : (
+                                <span className="text-rose-600 dark:text-rose-400">{r.error}</span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     )}
                   </div>
+                ) : (
+                  <form onSubmit={handleConnectDirect} className="space-y-4">
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                      <div>
+                        <label className="block text-ink-muted mb-1">节点名称</label>
+                        <input
+                          value={directName}
+                          onChange={(e) => setDirectName(e.target.value)}
+                          placeholder="留空默认保留已有名称或使用 IP"
+                          className={INPUT_CLS}
+                        />
+                      </div>
+                      <div className="md:col-span-2">
+                        <label className="block text-ink-muted mb-1">ARTEX WebUI URL *</label>
+                        <input
+                          required
+                          value={directUrl}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val.includes('\n')) {
+                              setBatchUrlsText(val);
+                              setDirectInputMode('batch');
+                              return;
+                            }
+                            setDirectUrl(val);
+                            setProbeResult(null);
+                            setProbedSignature('');
+                          }}
+                          placeholder="http://1.2.3.4:8787 或 http://192.3.8.154/随机后缀/"
+                          className={`${INPUT_CLS} font-mono`}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-ink-muted mb-1">管理员密码</label>
+                        <input
+                          type="password"
+                          value={directPassword}
+                          onChange={(e) => {
+                            setDirectPassword(e.target.value);
+                            setProbeResult(null);
+                            setProbedSignature('');
+                          }}
+                          placeholder="ARTEX 登录密码"
+                          className={INPUT_CLS}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="w-full sm:w-64">
+                        <input
+                          value={directTags}
+                          onChange={(e) => setDirectTags(e.target.value)}
+                          placeholder="标签，如: custom, direct"
+                          className={`${INPUT_CLS} text-xs`}
+                        />
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={probing || connectingDirect}
+                          onClick={() => void handleProbeDirect()}
+                          className={`px-3.5 py-2 flex items-center gap-1.5 ${BTN_SECONDARY}`}
+                        >
+                          {probing ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="w-3.5 h-3.5" />
+                          )}
+                          连通测试
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={probing || connectingDirect}
+                          className={`px-4 py-2 flex items-center gap-1.5 ${BTN_PRIMARY}`}
+                        >
+                          {connectingDirect && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          接入集群
+                        </button>
+                      </div>
+                    </div>
+
+                    {probeResult && (
+                      <div
+                        className={`rounded-lg border px-3 py-2 flex flex-wrap items-center gap-3 text-xs ${
+                          probeResult.ok
+                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300'
+                        }`}
+                      >
+                        {probeResult.ok ? (
+                          <>
+                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                            <span className="font-mono">{probeResult.normalized_url}</span>
+                            <span>版本: {probeResult.version || '-'}</span>
+                            <span>登录校验: {probeResult.auth_ok ? '通过' : '未验证密码'}</span>
+                            {probeResult.auth_ok && <span>任务数: {probeResult.tasks_count}</span>}
+                          </>
+                        ) : (
+                          <>
+                            <XCircle className="w-4 h-4 shrink-0" />
+                            <span>{probeResult.error}</span>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </form>
                 )}
-              </form>
+              </div>
             ) : (
               <form onSubmit={handleConnectSsh} className="space-y-4 text-xs">
                 <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
@@ -614,15 +867,28 @@ export const ConnectArtexPage: React.FC<ConnectArtexPageProps> = ({
 
           {/* Connected Instances Overview */}
           <div className="bg-surface border border-line rounded-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-line flex items-center justify-between">
+            <div className="px-4 py-3 border-b border-line flex flex-wrap items-center justify-between gap-2">
               <span className="text-sm font-semibold text-ink">已接入 ARTEX 实例 ({nodes.length})</span>
-              <button
-                type="button"
-                onClick={() => onNavigate('nodes')}
-                className="text-xs text-brand-fg hover:underline"
-              >
-                全部节点配置 →
-              </button>
+              <div className="flex items-center gap-3">
+                {hasDuplicateHosts && (
+                  <button
+                    type="button"
+                    disabled={deduplicating}
+                    onClick={() => void handleDeduplicateNodes()}
+                    className={`px-2.5 py-1 text-xs inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                  >
+                    {deduplicating && <Loader2 className="w-3 h-3 animate-spin" />}
+                    一键合并重复节点
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onNavigate('nodes')}
+                  className="text-xs text-brand-fg hover:underline"
+                >
+                  全部节点配置 →
+                </button>
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">

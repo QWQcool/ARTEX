@@ -930,8 +930,162 @@ export class FleetDB {
   }
 
   deleteNode(id: string): boolean {
+    this.db.prepare('DELETE FROM task_status_baseline WHERE node_id = ?').run(id);
     const info = this.db.prepare('DELETE FROM nodes WHERE id = ?').run(id);
     return Number(info.changes) > 0;
+  }
+
+  private static isLoopbackHost(host: string): boolean {
+    const h = (host || '').trim().toLowerCase();
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+  }
+
+  findExistingNodeForUpsert(opts: {
+    host: string;
+    artex_url?: string;
+    artex_port?: number;
+    access_mode?: AccessMode;
+  }): NodePublic | null {
+    const cleanHost = (opts.host || '').trim().toLowerCase();
+    const cleanUrl = (opts.artex_url || '').trim().replace(/\/+$/, '').toLowerCase();
+    const nodes = this.listNodes();
+
+    if (cleanUrl) {
+      const exactUrlHit = nodes.find(
+        (n) => (n.artex_url || '').trim().replace(/\/+$/, '').toLowerCase() === cleanUrl,
+      );
+      if (exactUrlHit) return exactUrlHit;
+    }
+
+    if (!cleanHost || FleetDB.isLoopbackHost(cleanHost)) {
+      return null;
+    }
+
+    if (cleanUrl || opts.access_mode === 'direct') {
+      const sameHost = nodes.find((n) => n.host.trim().toLowerCase() === cleanHost);
+      if (sameHost) return sameHost;
+    } else {
+      const port = opts.artex_port ?? 8787;
+      const sameHostPort = nodes.find(
+        (n) => n.host.trim().toLowerCase() === cleanHost && n.artex_port === port,
+      );
+      if (sameHostPort) return sameHostPort;
+    }
+
+    return null;
+  }
+
+  deduplicateNodes(): {
+    removed_ids: string[];
+    removed_names: string[];
+    kept_nodes: NodePublic[];
+  } {
+    const rows = this.db
+      .prepare('SELECT * FROM nodes ORDER BY created_at ASC')
+      .all() as Row[];
+
+    const groups = new Map<string, Row[]>();
+    for (const r of rows) {
+      const host = String(r.host || '').trim().toLowerCase();
+      const url = String(r.artex_url || '').trim().replace(/\/+$/, '').toLowerCase();
+      let key = '';
+      if (FleetDB.isLoopbackHost(host)) {
+        key = url ? `url:${url}` : `id:${String(r.id)}`;
+      } else {
+        key = `host:${host}`;
+      }
+      const list = groups.get(key) || [];
+      list.push(r);
+      groups.set(key, list);
+    }
+
+    const removedIds: string[] = [];
+    const removedNames: string[] = [];
+
+    this.withWriteTransaction(() => {
+      for (const list of groups.values()) {
+        if (list.length <= 1) continue;
+        const keeper = list[0];
+        const keeperId = String(keeper.id);
+        let mergedUrl = String(keeper.artex_url || '').trim().replace(/\/+$/, '');
+        let mergedAccessMode = String(keeper.access_mode || 'tunnel');
+        let mergedPort = Number(keeper.artex_port || 8787);
+        let mergedArtexPassEnc = String(keeper.artex_password_enc || '');
+        let mergedSshPassEnc = String(keeper.ssh_password_enc || '');
+        let mergedSshKeyEnc = String(keeper.ssh_private_key_enc || '');
+        let mergedVersion = String(keeper.artex_version || '');
+        let mergedInit = Number(keeper.artex_initialized || 0);
+        let mergedStatus = String(keeper.status || 'unknown');
+        const tagSet = new Set<string>(parseJsonObject<string[]>(String(keeper.tags_json || '[]'), []));
+
+        for (let i = 1; i < list.length; i++) {
+          const dup = list[i];
+          const dupId = String(dup.id);
+          const dupUrl = String(dup.artex_url || '').trim().replace(/\/+$/, '');
+          if (dupUrl) {
+            mergedUrl = dupUrl;
+            mergedAccessMode = 'direct';
+            mergedPort = Number(dup.artex_port || mergedPort);
+          }
+          if (String(dup.artex_password_enc || '')) {
+            mergedArtexPassEnc = String(dup.artex_password_enc);
+          }
+          if (!mergedSshPassEnc && String(dup.ssh_password_enc || '')) {
+            mergedSshPassEnc = String(dup.ssh_password_enc);
+          }
+          if (!mergedSshKeyEnc && String(dup.ssh_private_key_enc || '')) {
+            mergedSshKeyEnc = String(dup.ssh_private_key_enc);
+          }
+          if (!mergedVersion && String(dup.artex_version || '')) {
+            mergedVersion = String(dup.artex_version);
+          }
+          if (Number(dup.artex_initialized || 0)) {
+            mergedInit = 1;
+          }
+          if (String(dup.status) === 'running' || String(dup.status) === 'online') {
+            mergedStatus = String(dup.status);
+          }
+          for (const t of parseJsonObject<string[]>(String(dup.tags_json || '[]'), [])) {
+            if (t) tagSet.add(t);
+          }
+
+          this.db.prepare('DELETE FROM task_status_baseline WHERE node_id = ?').run(dupId);
+          this.db.prepare('DELETE FROM nodes WHERE id = ?').run(dupId);
+          removedIds.push(dupId);
+          removedNames.push(String(dup.name || dupId));
+        }
+
+        this.db
+          .prepare(
+            `UPDATE nodes SET
+              artex_url = ?, access_mode = ?, artex_port = ?,
+              artex_password_enc = ?, ssh_password_enc = ?, ssh_private_key_enc = ?,
+              artex_version = ?, artex_initialized = ?, status = ?,
+              tags_json = ?, artex_jwt_enc = '', updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            mergedUrl,
+            mergedAccessMode,
+            mergedPort,
+            mergedArtexPassEnc,
+            mergedSshPassEnc,
+            mergedSshKeyEnc,
+            mergedVersion,
+            mergedInit,
+            mergedStatus,
+            JSON.stringify(Array.from(tagSet)),
+            nowIso(),
+            keeperId,
+          );
+      }
+    });
+
+    return {
+      removed_ids: removedIds,
+      removed_names: removedNames,
+      kept_nodes: this.listNodes(),
+    };
   }
 
   private toLLMTemplatePublic(row: Row): LLMTemplatePublic {
