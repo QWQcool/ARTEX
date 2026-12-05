@@ -669,6 +669,30 @@ export class ArtexClient {
     }
   }
 
+  async suspendTask(node: NodePublic, taskId: string, action: 'pause' | 'stop'): Promise<string> {
+    const token = await this.ensureJWT(node);
+    const base = `/api/tasks/${encodeURIComponent(taskId)}`;
+    for (const endpoint of ['control', 'action', action]) {
+      const { status, data } = await this.request<{
+        status?: string; error?: string; ok?: boolean; raw?: string;
+      }>(node, 'POST', `${base}/${endpoint}`, { token, body: { action } });
+      const error = String(data?.error || '');
+      // Probe older routes only on an explicit unsupported path or action.
+      if (status === 404 || status === 405 || status === 501 ||
+          (status === 400 && /action must be|unsupported action|unknown action/i.test(error))) continue;
+      if (status < 200 || status >= 300 || data?.ok === false || error) {
+        throw new Error(`节点拒绝任务操作 (${status}) ${error.slice(0, 200)}`);
+      }
+      const expected = action === 'pause' ? 'paused' : 'stopped';
+      if (data?.raw !== undefined || (data?.status && data.status !== expected) ||
+          (!data?.status && data?.ok !== true && status !== 204)) {
+        throw new Error('节点未确认预期任务状态，请刷新核对');
+      }
+      return expected;
+    }
+    throw new Error(`节点找不到任务或当前版本不支持${action === 'pause' ? '暂停' : '停止'}，请在子面板核对`);
+  }
+
   async controlTasksBatch(
     node: NodePublic,
     taskIds: string[],

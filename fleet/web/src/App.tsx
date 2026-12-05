@@ -3,7 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
-  Crosshair,
+  Archive,
   Database,
   ExternalLink,
   FileSpreadsheet,
@@ -65,7 +65,6 @@ import type {
   NodePublic,
   SsoSessionInfo,
   TaskTemplateRecord,
-  TemplateAttachmentRecord,
   TunnelInfo,
 } from './types';
 
@@ -88,11 +87,11 @@ const VALID_TABS: NavTab[] = [
 
 function parseHashTab(): NavTab {
   const raw = window.location.hash.replace(/^#\/?/, '') as NavTab;
-  return VALID_TABS.includes(raw) ? raw : 'dashboard';
+  return VALID_TABS.includes(raw) ? raw : 'sessions';
 }
 
-const SIMPLE_CORE_TABS: NavTab[] = ['dashboard', 'recon', 'dispatch', 'sessions', 'reports', 'llm', 'connect'];
-const SIMPLE_MORE_TABS: NavTab[] = ['templates', 'nodes', 'deploy', 'cluster', 'command', 'ops', 'logs'];
+const SIMPLE_CORE_TABS: NavTab[] = ['sessions', 'recon', 'reports', 'llm'];
+const SIMPLE_MORE_TABS: NavTab[] = ['dashboard', 'connect', 'templates', 'dispatch', 'nodes', 'deploy', 'cluster', 'command', 'ops', 'logs'];
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<NavTab>(() => parseHashTab());
@@ -124,7 +123,6 @@ export const App: React.FC = () => {
 
   const [preselectedDeployIds, setPreselectedDeployIds] = useState<string[]>([]);
   const [preselectedDispatchTemplateId, setPreselectedDispatchTemplateId] = useState<string | null>(null);
-  const [preloadedDispatchAttachments, setPreloadedDispatchAttachments] = useState<TemplateAttachmentRecord[]>([]);
   const [sessionFocus, setSessionFocus] = useState<{ nodeId: string; taskId?: string } | null>(null);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [syncingCluster, setSyncingCluster] = useState(false);
@@ -415,6 +413,11 @@ export const App: React.FC = () => {
   };
 
   const pendingCount = cluster?.totals.pending_intercepts ?? 0;
+  const onlineNodes = new Set(nodes.filter((n) => n.status === 'running' || n.status === 'online').map((n) => n.id));
+  const busyNodes = new Set(cluster?.tasks.filter((t) => String(t.status).toLowerCase() === 'running').map((t) => t._node_id));
+  const idleCount = cluster?.snapshots.filter((snapshot) =>
+    onlineNodes.has(snapshot.node_id) && snapshot.synced_at && !snapshot.sync_error && !busyNodes.has(snapshot.node_id),
+  ).length;
   const uiMode: FleetUiMode = fleetSettings.ui_mode === 'pro' ? 'pro' : 'simple';
   const isSimpleMode = uiMode === 'simple';
   const enabledModules: FleetEnabledModules = fleetSettings.enabled_modules ?? DEFAULT_ENABLED_MODULES;
@@ -472,12 +475,12 @@ export const App: React.FC = () => {
     connect: { id: 'connect', label: '接入 ARTEX', icon: Link2 },
     nodes: { id: 'nodes', label: '服务器管理', icon: Server },
     deploy: { id: 'deploy', label: '批量部署', icon: Rocket },
-    llm: { id: 'llm', label: 'LLM 模型中心', icon: Cpu, badge: templates.length || undefined },
+    llm: { id: 'llm', label: isSimpleMode ? '节点与模型' : 'LLM 模型中心', icon: Cpu, badge: templates.length || undefined },
     ops: { id: 'ops', label: '运维与备份', icon: Wrench },
     templates: { id: 'templates', label: '任务模板库', icon: FileText, badge: taskTemplates.length || undefined },
-    recon: { id: 'recon', label: '造弹工坊', icon: Crosshair },
+    recon: { id: 'recon', label: '资产档案', icon: Archive },
     dispatch: { id: 'dispatch', label: isSimpleMode ? '一键开火' : '任务分发', icon: Send },
-    sessions: { id: 'sessions', label: 'Agent 会话', icon: MessageSquare },
+    sessions: { id: 'sessions', label: isSimpleMode ? '作战指挥台' : 'Agent 会话', icon: MessageSquare },
     reports: { id: 'reports', label: '报告中心', icon: FileSpreadsheet },
     command: { id: 'command', label: '审批与监控', icon: ShieldCheck, badge: pendingCount },
     cluster: { id: 'cluster', label: '漏洞与任务', icon: Database },
@@ -620,7 +623,7 @@ export const App: React.FC = () => {
                     setSidebarCollapsed(false);
                     setMoreNavOpen(true);
                   }}
-                  title="展开高级管理菜单"
+                  title="展开更多运维"
                   className={`relative w-full flex items-center justify-center px-2 py-2 rounded-lg text-sm transition-colors ${
                     SIMPLE_MORE_TABS.includes(tab)
                       ? 'bg-subtle text-ink font-semibold border border-line-strong'
@@ -641,7 +644,7 @@ export const App: React.FC = () => {
                   >
                     <span className="inline-flex items-center gap-1.5">
                       {moreNavOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                      <span>高级管理 ({simpleMoreItems.length})</span>
+                      <span>更多运维 ({simpleMoreItems.length})</span>
                     </span>
                     {!moreNavOpen && pendingCount > 0 && isModuleEnabled('command') && (
                       <span className="px-1.5 py-0.5 text-[10px] rounded-full font-semibold bg-rose-500 text-white">
@@ -713,10 +716,11 @@ export const App: React.FC = () => {
               type="button"
               onClick={() => navigateTab(isModuleEnabled('cluster') ? 'cluster' : 'dashboard')}
               className="hidden lg:inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-subtle border border-line text-[11px] text-ink-secondary hover:border-line-strong tabular-nums"
-              title="点击查看跨节点漏洞与任务"
+              title="空闲数按最近成功同步的在线节点快照统计，点击查看跨节点漏洞与任务"
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
               <span>节点 {health?.running_nodes ?? 0}/{health?.total_nodes ?? 0}</span>
+              <span>空闲 {idleCount ?? '—'}/{nodes.length}</span>
               <span className="text-line-strong">·</span>
               <span>任务 {cluster?.totals.tasks ?? 0}</span>
             </button>
@@ -807,6 +811,16 @@ export const App: React.FC = () => {
         </header>
 
         <main className="flex-1 p-6 overflow-y-auto">
+          {isSimpleMode && tab === 'llm' && (
+            <nav aria-label="节点与模型管理" className="mb-4 flex flex-wrap gap-2">
+              {(['connect', 'nodes', 'templates'] as const).map((id) => (
+                <button key={id} type="button" onClick={() => navigateTab(id)}
+                  className={`px-3 py-1.5 text-xs ${BTN_SECONDARY}`}>
+                  {navById[id].label}
+                </button>
+              ))}
+            </nav>
+          )}
           {tab === 'dashboard' && (
             <DashboardPage
               nodes={nodes}
@@ -897,15 +911,7 @@ export const App: React.FC = () => {
             />
           )}
 
-          {tab === 'recon' && (
-            <ReconForgePage
-              onLoadBulletsToDispatch={(atts) => {
-                setPreloadedDispatchAttachments(atts);
-                navigateTab('dispatch');
-              }}
-              notify={notify}
-            />
-          )}
+          {tab === 'recon' && <ReconForgePage notify={notify} />}
 
           {tab === 'dispatch' && (
             <DispatchPage
@@ -915,8 +921,6 @@ export const App: React.FC = () => {
               uiMode={uiMode}
               preselectedTemplateId={preselectedDispatchTemplateId}
               onClearPreselectedTemplate={() => setPreselectedDispatchTemplateId(null)}
-              preloadedAttachments={preloadedDispatchAttachments}
-              onClearPreloadedAttachments={() => setPreloadedDispatchAttachments([])}
               onNavigate={navigateTab}
               onOpenSession={openSession}
               onRefresh={refreshAll}
@@ -927,6 +931,8 @@ export const App: React.FC = () => {
           {tab === 'sessions' && (
             <AgentSessionsPage
               nodes={nodes}
+              cluster={cluster}
+              onRefresh={refreshAll}
               llmTemplates={templates}
               focusTarget={sessionFocus}
               onClearFocusTarget={() => setSessionFocus(null)}

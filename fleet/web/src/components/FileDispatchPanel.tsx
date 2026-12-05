@@ -32,7 +32,6 @@ import { BTN_ACCENT, BTN_PRIMARY, BTN_SECONDARY, INPUT_CLS, SELECT_CLS } from '.
 import type {
   AssetPoolSummary,
   AttachmentScopeParseResult,
-  AutoSyncStatus,
   ClusterTaskCategoryItem,
   FileBatchDedupSummary,
   FileDispatchBatchRecord,
@@ -126,7 +125,6 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
   // Dispatch rule switches
   const [parseScopeFromFile, setParseScopeFromFile] = useState(true);
   const [pausedAsIdle, setPausedAsIdle] = useState(false);
-  const [autoWatch, setAutoWatch] = useState(true);
   const [dedupTargets, setDedupTargets] = useState(true);
   const queueCap = 10;
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
@@ -146,7 +144,6 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
 
   // Persistent queue batches & Asset Pool dedup summary
   const [batches, setBatches] = useState<FileDispatchBatchRecord[]>([]);
-  const [schedulerStatus, setSchedulerStatus] = useState<AutoSyncStatus | null>(null);
   const [poolSummary, setPoolSummary] = useState<AssetPoolSummary | null>(null);
   const [busyBatchId, setBusyBatchId] = useState('');
   const [clearPoolOpen, setClearPoolOpen] = useState(false);
@@ -187,13 +184,12 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
   const loadBatches = useCallback(async () => {
     try {
       const [res, poolRes] = await Promise.all([
-        apiFetch<{ batches: FileDispatchBatchRecord[]; scheduler: AutoSyncStatus | null }>(
+        apiFetch<{ batches: FileDispatchBatchRecord[] }>(
           '/api/dispatch/file-batches?limit=30',
         ),
         apiFetch<AssetPoolSummary>('/api/dispatch/asset-pool?limit=30'),
       ]);
       setBatches(res.batches || []);
-      setSchedulerStatus(res.scheduler || null);
       setPoolSummary(poolRes);
     } catch {
       // ignore initial load errors
@@ -232,7 +228,7 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
     void probeIdleNodes();
   }, [readyNodes.length, probeIdleNodes]);
 
-  // Auto-poll active batches every 5s so background auto-watch updates live
+  // Refresh the displayed batch status after manual changes
   const hasActiveBatches = batches.some((b) => b.status === 'active');
   useEffect(() => {
     if (!hasActiveBatches) return;
@@ -403,7 +399,7 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
           template_name: selectedTemplateName || '',
           attachment_ids: stagedFiles.map((s) => s.attachment.id),
           paused_as_idle: pausedAsIdle,
-          auto_watch: autoWatch,
+          auto_watch: false,
           dedup_targets: dedupTargets,
           max_pending_queue: queueCap,
           dispatch_immediately: true,
@@ -489,13 +485,13 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
 
   const handlePatchBatch = async (
     batchId: string,
-    patch: { auto_watch?: boolean; paused_as_idle?: boolean },
+    patch: { paused_as_idle: boolean },
   ) => {
     setBusyBatchId(batchId);
     try {
       await apiFetch(`/api/dispatch/file-batches/${encodeURIComponent(batchId)}`, {
         method: 'PATCH',
-        body: JSON.stringify(patch),
+        body: JSON.stringify({ ...patch, auto_watch: false }),
       });
       await loadBatches();
     } catch (err) {
@@ -604,7 +600,7 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
             </div>
 
             {/* Rule toggles requested by user */}
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 pt-1">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
               <label className="flex items-start gap-2 rounded-lg border border-line bg-subtle/40 p-2.5 cursor-pointer hover:border-line-strong">
                 <input
                   type="checkbox"
@@ -656,18 +652,6 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
                 </span>
               </label>
 
-              <label className="flex items-start gap-2 rounded-lg border border-line bg-subtle/40 p-2.5 cursor-pointer hover:border-line-strong">
-                <input
-                  type="checkbox"
-                  className="mt-0.5 shrink-0"
-                  checked={autoWatch}
-                  onChange={(e) => setAutoWatch(e.target.checked)}
-                />
-                <span>
-                  <span className="font-medium text-ink block">后台定时自动补发剩余</span>
-                  <span className="text-[11px] text-ink-muted">每 20s 探测节点空闲并自动续发未发文件</span>
-                </span>
-              </label>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
@@ -1023,18 +1007,13 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <Clock className="w-4 h-4 text-brand-fg" />
-            <span className="font-semibold text-sm text-ink">附件分发批次与自动补发队列 ({batches.length})</span>
+            <span className="font-semibold text-sm text-ink">附件分发批次与手动续发队列 ({batches.length})</span>
             <span className="px-2 py-0.5 rounded-full bg-subtle border border-line font-mono text-ink-secondary">
               队列缓冲 {poolSummary?.pending_queue_files ?? 0} / {queueCap} 份
             </span>
             <span className="px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/30 font-mono text-sky-600 dark:text-sky-300">
               去重库 {poolSummary?.total_targets ?? 0} 条
             </span>
-            {schedulerStatus && (schedulerStatus.auto_watch_batches ?? 0) > 0 && (
-              <span className="px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-[11px]">
-                后台每 20s 自动巡检空闲节点 ({schedulerStatus.auto_watch_batches} 批次监听中)
-              </span>
-            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <a
@@ -1079,7 +1058,7 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
                           b.status === 'completed'
                             ? 'success'
                             : b.status === 'active'
-                              ? 'running'
+                              ? 'pending'
                               : b.status === 'cancelled'
                                 ? 'stopped'
                                 : 'partial'
@@ -1088,7 +1067,7 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
                           b.status === 'completed'
                             ? '已完成'
                             : b.status === 'active'
-                              ? '进行中'
+                              ? '待手动续发'
                               : b.status === 'cancelled'
                                 ? '已取消'
                                 : '已暂停'
@@ -1116,15 +1095,6 @@ export const FileDispatchPanel: React.FC<FileDispatchPanelProps> = ({
                       </button>
                       {b.counts.pending > 0 && (
                         <>
-                          <label className="inline-flex items-center gap-1 cursor-pointer text-ink-secondary">
-                            <input
-                              type="checkbox"
-                              disabled={busy}
-                              checked={b.auto_watch}
-                              onChange={(e) => void handlePatchBatch(b.id, { auto_watch: e.target.checked })}
-                            />
-                            后台自动补发
-                          </label>
                           <label className="inline-flex items-center gap-1 cursor-pointer text-ink-secondary">
                             <input
                               type="checkbox"

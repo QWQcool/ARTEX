@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cpu,
-  Crosshair,
+  Archive,
   ExternalLink,
   FileSpreadsheet,
   FileText,
@@ -95,7 +95,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       { id: 'nav:llm', group: '页面导航', title: 'LLM 模型中心', subtitle: '全局模型模板与 Failover', icon: Cpu, run: () => onNavigate('llm') },
       { id: 'nav:ops', group: '页面导航', title: '运维与备份', subtitle: '容器控制、Skills 同步与备份', icon: RefreshCw, run: () => onNavigate('ops') },
       { id: 'nav:templates', group: '页面导航', title: '任务模板库', subtitle: '任务模板、规则、凭据与附件', icon: FileText, run: () => onNavigate('templates') },
-      { id: 'nav:recon', group: '页面导航', title: '造弹工坊', subtitle: 'Shodan 测绘生成 6-Sheet .xlsx 与大表智能拆弹', icon: Crosshair, run: () => onNavigate('recon') },
+      { id: 'nav:recon', group: '页面导航', title: '资产档案', subtitle: '查看历史记录和工作表结构', icon: Archive, run: () => onNavigate('recon') },
       { id: 'nav:dispatch', group: '页面导航', title: '任务分发', subtitle: '多模板并发下发', icon: Layers, run: () => onNavigate('dispatch') },
       { id: 'nav:sessions', group: '页面导航', title: 'Agent 会话', subtitle: '双栏会话工作台、批量群发与战果汇总', icon: MessageSquare, run: () => onNavigate('sessions') },
       { id: 'nav:reports', group: '页面导航', title: '报告中心', subtitle: '集群原生 Markdown 报告查看与导出', icon: FileSpreadsheet, run: () => onNavigate('reports') },

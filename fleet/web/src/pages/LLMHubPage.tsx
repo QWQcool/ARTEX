@@ -87,6 +87,52 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
   // Delete confirm
   const [confirmDelete, setConfirmDelete] = useState<LLMTemplatePublic | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [cleanup, setCleanup] = useState<{ gateway: string; legacy: Array<{ id: string; name: string }> } | null>(null);
+  const [cleaning, setCleaning] = useState(false);
+
+  const refreshGateway = useCallback(async () => {
+    setSub2apiConfigured(true);
+    await onRefresh();
+  }, [onRefresh]);
+
+  const previewCleanup = async () => {
+    try {
+      const catalog = await apiFetch<{
+        gateway: string;
+        templates: LLMTemplatePublic[];
+        legacy: Array<{ id: string; name: string }>;
+      }>('/api/llm-templates');
+      if (!catalog.gateway || !catalog.templates.length) {
+        notify('error', '请先配置 New API 并导入至少一个要保留的模型');
+      } else if (!catalog.legacy.length) {
+        notify('success', '当前没有需要清理的旧模板');
+      } else {
+        setCleanup(catalog);
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const confirmCleanup = async () => {
+    if (!cleanup || cleaning) return;
+    setCleaning(true);
+    try {
+      const result = await apiFetch<{ deleted_count: number }>('/api/llm-templates/cleanup-non-gateway', {
+        method: 'POST',
+        body: JSON.stringify({ gateway: cleanup.gateway, ids: cleanup.legacy.map(template => template.id) }),
+      });
+      setSelectedTplIds([]);
+      setBatchTaskTplIds([]);
+      notify('success', `已删除 ${result.deleted_count} 个旧模板`);
+      await onRefresh();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setCleaning(false);
+      setCleanup(null);
+    }
+  };
 
   const loadTelemetry = useCallback(async () => {
     setLoadingTelemetry(true);
@@ -332,6 +378,13 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => void previewCleanup()}
+              className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
+            >
+              <Trash2 className="w-3.5 h-3.5" /> 清理非 New API 旧模板
+            </button>
+            <button
+              type="button"
               onClick={() => void loadTelemetry()}
               className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
             >
@@ -340,13 +393,17 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
             <button
               type="button"
               onClick={() => {
+                if (sub2apiConfigured) {
+                  setHubTab('sub2api');
+                  return;
+                }
                 setEditingId(null);
                 setTplForm(EMPTY_TPL);
                 setTplOpen(true);
               }}
               className={`px-3.5 py-2 text-xs flex items-center gap-1.5 ${BTN_PRIMARY}`}
             >
-              <Plus className="w-3.5 h-3.5" /> 新建 LLM 模板
+              <Plus className="w-3.5 h-3.5" /> {sub2apiConfigured ? '添加网关模型' : '新建 LLM 模板'}
             </button>
           </div>
         )}
@@ -576,10 +633,7 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
         <div className="space-y-6">
           <Sub2ApiPanel
             nodes={nodes}
-            onImported={async () => {
-              setSub2apiConfigured(true);
-              await onRefresh();
-            }}
+            onImported={refreshGateway}
             onSyncJobStarted={(job) => {
               setSyncJob(job);
             }}
@@ -793,7 +847,7 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
               <tr>
                 <td colSpan={7} className="p-12 text-center text-xs text-ink-muted">
                   <Cpu className="w-7 h-7 mx-auto mb-2 opacity-50" />
-                  尚未配置 LLM 模型模板，点击右上角「新建 LLM 模板」添加 DeepSeek / Claude / OpenAI 等模型。
+                  暂无可用模板，请在「中转网关同步」中勾选模型并导入。
                 </td>
               </tr>
             )}
@@ -975,6 +1029,24 @@ export const LLMHubPage: React.FC<LLMHubPageProps> = ({
             </button>
           </div>
         </form>
+      </Modal>
+
+      <Modal open={Boolean(cleanup)} onClose={() => { if (!cleaning) setCleanup(null); }} title="清理非 New API 旧模板">
+        {cleanup && (
+          <div className="space-y-4 text-sm">
+            <p className="break-all">保留网关 {cleanup.gateway} 下的模板。</p>
+            <p>以下 {cleanup.legacy.length} 个模板及其任务模板引用将被永久删除。</p>
+            <ul className="max-h-64 overflow-y-auto list-disc pl-5 break-all">
+              {cleanup.legacy.map(template => <li key={template.id}>{template.name}</li>)}
+            </ul>
+            <div className="flex justify-end gap-2">
+              <button type="button" className={`px-4 py-2 ${BTN_SECONDARY}`} disabled={cleaning} onClick={() => setCleanup(null)}>取消</button>
+              <button type="button" className="px-4 py-2 rounded-lg bg-rose-600 text-white disabled:opacity-50" disabled={cleaning} onClick={() => void confirmCleanup()}>
+                {cleaning ? '清理中…' : '确认删除'}
+              </button>
+            </div>
+          </div>
+        )}
       </Modal>
 
       <ConfirmModal

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Download, ExternalLink, FileCode2, FileText, MessageSquare, Pause, Play, RefreshCw } from 'lucide-react';
 import { apiFetch, withTokenQuery } from '../api';
 import { CopyButton } from '../components/CopyButton';
@@ -6,6 +6,9 @@ import { Drawer } from '../components/Drawer';
 import { StatusBadge } from '../components/StatusBadge';
 import { BTN_PRIMARY, BTN_SECONDARY } from '../components/ui';
 import type { ClusterSummary } from '../types';
+import { formatTaskCreatedAt, formatTaskRuntime, taskRuntimeSeconds } from '../taskTime';
+
+type TimeColumn = 'created' | 'runtime';
 
 interface ClusterDataPageProps {
   cluster: ClusterSummary | null;
@@ -45,6 +48,16 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
   const [nodeFilter, setNodeFilter] = useState('');
   const [severityFilter, setSeverityFilter] = useState('');
   const [dedup, setDedup] = useState(true);
+  const [now, setNow] = useState(Date.now);
+  const [sort, setSort] = useState<{ column: TimeColumn; ascending: boolean }>({
+    column: 'created', ascending: false,
+  });
+  useEffect(() => {
+    if (subTab !== 'tasks') return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [subTab]);
 
   const [selectedTasks, setSelectedTasks] = useState<Record<string, { nodeId: string; taskId: string }>>({});
 
@@ -77,11 +90,34 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
   }, [rawFindings, nodeFilter, severityFilter]);
 
   const tasks = useMemo(() => {
-    return (cluster?.tasks || []).filter((t) => {
-      if (nodeFilter && String(t._node_id || '') !== nodeFilter) return false;
-      return true;
-    });
-  }, [cluster, nodeFilter]);
+    return (cluster?.tasks || [])
+      .filter((task) => !nodeFilter || task._node_id === nodeFilter)
+      .map((task) => {
+        const created = String(task.task_created_at || task.created_at || '');
+        const runtime = taskRuntimeSeconds(task, now);
+        const value = sort.column === 'created' ? Date.parse(created) : runtime;
+        return { task, created, runtime, value };
+      })
+      .sort((a, b) => {
+        if (!Number.isFinite(a.value)) return Number.isFinite(b.value) ? 1 : 0;
+        if (!Number.isFinite(b.value)) return -1;
+        return sort.ascending ? a.value - b.value : b.value - a.value;
+      });
+  }, [cluster, nodeFilter, now, sort]);
+
+  const timeHeader = (column: TimeColumn, label: string) => {
+    const active = sort.column === column;
+    const direction = sort.ascending ? 'ascending' : 'descending';
+    return (
+      <th className="p-3 whitespace-nowrap" aria-sort={active ? direction : 'none'}>
+        <button type="button" className="hover:text-ink" onClick={() =>
+          setSort({ column, ascending: active && !sort.ascending })
+        }>
+          {label} {active ? (sort.ascending ? '↑' : '↓') : '⇅'}
+        </button>
+      </th>
+    );
+  };
 
   const sev = cluster?.totals.severity || { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   const totalFindingsRaw = cluster?.totals.findings ?? 0;
@@ -145,7 +181,7 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
       return;
     }
     const next: Record<string, { nodeId: string; taskId: string }> = {};
-    for (const t of tasks) {
+    for (const { task: t } of tasks) {
       next[taskKey(t)] = { nodeId: String(t._node_id || ''), taskId: String(t.id || '') };
     }
     setSelectedTasks(next);
@@ -418,16 +454,18 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
                   <th className="p-3 whitespace-nowrap">来源节点</th>
                   <th className="p-3 whitespace-nowrap">任务 ID</th>
                   <th className="p-3 whitespace-nowrap">状态</th>
+                  {timeHeader('created', '创建时间')}
+                  {timeHeader('runtime', '运行时长')}
                   <th className="p-3">描述 / 目标</th>
                   <th className="p-3 whitespace-nowrap">Goals 进度</th>
                   <th className="p-3 whitespace-nowrap">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
-                {tasks.map((t, idx) => {
+                {tasks.map(({ task: t, created, runtime }) => {
                   const k = taskKey(t);
                   return (
-                    <tr key={idx} className="hover:bg-subtle/50 transition-colors">
+                    <tr key={k} className="hover:bg-subtle/50 transition-colors">
                       <td className="p-3">
                         <input
                           type="checkbox"
@@ -451,6 +489,8 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
                       <td className="p-3">
                         <StatusBadge status={String(t.status || 'unknown')} label={String(t.status || 'unknown')} />
                       </td>
+                      <td className="p-3 text-xs tabular-nums whitespace-nowrap" title={created}>{formatTaskCreatedAt(created)}</td>
+                      <td className="p-3 text-xs tabular-nums whitespace-nowrap">{formatTaskRuntime(runtime)}</td>
                       <td className="p-3 text-ink max-w-md truncate">{String(t.description || t.goal || '-')}</td>
                       <td className="p-3 text-xs text-ink-muted tabular-nums">
                         {String(t.goals_met ?? 0)} / {String(t.goals_total ?? 0)}
@@ -487,7 +527,7 @@ export const ClusterDataPage: React.FC<ClusterDataPageProps> = ({
                 })}
                 {tasks.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="p-10 text-center text-xs text-ink-muted">
+                    <td colSpan={9} className="p-10 text-center text-xs text-ink-muted">
                       暂无任务快照，点击「立即同步全集群数据」刷新。
                     </td>
                   </tr>

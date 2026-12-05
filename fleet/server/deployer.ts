@@ -13,6 +13,7 @@ import {
   normalizeDispatchGroups,
 } from './phase3.js';
 import { runPreflight } from './preflight.js';
+import { taskTiming } from './task-time.js';
 import { SSHConnection, shellQuote } from './ssh.js';
 import {
   composeArgs,
@@ -215,6 +216,7 @@ export class FleetOrchestrator {
   private fileBatchQueue: Promise<unknown> = Promise.resolve();
   private autoWatchRunning = false;
   private readonly pendingSnapshots = new Map<string, symbol>();
+  private readonly sessionReads = new Set<Set<string>>();
   private readonly modelWrites = new Map<string, Promise<unknown>>();
 
   constructor(
@@ -1624,6 +1626,8 @@ export class FleetOrchestrator {
     const errors: Array<{ node_id: string; node_name: string; error: string }> = [];
     let collected = 0;
 
+    const suspended = new Set<string>();
+    this.sessionReads.add(suspended);
     await runWithConcurrency(nodes, 4, async (node) => {
       try {
         const [tasks, pendingList] = await Promise.all([
@@ -1648,12 +1652,11 @@ export class FleetOrchestrator {
         await runWithConcurrency(subset, 3, async (task) => {
           const taskId = String(task.id ?? '');
           if (!taskId) return;
-          const [mainRes, intentsRes, tokRes, latestHistRes, credsRes, nodesRes] = await Promise.allSettled([
+          const [mainRes, intentsRes, tokRes, latestHistRes, nodesRes] = await Promise.allSettled([
             this.artexClient.listMainSessions(node, taskId),
             this.artexClient.listTaskIntents(node, taskId, 0, 100),
             this.artexClient.getTaskTokenStats(node, taskId),
             this.artexClient.getActivityHistory(node, taskId, 'main', 0, 120),
-            this.artexClient.listTaskCredentials(node, taskId),
             this.artexClient.listExplorationNodes(node, taskId, 1, 15),
           ]);
 
@@ -1724,10 +1727,26 @@ export class FleetOrchestrator {
             );
           }
 
-          const credentials = credsRes.status === 'fulfilled' ? credsRes.value : [];
           const milestones = nodesRes.status === 'fulfilled' ? nodesRes.value : [];
           const archivedCount = this.db.countArchivedActivities(node.id, taskId);
+          if (suspended.has(`${node.id}:${taskId}`)) return;
+          const lastMessage = [...histItems].reverse().find((item) =>
+            ['text', 'result', 'user'].includes(String(item.kind)) &&
+            (!item.worker || item.worker === 'mainagent') &&
+            Number(item.main_seg ?? 0) === Number(mainSessions.current),
+          );
+          const text = lastMessage && lastMessage.kind !== 'user' && lastMessage.role !== 'user'
+            ? String(hydrated.get(Number(lastMessage.seq)) || lastMessage.detail || lastMessage.summary || '').trim()
+            : '';
+          const busy = typeof task.in_flight === 'number'
+            ? task.in_flight > 0
+            : intentsRes.status !== 'fulfilled' || intents.some((item) =>
+              ['running', 'active', 'claimed'].includes(String(item.state || item.status || '').toLowerCase()),
+            );
           this.db.upsertSessionIndex({
+            ...taskTiming(task),
+            needs_human_decision: !busy && ['running', 'paused'].includes(String(task.status).toLowerCase()) &&
+              /[？?]$|封版|收口|是否继续/u.test(text),
             node_id: node.id,
             task_id: taskId,
             node_name: node.name,
@@ -1749,7 +1768,6 @@ export class FleetOrchestrator {
             last_worker: String(latestItem?.worker || ''),
             has_pending_intercept: pendingByTask.has(taskId),
             archived_count: archivedCount,
-            credentials,
             milestones,
             collected_at: nowIso(),
             error: '',
@@ -1763,7 +1781,7 @@ export class FleetOrchestrator {
           error: err instanceof Error ? err.message : String(err),
         });
       }
-    });
+    }).finally(() => this.sessionReads.delete(suspended));
 
     return { collected, errors, sessions: this.db.listSessionIndex() };
   }
@@ -1955,6 +1973,15 @@ export class FleetOrchestrator {
     });
 
     return results;
+  }
+
+  async suspendTask(node: NodePublic, taskId: string, action: 'pause' | 'stop') {
+    const status = await this.artexClient.suspendTask(node, taskId, action);
+    // An earlier collection may still be waiting on activity history for this task.
+    for (const suspended of this.sessionReads) suspended.add(`${node.id}:${taskId}`);
+    this.pendingSnapshots.delete(node.id);
+    this.db.recordTaskSuspension(node.id, taskId, status);
+    return { ok: true, status };
   }
 
   startBatchTaskControlJob(

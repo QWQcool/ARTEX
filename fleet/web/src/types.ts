@@ -528,6 +528,11 @@ export interface DispatchRecord {
 }
 
 export interface SessionIndexRecord {
+  task_created_at?: string;
+  task_started_at?: string;
+  task_finished_at?: string;
+  runtime_seconds?: number;
+  needs_human_decision?: boolean;
   node_id: string;
   task_id: string;
   node_name: string;

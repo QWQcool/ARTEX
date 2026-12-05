@@ -101,6 +101,8 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
   const [models, setModels] = useState<Sub2ApiDiscoveredModel[]>([]);
   const [probingModels, setProbingModels] = useState(false);
   const [modelSearch, setModelSearch] = useState('');
+  const [manualModel, setManualModel] = useState('');
+  const [defaultModel, setDefaultModel] = useState('');
   const [drafts, setDrafts] = useState<Record<string, ModelDraft>>({});
   const [syncNodeIds, setSyncNodeIds] = useState<string[]>([]);
   const [importing, setImporting] = useState(false);
@@ -111,19 +113,21 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
   const [creatingKey, setCreatingKey] = useState(false);
 
   const syncDraftsFromModels = useCallback(
-    (list: Sub2ApiDiscoveredModel[], originHint: string) => {
+    (list: Sub2ApiDiscoveredModel[], originHint: string, newApi: boolean) => {
       setModels(list);
       setDrafts((prev) => {
-        const next: Record<string, ModelDraft> = {};
+        const next: Record<string, ModelDraft> = Object.create(null);
         list.forEach((m, idx) => {
           const existing = prev[m.id];
-          next[m.id] = existing
+          const format = newApi ? 'openai' : m.suggested_format;
+          next[m.id] = existing && normalizeOriginFrontend(existing.base_url) === normalizeOriginFrontend(originHint)
+            && (!newApi || existing.format === 'openai')
             ? existing
             : {
-                selected: idx < 5,
-                name: m.suggested_name,
-                format: m.suggested_format,
-                base_url: m.suggested_base_url || computeBaseUrl(originHint, m.suggested_format),
+                selected: false,
+                name: newApi ? `new-api/${m.id}` : m.suggested_name,
+                format,
+                base_url: computeBaseUrl(originHint, format),
                 priority: 10 + idx,
                 context_window_k: 200,
               };
@@ -140,7 +144,6 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
       const res = await apiFetch<{
         config: Sub2ApiConfigPublic;
         overview: Sub2ApiOverview | null;
-        auto_imported_template?: LLMTemplatePublic | null;
       }>('/api/sub2api/overview');
       setConfig(res.config);
       setGatewayTypeInput(res.config.gateway_type || 'auto');
@@ -148,14 +151,6 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
       setBaseUrlInput(res.config.base_url);
       setEmailInput(res.config.email);
       setOverview(res.overview);
-      if (res.auto_imported_template) {
-        await onImported();
-        notify(
-          'success',
-          `已自动从网关导入默认模型「${res.auto_imported_template.name} (${res.auto_imported_template.model})」`,
-        );
-      }
-
       if (res.overview) {
         if (res.overview.connected) {
           setConfigOpen(false);
@@ -170,7 +165,8 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
             keys[0];
           return usable?.id || '';
         });
-        syncDraftsFromModels(res.overview.models || [], res.overview.base_url || res.config.base_url);
+        syncDraftsFromModels(res.overview.models || [], res.overview.base_url || res.config.base_url,
+          res.config.gateway_type === 'new-api' || res.overview.gateway_type === 'new-api');
       } else {
         setConfigOpen(true);
       }
@@ -179,7 +175,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [notify, onImported, syncDraftsFromModels]);
+  }, [notify, syncDraftsFromModels]);
 
   useEffect(() => {
     void loadOverview();
@@ -226,8 +222,8 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
       setAdminKeyInput('');
       setPasswordInput('');
       setClientKeyInput('');
+      await onImported();
       if (res.auto_imported_template) {
-        await onImported();
         notify(
           'success',
           `配置已保存，并已自动导入默认模型「${res.auto_imported_template.name} (${res.auto_imported_template.model})」`,
@@ -266,7 +262,8 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
         body: JSON.stringify(payload),
       });
       setOverview(res.overview);
-      syncDraftsFromModels(res.overview.models || [], res.overview.base_url);
+      syncDraftsFromModels(res.overview.models || [], res.overview.base_url,
+        gatewayTypeInput === 'new-api' || res.overview.gateway_type === 'new-api');
       if (res.ok) {
         const gwName = res.overview.system_name || (res.overview.gateway_type === 'new-api' ? 'New API' : 'Sub2API');
         if (res.auto_imported_template) {
@@ -305,7 +302,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
           group_name: keyObj?.group_name || undefined,
         }),
       });
-      syncDraftsFromModels(res.models || [], overview?.base_url || baseUrlInput.trim());
+      syncDraftsFromModels(res.models || [], overview?.base_url || baseUrlInput.trim(), isNewApiMode);
       notify('success', `已从 /v1/models 获取 ${(res.models || []).length} 个可用模型`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
@@ -343,6 +340,30 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
     () => models.filter((m) => drafts[m.id]?.selected),
     [models, drafts],
   );
+  const activeDefault = selectedModels.some(model => model.id === defaultModel)
+    ? defaultModel : selectedModels[0]?.id || '';
+
+  const addPreset = () => {
+    const id = manualModel.trim();
+    if (!id) return;
+    const base = computeBaseUrl(overview?.base_url || baseUrlInput, 'openai');
+    const name = isNewApiMode ? `new-api/${id}` : `sub2api/${id}`;
+    if (!models.some(model => model.id === id)) {
+      setModels(prev => [...prev, {
+        id, owned_by: '', suggested_format: 'openai', suggested_base_url: base, suggested_name: name,
+      }]);
+    }
+    setDrafts(prev => ({
+      ...prev,
+      [id]: {
+        name, format: 'openai', base_url: base, priority: 10, context_window_k: 200,
+        ...(Object.hasOwn(prev, id) ? prev[id] : {}),
+        selected: true,
+      },
+    }));
+    setManualModel('');
+    setModelSearch('');
+  };
 
   const filteredModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
@@ -372,7 +393,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
 
     setImporting(true);
     try {
-      const items = selectedModels.map((m, idx) => {
+      const items = selectedModels.map((m) => {
         const d = drafts[m.id];
         return {
           model: m.id,
@@ -385,7 +406,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
           api_key: manualApiKey.trim() || undefined,
           priority: d.priority,
           context_window_k: d.context_window_k,
-          is_default: idx === 0,
+          is_default: m.id === activeDefault,
         };
       });
       const res = await apiFetch<{
@@ -598,7 +619,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
                     checked={autoImportDefault}
                     onChange={(e) => setAutoImportDefault(e.target.checked)}
                   />
-                  <span>首次连通后自动将首个可用模型导入为默认 LLM 模板（模型模板库为空时生效）</span>
+                  <span>当前网关没有模板时，自动导入首个可用对话模型作为默认模型</span>
                 </label>
                 <div className="text-ink-muted">
                   导入至 ARTEX 时自动匹配端点规则：<code className="font-mono text-ink">anthropic</code> 不带{' '}
@@ -788,6 +809,27 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
                 </div>
               </div>
 
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  aria-label="手动添加预设模型 ID"
+                  value={manualModel}
+                  onChange={e => setManualModel(e.target.value)}
+                  placeholder="手动填写预设模型 ID"
+                  className={`${INPUT_CLS} max-w-xs`}
+                />
+                <button type="button" disabled={!manualModel.trim()} onClick={addPreset} className={`px-3 py-2 ${BTN_SECONDARY}`}>
+                  添加并勾选
+                </button>
+                <label className="flex items-center gap-2 ml-auto">
+                  默认激活模型
+                  <select value={activeDefault} disabled={!selectedModels.length}
+                    onChange={e => setDefaultModel(e.target.value)} className={`${SELECT_CLS} max-w-xs`}>
+                    {!selectedModels.length && <option value="">先勾选模型</option>}
+                    {selectedModels.map(model => <option key={model.id} value={model.id}>{model.id}</option>)}
+                  </select>
+                </label>
+              </div>
+
               <div className="border border-line rounded-xl overflow-hidden">
                 <div className="overflow-x-auto max-h-96 overflow-y-auto">
                   <table className="w-full text-left border-collapse text-xs">
@@ -858,6 +900,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
                             <td className="p-2.5 w-40">
                               <select
                                 value={d.format}
+                                disabled={isNewApiMode}
                                 onChange={(e) => {
                                   const nextFmt = e.target.value as ModelDraft['format'];
                                   const nextBase = computeBaseUrl(overview.base_url || baseUrlInput, nextFmt);
@@ -876,6 +919,7 @@ export const Sub2ApiPanel: React.FC<Sub2ApiPanelProps> = ({
                             <td className="p-2.5 min-w-[240px]">
                               <input
                                 value={d.base_url}
+                                readOnly={isNewApiMode}
                                 onChange={(e) =>
                                   setDrafts((prev) => ({
                                     ...prev,

@@ -402,6 +402,11 @@ export interface SessionIndexRecord {
   archived_count: number;
   credentials?: Array<Record<string, unknown>>;
   milestones?: Array<Record<string, unknown>>;
+  task_created_at?: string;
+  task_started_at?: string;
+  task_finished_at?: string;
+  runtime_seconds?: number;
+  needs_human_decision?: boolean;
   collected_at: string;
   error: string;
 }
@@ -426,12 +431,14 @@ export interface AggregatedCredentialItem {
   id: string;
   source: 'task_credentials' | 'session_extract';
   kind: string;
+  provider_group?: string;
   label: string;
   domain: string;
   username: string;
   secret: string;
   note: string;
-  sources: Array<{ node_id: string; node_name: string; task_id: string; seq?: number }>;
+  is_harvested?: boolean;
+  sources: Array<{ node_id: string; node_name: string; task_id: string; task_name?: string; seq?: number }>;
 }
 
 export interface ArchivedActivityRecord {
@@ -1025,6 +1032,17 @@ export interface ReconConfigPublic {
   default_exclude_ddns: boolean;
   default_exclude_cn_entities: boolean;
   default_dedup_pool: boolean;
+  auto_forge_enabled: boolean;
+  stack_capacity: number;
+  llm_model: string;
+  default_prompt_id: string;
+  default_asset_template_id: string;
+  target_domains_per_bullet: number;
+  top_n: number;
+  max_candidates: number;
+  shodan_pages: number;
+  probe_concurrency: number;
+  use_llm_scoring: boolean;
 }
 
 export interface ReconConfigSecrets {
@@ -1035,6 +1053,17 @@ export interface ReconConfigSecrets {
   default_exclude_ddns: boolean;
   default_exclude_cn_entities: boolean;
   default_dedup_pool: boolean;
+  auto_forge_enabled: boolean;
+  stack_capacity: number;
+  llm_model: string;
+  default_prompt_id: string;
+  default_asset_template_id: string;
+  target_domains_per_bullet: number;
+  top_n: number;
+  max_candidates: number;
+  shodan_pages: number;
+  probe_concurrency: number;
+  use_llm_scoring: boolean;
 }
 
 export interface ReconConfigPatch {
@@ -1045,6 +1074,85 @@ export interface ReconConfigPatch {
   default_exclude_ddns?: boolean;
   default_exclude_cn_entities?: boolean;
   default_dedup_pool?: boolean;
+  auto_forge_enabled?: boolean;
+  stack_capacity?: number;
+  llm_model?: string;
+  default_prompt_id?: string;
+  default_asset_template_id?: string;
+  target_domains_per_bullet?: number;
+  top_n?: number;
+  max_candidates?: number;
+  shodan_pages?: number;
+  probe_concurrency?: number;
+  use_llm_scoring?: boolean;
+}
+
+export type AmmoStackStatus = 'ready' | 'dispatched' | 'discarded';
+
+export interface AmmoStackItem {
+  id: string;
+  file_name: string;
+  attachment_id: string;
+  run_id: string;
+  prompt_id: string;
+  prompt_name: string;
+  template_name: string;
+  domain_count: number;
+  instance_count: number;
+  top_preview: string[];
+  status: AmmoStackStatus;
+  stack_order: number;
+  dispatched_task_name: string;
+  dispatched_node_name: string;
+  created_at: string;
+  dispatched_at: string;
+}
+
+export interface ReconPromptRecord {
+  id: string;
+  name: string;
+  description: string;
+  prompt_text: string;
+  target_techs: string;
+  queries: ReconQueryItem[];
+  is_default: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReconPromptInput {
+  name: string;
+  description?: string;
+  prompt_text: string;
+  target_techs?: string;
+  queries?: ReconQueryItem[];
+  is_default?: boolean;
+}
+
+export interface ReconAssetTemplateSheetSpec {
+  name: string;
+  headers: string[];
+  sample_row_count?: number;
+}
+
+export interface ReconAssetTemplateRecord {
+  id: string;
+  name: string;
+  source_file_name: string;
+  sheets: ReconAssetTemplateSheetSpec[];
+  default_target_domains: number;
+  default_top_n: number;
+  default_max_candidates: number;
+  is_default: boolean;
+  created_at: string;
+}
+
+export interface AutoFeederConfig {
+  enabled: boolean;
+  template_id: string;
+  interval_sec: number;
+  last_run_at: string;
+  last_note: string;
 }
 
 export interface ReconRunRequest {
@@ -1064,6 +1172,15 @@ export interface ReconRunRequest {
   dedup_with_pool?: boolean;
   max_candidates?: number;
   shodan_pages?: number;
+  prompt_id?: string;
+  prompt_text?: string;
+  asset_template_id?: string;
+  llm_model?: string;
+  use_llm_scoring?: boolean;
+  target_domains_per_bullet?: number;
+  top_n?: number;
+  probe_concurrency?: number;
+  push_to_stack?: boolean;
 }
 
 export interface ReconFunnelStats {

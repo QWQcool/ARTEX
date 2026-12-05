@@ -16,12 +16,9 @@ export class AutoSyncScheduler {
   private readonly db: FleetDB;
   private readonly orchestrator: FleetOrchestrator;
   private timer: NodeJS.Timeout | null = null;
-  private fileWatchTimer: NodeJS.Timeout | null = null;
   private running = false;
-  private fileWatchRunning = false;
   private lastRunAt = '';
   private lastError = '';
-  private lastFileWatchAt = '';
   private readonly seenInterceptKeys = new Set<string>();
 
   constructor(db: FleetDB, orchestrator: FleetOrchestrator) {
@@ -31,22 +28,12 @@ export class AutoSyncScheduler {
 
   start(): void {
     this.reconfigure();
-    if (!this.fileWatchTimer) {
-      this.fileWatchTimer = setInterval(() => {
-        void this.tickFileWatch();
-      }, 20_000);
-      this.fileWatchTimer.unref();
-    }
   }
 
   stop(): void {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
-    }
-    if (this.fileWatchTimer) {
-      clearInterval(this.fileWatchTimer);
-      this.fileWatchTimer = null;
     }
   }
 
@@ -67,9 +54,6 @@ export class AutoSyncScheduler {
 
   getStatus(): AutoSyncStatus {
     const settings = this.db.getFleetSettings();
-    const activeWatch = this.db
-      .listFileDispatchBatches({ status: 'active' })
-      .filter((b) => b.auto_watch && b.counts.pending > 0).length;
     return {
       enabled: settings.auto_sync_enabled,
       interval_sec: settings.auto_sync_interval_sec,
@@ -77,30 +61,9 @@ export class AutoSyncScheduler {
       running: this.running,
       last_run_at: this.lastRunAt,
       last_error: this.lastError,
-      auto_watch_batches: activeWatch,
-      last_file_watch_at: this.lastFileWatchAt,
+      auto_watch_batches: 0,
+      last_file_watch_at: '',
     };
-  }
-
-  async tickFileWatch(): Promise<number> {
-    if (this.fileWatchRunning) return 0;
-    this.fileWatchRunning = true;
-    try {
-      const dispatched = await this.orchestrator.tickAutoWatchFileBatches();
-      this.lastFileWatchAt = new Date().toISOString();
-      if (dispatched > 0) {
-        this.db.addLog({
-          level: 'info',
-          category: 'file_watch',
-          title: `后台自动补发下发 ${dispatched} 个附件任务`,
-        });
-      }
-      return dispatched;
-    } catch {
-      return 0;
-    } finally {
-      this.fileWatchRunning = false;
-    }
   }
 
   async tick(): Promise<void> {

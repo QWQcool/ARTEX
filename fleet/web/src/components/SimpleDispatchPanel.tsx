@@ -7,7 +7,7 @@ import {
   ChevronRight,
   Clock,
   Cpu,
-  Crosshair,
+  Archive,
   Download,
   FileSpreadsheet,
   KeyRound,
@@ -65,8 +65,6 @@ interface SimpleDispatchPanelProps {
   loadingCategories?: boolean;
   preselectedTemplateId?: string | null;
   onClearPreselectedTemplate?: () => void;
-  preloadedAttachments?: TemplateAttachmentRecord[];
-  onClearPreloadedAttachments?: () => void;
   onNavigate?: (tab: NavTab) => void;
   onOpenSession: (nodeId: string, taskId?: string) => void;
   onRefresh: () => Promise<void>;
@@ -132,8 +130,6 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
   loadingCategories = false,
   preselectedTemplateId,
   onClearPreselectedTemplate,
-  preloadedAttachments,
-  onClearPreloadedAttachments,
   onNavigate,
   onOpenSession,
   onRefresh,
@@ -159,7 +155,6 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
 
   // Ammo-depot queue controls (sane defaults on, advanced controls collapsed)
   const [dedupTargets, setDedupTargets] = useState(true);
-  const [autoWatch, setAutoWatch] = useState(true);
   const [pausedAsIdle, setPausedAsIdle] = useState(false);
   const [parseScopeFromFile, setParseScopeFromFile] = useState(true);
   const [extractCredsFromFile, setExtractCredsFromFile] = useState(true);
@@ -315,27 +310,6 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
     },
     [],
   );
-
-  useEffect(() => {
-    if (!preloadedAttachments || preloadedAttachments.length === 0) return;
-    const atts = [...preloadedAttachments];
-    onClearPreloadedAttachments?.();
-    void (async () => {
-      const inspectMap = await inspectUploaded(
-        atts.map((a) => a.id),
-        draft.scope_mode,
-        dedupTargets,
-      );
-      setStagedFiles((prev) => {
-        const existingIds = new Set(prev.map((s) => s.attachment.id));
-        const additions = atts
-          .filter((a) => !existingIds.has(a.id))
-          .map((att) => ({ attachment: att, inspect: inspectMap[att.id] }));
-        return [...prev, ...additions];
-      });
-      notify('success', `已从造弹工坊装填 ${atts.length} 份 .xlsx 子弹到弹药库`);
-    })();
-  }, [preloadedAttachments, onClearPreloadedAttachments, inspectUploaded, draft.scope_mode, dedupTargets, notify]);
 
   const handleUploadFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -504,7 +478,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
             template_name: selectedTemplateName || undefined,
             attachment_ids: stagedFiles.map((s) => s.attachment.id),
             paused_as_idle: pausedAsIdle,
-            auto_watch: autoWatch,
+            auto_watch: false,
             dedup_targets: dedupTargets,
             max_pending_queue: queueCap,
             dispatch_immediately: true,
@@ -865,10 +839,10 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
                   type="button"
                   onClick={() => onNavigate('recon')}
                   className={`px-3 py-2 inline-flex items-center gap-1.5 text-xs ${BTN_SECONDARY}`}
-                  title="打开造弹工坊：从 Shodan 生成 6-Sheet .xlsx 或把大表拆成多份小子弹"
+                  title="查看历史记录和工作表结构"
                 >
-                  <Crosshair className="w-3.5 h-3.5 text-brand-fg" />
-                  造弹 / 拆大表
+                  <Archive className="w-3.5 h-3.5 text-brand-fg" />
+                  资产档案
                 </button>
               )}
               <button
@@ -1164,7 +1138,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
               </div>
             )}
 
-            <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-2.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5">
               <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
                 <input
                   type="checkbox"
@@ -1175,18 +1149,6 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
                 <span>
                   <span className="font-medium text-ink block">跨批次目标去重</span>
                   <span className="text-[11px] text-ink-muted">跳过已跑过目标</span>
-                </span>
-              </label>
-              <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="mt-0.5 shrink-0"
-                  checked={autoWatch}
-                  onChange={(e) => setAutoWatch(e.target.checked)}
-                />
-                <span>
-                  <span className="font-medium text-ink block">空闲自动补发</span>
-                  <span className="text-[11px] text-ink-muted">每 20s 巡检空闲机</span>
                 </span>
               </label>
               <label className="flex items-start gap-2 rounded-lg border border-line bg-surface p-2.5 cursor-pointer">
@@ -1294,9 +1256,9 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
           <div className="text-xs text-ink-muted">
             {stagedFiles.length > 0
               ? idleNodes.length === 0
-                ? `已装填 ${stagedFiles.length} 份子弹 · 当前暂无空闲节点，点击后将先存入待发弹夹`
+                ? `已装填 ${stagedFiles.length} 份子弹 · 当前暂无空闲节点，提交后需手动续发`
                 : `已装填 ${stagedFiles.length} 份子弹 · 将立即向 ${Math.min(stagedFiles.length, idleNodes.length)} 台空闲 ARTEX 开火${
-                    stagedFiles.length > idleNodes.length ? '，其余自动进入待发弹夹' : ''
+                    stagedFiles.length > idleNodes.length ? '，其余文件需手动续发' : ''
                   }`
               : !effectiveDirectTarget
                 ? '请先拖入 .xlsx / .csv 目标表格，或在上方输入框填入单个目标'
@@ -1487,7 +1449,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
                           b.status === 'completed'
                             ? 'success'
                             : b.status === 'active'
-                              ? 'running'
+                              ? 'pending'
                               : b.status === 'cancelled'
                                 ? 'stopped'
                                 : 'partial'
@@ -1496,7 +1458,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
                           b.status === 'completed'
                             ? '已完成'
                             : b.status === 'active'
-                              ? '监听补发中'
+                              ? '待手动续发'
                               : b.status === 'cancelled'
                                 ? '已取消'
                                 : '已暂停'

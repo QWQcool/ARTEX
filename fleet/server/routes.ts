@@ -39,7 +39,6 @@ import {
   type NodeProxyManager,
 } from './node-proxy.js';
 import { runPreflight } from './preflight.js';
-import { ReconForgeManager, testShodanConnection } from './recon-forge.js';
 import { SSHConnection, shellQuote } from './ssh.js';
 import type { AutoSyncScheduler } from './scheduler.js';
 import {
@@ -68,7 +67,7 @@ import type {
   LLMTemplateInput,
   NodeInput,
   ReconConfigPatch,
-  ReconRunRequest,
+  ReconPresetId,
   RemoteNodeTaskTemplate,
   ScopeKindMode,
   SplitXlsxPartItem,
@@ -89,6 +88,14 @@ import {
   inspectXlsxSheets,
   type CanonicalAssetTarget,
 } from './xlsx-scope.js';
+
+function localDiagnosticOrigin(raw: string): string | undefined {
+  if (!URL.canParse(raw)) return;
+  const url = new URL(raw);
+  if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname)) return;
+  if (url.username || url.password || url.pathname !== '/' || url.search || url.hash) return;
+  return url.origin;
+}
 
 export function buildNodeLogsCommand(deployDir: string, cArgs: string, tail: number, service = ''): string {
   const safeTail = Math.max(10, Math.min(1000, Math.floor(Number(tail) || 150)));
@@ -192,12 +199,10 @@ export interface RouterDeps {
   artexClient: ArtexClient;
   orchestrator: FleetOrchestrator;
   scheduler?: AutoSyncScheduler;
-  reconForge?: ReconForgeManager;
 }
 
 export function createApiApp(deps: RouterDeps): express.Express {
   const { config, db, masterKey, tunnels, nodeProxies, artexClient, orchestrator, scheduler } = deps;
-  const reconForge = deps.reconForge ?? new ReconForgeManager(db, config);
   const app = express();
 
   const panelSecret = crypto
@@ -911,7 +916,22 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   // ── LLM Templates ─────────────────────────────────────────────────────────
   app.get('/api/llm-templates', (_req, res) => {
-    res.json({ templates: db.listLLMTemplates() });
+    res.json(db.gatewayTemplateCatalog());
+  });
+
+  app.post('/api/llm-templates/cleanup-non-gateway', (req, res) => {
+    const { gateway, ids } = req.body || {};
+    if (typeof gateway !== 'string' || !Array.isArray(ids) || !ids.every(id => typeof id === 'string')) {
+      res.status(400).json({ error: '请先核对网关地址和待删除模板列表' });
+      return;
+    }
+    try {
+      const deleted_count = db.cleanupNonGatewayTemplates(gateway, ids);
+      db.addLog({ level: 'info', category: 'sub2api', title: `清理非 New API 旧模板 ${deleted_count} 项`, detail: '' });
+      res.json({ deleted_count });
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   app.post('/api/llm-templates', (req, res) => {
@@ -919,6 +939,11 @@ export function createApiApp(deps: RouterDeps): express.Express {
       const body = req.body as Partial<LLMTemplateInput>;
       if (!body.name?.trim() || !body.model?.trim() || !body.format) {
         res.status(400).json({ error: '名称、Format 和 Model 不能为空' });
+        return;
+      }
+      const gateway = db.configuredTemplateGateway();
+      if (gateway && normalizeSub2ApiOrigin(body.base_url || '') !== gateway) {
+        res.status(400).json({ error: '请使用已配置的 New API 网关地址' });
         return;
       }
       const created = db.createLLMTemplate({
@@ -942,6 +967,11 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   app.put('/api/llm-templates/:id', (req, res) => {
     try {
+      const gateway = db.configuredTemplateGateway();
+      if (gateway && req.body.base_url !== undefined && normalizeSub2ApiOrigin(req.body.base_url) !== gateway) {
+        res.status(400).json({ error: '请使用已配置的 New API 网关地址' });
+        return;
+      }
       const updated = db.updateLLMTemplate(req.params.id, req.body as Partial<LLMTemplateInput>);
       if (!updated) {
         res.status(404).json({ error: '模板不存在' });
@@ -991,18 +1021,21 @@ export function createApiApp(deps: RouterDeps): express.Express {
     overview: Sub2ApiOverview,
     rawKeysById: Map<string, string>,
   ) => {
-    if (!overview.connected) return null;
-    if (db.listLLMTemplates().length > 0) return null;
+    if (!overview.connected || !secrets.enabled) return null;
+    const catalog = db.gatewayTemplateCatalog();
+    if (catalog.templates.length > 0 || (catalog.gateway && catalog.gateway !== secrets.base_url)) return null;
     const modelObj = pickPreferredModel(overview.models || []);
     const apiKey = resolveGatewayAutoKey(secrets, overview, rawKeysById);
     if (!modelObj || !apiKey) return null;
 
     const base = overview.base_url || secrets.base_url;
     const derived = deriveArtexTemplateFromSub2Api(base, modelObj.id, {
-      format: modelObj.suggested_format,
+      format: overview.gateway_type === 'new-api' ? 'openai' : modelObj.suggested_format,
     });
-    const out = db.upsertLLMTemplateByName({
-      name: derived.name,
+    const name = overview.gateway_type === 'new-api' ? `new-api/${modelObj.id}` : derived.name;
+    if (catalog.legacy.some(template => template.name === name)) return null;
+    const template = db.createLLMTemplate({
+      name,
       format: derived.format,
       base_url: derived.base_url,
       proxy: '',
@@ -1017,10 +1050,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
     db.addLog({
       level: 'info',
       category: 'sub2api',
-      title: `自动从 ${overview.system_name || overview.gateway_type || '中转网关'} 导入默认模型「${out.template.name}」`,
-      detail: `model=${out.template.model} format=${out.template.format} base_url=${out.template.base_url}`,
+      title: `自动从 ${overview.system_name || overview.gateway_type || '中转网关'} 导入默认模型「${template.name}」`,
+      detail: `model=${template.model} format=${template.format} base_url=${template.base_url}`,
     });
-    return out.template;
+    return template;
   };
 
   // ── Wei-Shaw/sub2api Gateway Integration ──────────────────────────────────
@@ -1055,7 +1088,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       let autoImportedTemplate = null;
       const autoImportFlag = body.auto_import_default_llm !== false;
       const savedSecrets = db.getSub2ApiSecrets();
-      if (autoImportFlag && savedSecrets.base_url && db.listLLMTemplates().length === 0) {
+      if (autoImportFlag && savedSecrets.enabled && savedSecrets.base_url && db.gatewayTemplateCatalog().templates.length === 0) {
         try {
           const { overview, rawKeysById } = await fetchSub2ApiOverviewInternal(savedSecrets);
           cacheSub2ApiKeys(rawKeysById);
@@ -1134,8 +1167,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       }
       const { overview, rawKeysById } = await fetchSub2ApiOverviewInternal(secrets);
       cacheSub2ApiKeys(rawKeysById);
-      const autoImportedTemplate = autoImportDefaultLlmFromGateway(secrets, overview, rawKeysById);
-      res.json({ config: configPub, overview, auto_imported_template: autoImportedTemplate });
+      res.json({ config: configPub, overview, auto_imported_template: null });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -1229,21 +1261,23 @@ export function createApiApp(deps: RouterDeps): express.Express {
         return;
       }
 
-      const imported = [];
-      let createdCount = 0;
-      let updatedCount = 0;
+      const inputs: LLMTemplateInput[] = [];
+      const names = new Set<string>();
+      const defaultItem = items.find(it => it.is_default) || items[0];
+      const newApi = secrets.gateway_type === 'new-api';
 
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
         const model = String(it.model || '').trim();
-        if (!model) continue;
+        if (!model) throw new Error('模型 ID 不能为空');
 
         const apiKey = await resolveSub2ApiKey(it.api_key_id, it.api_key);
+        if (!apiKey) throw new Error('请为所选模型配置可用的 Client API Key');
         const derived = secrets.base_url
           ? deriveArtexTemplateFromSub2Api(secrets.base_url, model, {
               platform: it.platform,
               groupName: it.group_name,
-              format: it.format,
+              format: newApi ? 'openai' : it.format,
             })
           : {
               format: it.format || 'openai',
@@ -1252,32 +1286,43 @@ export function createApiApp(deps: RouterDeps): express.Express {
               context_window_k: 200,
             };
 
-        const format = it.format || derived.format;
+        const format = newApi ? 'openai' : it.format || derived.format;
         const baseUrl = it.base_url?.trim() || derived.base_url;
-        const name = it.name?.trim() || derived.name;
+        if (secrets.base_url && normalizeSub2ApiOrigin(baseUrl) !== normalizeSub2ApiOrigin(secrets.base_url)) {
+          throw new Error('模型地址与已保存网关不匹配，请重新同步');
+        }
+        const name = it.name?.trim() || (newApi ? `new-api/${model}` : derived.name);
+        if (names.has(name)) throw new Error('所选模板名称重复，请修改后重试');
+        names.add(name);
 
-        const out = db.upsertLLMTemplateByName({
+        inputs.push({
           name,
           format,
-          base_url: baseUrl,
+          base_url: newApi ? derived.base_url : baseUrl,
           proxy: '',
           model,
           api_key: apiKey,
-          is_default: it.is_default ?? i === 0,
+          is_default: it === defaultItem,
           priority: it.priority ?? 10 + i,
           streaming: it.streaming ?? true,
           context_window_k: it.context_window_k ?? derived.context_window_k,
           max_tokens: it.max_tokens ?? 0,
         });
-        imported.push(out.template);
-        if (out.action === 'created') createdCount++;
-        else updatedCount++;
       }
 
-      if (imported.length === 0) {
-        res.status(400).json({ error: '没有可导入的有效模型条目' });
-        return;
-      }
+      const results = db.withWriteTransaction(() => {
+        const current = db.getSub2ApiSecrets();
+        if (current.base_url !== secrets.base_url || current.gateway_type !== secrets.gateway_type) {
+          throw new Error('网关已变更，请重新同步');
+        }
+        if (db.gatewayTemplateCatalog().legacy.some(template => names.has(template.name))) {
+          throw new Error('已有其他网关的同名模板，请修改模板名或先清理旧模板');
+        }
+        return inputs.map(input => db.upsertLLMTemplateByName(input));
+      });
+      const imported = results.map(result => result.template);
+      const createdCount = results.filter(result => result.action === 'created').length;
+      const updatedCount = imported.length - createdCount;
 
       let job = null;
       const syncNodeIds = Array.isArray(body.sync_node_ids)
@@ -1806,7 +1851,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
         level: 'info',
         category: 'dispatch',
         title: `创建 1:1 附件分发批次「${batch.label}」(${batch.items.length} 个文件)`,
-        detail: `auto_watch=${batch.auto_watch ? '开' : '关'} · paused_as_idle=${batch.paused_as_idle ? '开' : '关'}${
+        detail: `后台续发已停用 · paused_as_idle=${batch.paused_as_idle ? '开' : '关'}${
           dedupTargets ? ` · dedup=开(新:${dedupSummary.new_targets}/跳过:${dedupSummary.skipped_targets})` : ''
         }`,
       });
@@ -1979,9 +2024,6 @@ export function createApiApp(deps: RouterDeps): express.Express {
       if (!updated) {
         res.status(404).json({ error: '文件分发批次不存在' });
         return;
-      }
-      if (body.auto_watch === true && updated.status === 'active' && updated.counts.pending > 0) {
-        void scheduler?.tickFileWatch();
       }
       res.json({ batch: updated });
     } catch (err) {
@@ -2722,10 +2764,29 @@ export function createApiApp(deps: RouterDeps): express.Express {
   app.get('/api/sessions/index', (req, res) => {
     const nodeId = typeof req.query.node_id === 'string' ? req.query.node_id : undefined;
     const taskId = typeof req.query.task_id === 'string' ? req.query.task_id : undefined;
-    res.json({ sessions: db.listSessionIndex({ nodeId, taskId }) });
+    const sessions = db.listSessionIndex({ nodeId, taskId });
+    res.json({ sessions: sessions.map(({ credentials, milestones, ...summary }) => ({
+      ...summary,
+      ...(req.query.summary === '1' ? {} : { milestones, credentials: nodeId && taskId ? credentials : [] }),
+    })) });
   });
 
-  app.get('/api/sessions/highlights', (req, res) => {
+  // Keep the existing single-task view scoped to an indexed record. A cluster
+  // refresh never fetches or persists new credential lists.
+  const taskCredentials = async (nodeId?: string, taskId?: string) => {
+    if (!nodeId || !taskId) return [];
+    const sessions = db.listSessionIndex({ nodeId, taskId });
+    if (sessions.length !== 1) return [];
+    const session = sessions[0];
+    const node = db.getNode(nodeId);
+    if (node) {
+      session.credentials = await artexClient.listTaskCredentials(node, taskId).catch(() => session.credentials);
+    }
+    const activities = db.listRecentActivitiesForIntel({ nodeId, taskId, limit: 500 });
+    return extractCredentialsAndKeys(sessions, activities);
+  };
+
+  app.get('/api/sessions/highlights', async (req, res, next) => {
     const nodeId = typeof req.query.node_id === 'string' && req.query.node_id ? req.query.node_id : undefined;
     const taskId = typeof req.query.task_id === 'string' && req.query.task_id.trim() ? req.query.task_id.trim() : undefined;
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
@@ -2734,7 +2795,13 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const activities = db.listRecentActivitiesForIntel({ nodeId, taskId, limit: 500 });
 
     let highlights = extractImportantHighlights(activities, sessionMetaMap);
-    let credentials = extractCredentialsAndKeys(sessions, activities);
+    let credentials;
+    try {
+      credentials = await taskCredentials(nodeId, taskId);
+    } catch (err) {
+      next(err);
+      return;
+    }
 
     const milestones: Array<Record<string, unknown>> = [];
     for (const s of sessions) {
@@ -2780,16 +2847,24 @@ export function createApiApp(deps: RouterDeps): express.Express {
     });
   });
 
-  app.get('/api/sessions/credentials/export', (req, res) => {
+  app.get('/api/sessions/credentials/export', async (req, res, next) => {
     const nodeId = typeof req.query.node_id === 'string' && req.query.node_id ? req.query.node_id : undefined;
     const taskId = typeof req.query.task_id === 'string' && req.query.task_id.trim() ? req.query.task_id.trim() : undefined;
+    if (!nodeId || !taskId) {
+      res.status(403).json({ error: '跨任务凭据导出已停用' });
+      return;
+    }
     const rawFormat = String(req.query.format || 'csv').toLowerCase();
     const format: 'csv' | 'md' | 'json' =
       rawFormat === 'json' ? 'json' : rawFormat === 'md' || rawFormat === 'markdown' ? 'md' : 'csv';
 
-    const sessions = db.listSessionIndex({ nodeId, taskId });
-    const activities = db.listRecentActivitiesForIntel({ nodeId, taskId, limit: 500 });
-    const credentials = extractCredentialsAndKeys(sessions, activities);
+    let credentials;
+    try {
+      credentials = await taskCredentials(nodeId, taskId);
+    } catch (err) {
+      next(err);
+      return;
+    }
     const output = renderCredentialsExport(credentials, format);
     const suffix = taskId ? `-task-${sanitizeReportFilePart(taskId)}` : '';
 
@@ -2807,7 +2882,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
     try {
       const nodeIds = Array.isArray(req.body?.node_ids) ? (req.body.node_ids as string[]) : undefined;
       const out = await orchestrator.collectSessionIndex(nodeIds);
-      res.json(out);
+      res.json({ ...out, sessions: out.sessions.map(({ credentials, ...session }) => session) });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -2877,6 +2952,25 @@ export function createApiApp(deps: RouterDeps): express.Express {
       res.json({ results });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/nodes/:id/tasks/:taskId/action', async (req, res) => {
+    const node = db.getNode(req.params.id);
+    if (!node) {
+      res.status(404).json({ error: '节点不存在' });
+      return;
+    }
+    const { taskId } = req.params;
+    const action = req.body?.action;
+    if (!/^[A-Za-z0-9_-]+$/.test(taskId) || (action !== 'pause' && action !== 'stop')) {
+      res.status(400).json({ error: '请提供有效任务 ID 和 pause 或 stop 操作' });
+      return;
+    }
+    try {
+      res.json(await orchestrator.suspendTask(node, taskId, action));
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 
@@ -4000,9 +4094,24 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
   });
 
-  // ── Recon & Ammo Forge (Shodan 6-Sheet Generator & Smart Multi-Sheet Splitter) ──
+  // Historical records and local workbook tools. No live runner is loaded by the server.
+  const isolated = (_req: Request, res: Response) => {
+    res.status(403).json({ error: '此功能已隔离', code: 'feature_isolated' });
+  };
+  app.use([
+    '/api/recon/stack', '/api/recon/prompts', '/api/dispatch/fire-stack',
+    '/api/dispatch/auto-feeder', '/api/sessions/credentials/harvest',
+  ], isolated);
+  app.post('/api/recon/runs', isolated);
+
   app.get('/api/recon/presets', (_req, res) => {
-    res.json({ presets: reconForge.getPresets() });
+    const labels: Record<ReconPresetId, string> = {
+      n8n: 'n8n', dify: 'Dify', openwebui: 'Open WebUI', grafana: 'Grafana', custom: '自定义',
+    };
+    res.json({ presets: Object.entries(labels).map(([id, label]) => ({
+      id, label, description: '历史记录', queries: [], subdomain_prefixes: [],
+      probe_ports: [], probe_path: '', match_keywords: [], default_exclude_tlds: [],
+    })) });
   });
 
   app.get('/api/recon/config', (_req, res) => {
@@ -4012,6 +4121,23 @@ export function createApiApp(deps: RouterDeps): express.Express {
   app.put('/api/recon/config', (req, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
+      if (body.auto_forge_enabled || body.use_llm_scoring || body.proxy_url) {
+        isolated(req, res);
+        return;
+      }
+      if (typeof body.shodan_base_url === 'string') {
+        const origin = localDiagnosticOrigin(body.shodan_base_url);
+        if (!origin) {
+          isolated(req, res);
+          return;
+        }
+        const previous = db.getReconConfig();
+        if (previous.has_shodan_api_key && origin !== localDiagnosticOrigin(previous.shodan_base_url) &&
+            typeof body.shodan_api_key !== 'string') {
+          res.status(400).json({ error: '更换诊断地址时须重新提供或清空密钥' });
+          return;
+        }
+      }
       const patch: ReconConfigPatch = {
         shodan_api_key: typeof body.shodan_api_key === 'string' ? body.shodan_api_key : undefined,
         shodan_base_url: typeof body.shodan_base_url === 'string' ? body.shodan_base_url : undefined,
@@ -4031,8 +4157,8 @@ export function createApiApp(deps: RouterDeps): express.Express {
       db.addLog({
         level: 'info',
         category: 'recon',
-        title: '更新造弹工坊 Shodan 与默认过滤配置',
-        detail: `key_set=${cfg.has_shodan_api_key} base=${cfg.shodan_base_url} proxy=${cfg.proxy_url ? 'set' : 'none'}`,
+        title: '更新资产档案配置',
+        detail: `key_set=${cfg.has_shodan_api_key}`,
       });
       res.json({ config: cfg });
     } catch (err) {
@@ -4060,10 +4186,25 @@ export function createApiApp(deps: RouterDeps): express.Express {
         res.status(400).json({ ok: false, error: '请先填写或保存 Shodan API Key' });
         return;
       }
-      const result = await testShodanConnection(apiKey, { baseUrl, proxyUrl: proxyUrl || undefined });
-      res.status(result.ok ? 200 : 400).json(result);
-    } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      const origin = localDiagnosticOrigin(baseUrl);
+      if (!origin || proxyUrl ||
+          (apiKey === secrets.shodan_api_key && origin !== localDiagnosticOrigin(secrets.shodan_base_url))) {
+        isolated(req, res);
+        return;
+      }
+      // Retain the local account-info diagnostic, with no redirects or target search.
+      const endpoint = new URL('/api-info', origin);
+      endpoint.searchParams.set('key', apiKey);
+      const response = await fetch(endpoint, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
+      if (!response.ok) {
+        res.status(400).json({ ok: false, error: `本地诊断返回 HTTP ${response.status}` });
+        return;
+      }
+      const data = await response.json() as Record<string, unknown>;
+      res.json({ ok: true, plan: String(data.plan || 'unknown'), query_credits: Number(data.query_credits || 0),
+        scan_credits: Number(data.scan_credits || 0), unlocked: Boolean(data.unlocked) });
+    } catch {
+      res.status(400).json({ ok: false, error: '本地诊断失败，请检查地址和服务状态' });
     }
   });
 
@@ -4081,22 +4222,15 @@ export function createApiApp(deps: RouterDeps): express.Express {
     res.json({ run });
   });
 
-  app.post('/api/recon/runs', (req, res) => {
-    try {
-      const run = reconForge.startRun((req.body || {}) as ReconRunRequest);
-      res.status(201).json({ run });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
-    }
-  });
-
   app.post('/api/recon/runs/:id/cancel', (req, res) => {
-    const run = reconForge.cancelRun(req.params.id);
+    const run = db.getReconRun(req.params.id);
     if (!run) {
       res.status(404).json({ error: '测绘任务不存在' });
       return;
     }
-    res.json({ run });
+    res.json({ run: run.status === 'running' ? db.updateReconRun(run.id, {
+      status: 'cancelled', stage: 'cancelled', progress_note: '历史任务已取消', finished_at: new Date().toISOString(),
+    }) : run });
   });
 
   app.delete('/api/recon/runs/:id', (req, res) => {
@@ -4104,9 +4238,6 @@ export function createApiApp(deps: RouterDeps): express.Express {
     if (!existing) {
       res.status(404).json({ error: '测绘任务不存在' });
       return;
-    }
-    if (existing.status === 'running') {
-      reconForge.cancelRun(req.params.id);
     }
     db.deleteReconRun(req.params.id);
     res.json({ ok: true });

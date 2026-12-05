@@ -3,7 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Cpu,
-  Crosshair,
+  Archive,
   ExternalLink,
   FileSpreadsheet,
   Link2,
@@ -139,7 +139,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             onClick={() => onNavigate('recon')}
             className={`px-3 py-2 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
           >
-            <Crosshair className="w-3.5 h-3.5 text-brand-fg" /> 造弹工坊
+            <Archive className="w-3.5 h-3.5 text-brand-fg" /> 资产档案
           </button>
           <button
             type="button"
@@ -231,7 +231,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             onClick={() => onNavigate('recon')}
             className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_SECONDARY}`}
           >
-            <Crosshair className="w-3.5 h-3.5 text-brand-fg" /> 造弹工坊
+            <Archive className="w-3.5 h-3.5 text-brand-fg" /> 资产档案
           </button>
           <button
             type="button"

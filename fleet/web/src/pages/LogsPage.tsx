@@ -34,7 +34,7 @@ const CATEGORY_LABELS: Record<FleetLogCategory, string> = {
   session: 'Agent 会话',
   sync: '巡检同步',
   node: '节点管理',
-  recon: '造弹工坊',
+  recon: '资产档案',
   system: '系统设置',
 };
 
@@ -344,7 +344,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({ nodes, jobs, onRefreshJobs, 
 
           {events.length === 0 ? (
             <div className="py-12 text-center text-ink-muted border border-dashed border-line rounded-lg">
-              暂无匹配的总控调度或操作事件（后台补发、批量分发、模板变更、节点操作、配置修改等会自动记录在此）。
+              暂无匹配的总控调度或操作事件（批次续发、批量分发、模板变更、节点操作、配置修改等会自动记录在此）。
             </div>
           ) : (
             <div className="divide-y divide-line border border-line rounded-lg overflow-hidden">

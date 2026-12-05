@@ -2,10 +2,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { taskTiming } from './task-time.js';
 import { decryptSecret, encryptSecret, maskSecret } from './crypto.js';
+import { normalizeSub2ApiOrigin } from './sub2api.js';
 import type {
   AccessMode,
+  AmmoStackItem,
+  AmmoStackStatus,
   ArchivedActivityRecord,
+  AutoFeederConfig,
   AssetInterceptRuleInput,
   AssetPoolSummary,
   AuthType,
@@ -39,11 +44,16 @@ import type {
   NodeSnapshotRecord,
   NodeStatus,
   OsInfo,
+  ReconAssetTemplateRecord,
+  ReconAssetTemplateSheetSpec,
   ReconConfigPatch,
   ReconConfigPublic,
   ReconConfigSecrets,
   ReconFunnelStats,
   ReconPresetId,
+  ReconPromptInput,
+  ReconPromptRecord,
+  ReconQueryItem,
   ReconRunRecord,
   ReconRunRequest,
   ReconRunStatus,
@@ -523,6 +533,75 @@ export class FleetDB {
     if (!existingSessCols.has('milestones_json')) {
       this.db.exec("ALTER TABLE session_index ADD COLUMN milestones_json TEXT NOT NULL DEFAULT '[]'");
     }
+    if (!existingSessCols.has('task_created_at')) {
+      this.db.exec("ALTER TABLE session_index ADD COLUMN task_created_at TEXT NOT NULL DEFAULT ''");
+    }
+    if (!existingSessCols.has('task_started_at')) {
+      this.db.exec("ALTER TABLE session_index ADD COLUMN task_started_at TEXT NOT NULL DEFAULT ''");
+    }
+    if (!existingSessCols.has('task_finished_at')) {
+      this.db.exec("ALTER TABLE session_index ADD COLUMN task_finished_at TEXT NOT NULL DEFAULT ''");
+    }
+    if (!existingSessCols.has('runtime_seconds')) {
+      this.db.exec('ALTER TABLE session_index ADD COLUMN runtime_seconds INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!existingSessCols.has('needs_human_decision')) {
+      this.db.exec('ALTER TABLE session_index ADD COLUMN needs_human_decision INTEGER NOT NULL DEFAULT 0');
+    }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS ammo_stack (
+        id TEXT PRIMARY KEY,
+        file_name TEXT NOT NULL,
+        attachment_id TEXT NOT NULL,
+        run_id TEXT NOT NULL DEFAULT '',
+        prompt_id TEXT NOT NULL DEFAULT '',
+        prompt_name TEXT NOT NULL DEFAULT '',
+        template_name TEXT NOT NULL DEFAULT '',
+        domain_count INTEGER NOT NULL DEFAULT 0,
+        instance_count INTEGER NOT NULL DEFAULT 0,
+        top_preview_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'ready',
+        stack_order INTEGER NOT NULL DEFAULT 0,
+        dispatched_task_name TEXT NOT NULL DEFAULT '',
+        dispatched_node_name TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        dispatched_at TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ammo_stack_status_order ON ammo_stack(status, stack_order DESC, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS recon_prompts (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        prompt_text TEXT NOT NULL,
+        target_techs TEXT NOT NULL DEFAULT 'n8n,litellm,langflow',
+        queries_json TEXT NOT NULL DEFAULT '[]',
+        is_default INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS recon_asset_templates (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        source_file_name TEXT NOT NULL,
+        sheets_json TEXT NOT NULL DEFAULT '[]',
+        default_target_domains INTEGER NOT NULL DEFAULT 573,
+        default_top_n INTEGER NOT NULL DEFAULT 20,
+        default_max_candidates INTEGER NOT NULL DEFAULT 2231,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS harvested_credentials (
+        secret_hash TEXT PRIMARY KEY,
+        harvested_at TEXT NOT NULL
+      );
+    `);
+
+    this.seedDefaultAssetTemplate();
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS recon_runs (
@@ -823,6 +902,60 @@ export class FleetDB {
     return rows.map((r) => this.toLLMTemplatePublic(r));
   }
 
+  configuredTemplateGateway(): string {
+    const config = this.getSub2ApiConfig();
+    return config.enabled && config.base_url && config.gateway_type !== 'sub2api'
+      ? normalizeSub2ApiOrigin(config.base_url)
+      : '';
+  }
+
+  gatewayTemplateCatalog() {
+    const gateway = this.configuredTemplateGateway();
+    const all = this.listLLMTemplates();
+    const templates: LLMTemplatePublic[] = [];
+    const legacy: Array<{ id: string; name: string }> = [];
+    for (const template of all) {
+      let origin = '';
+      try {
+        origin = normalizeSub2ApiOrigin(template.base_url);
+      } catch {
+        // Old direct-provider templates may have an empty or invalid base URL.
+      }
+      if (!gateway || origin === gateway) templates.push(template);
+      else legacy.push({ id: template.id, name: template.name });
+    }
+    return { gateway, templates, legacy };
+  }
+
+  cleanupNonGatewayTemplates(gateway: string, confirmedIds: string[]): number {
+    return this.withWriteTransaction(() => {
+      const current = this.gatewayTemplateCatalog();
+      if (!current.gateway || current.templates.length === 0) {
+        throw new Error('请先配置 New API 并导入至少一个要保留的模型');
+      }
+      const ids = new Set(confirmedIds);
+      if (gateway !== current.gateway || ids.size !== current.legacy.length || current.legacy.some(t => !ids.has(t.id))) {
+        throw new Error('网关或待删除模板已变更，请重新预览');
+      }
+      if (!ids.size) return 0;
+      const remove = this.db.prepare('DELETE FROM llm_templates WHERE id = ?');
+      for (const id of ids) remove.run(id);
+      const preferred = current.templates[0];
+      if (!preferred.is_default) {
+        this.db.prepare('UPDATE llm_templates SET is_default = 1, updated_at = ? WHERE id = ?').run(nowIso(), preferred.id);
+      }
+      const rows = this.db.prepare('SELECT id, llm_template_ids_json FROM task_templates').all() as Row[];
+      const update = this.db.prepare('UPDATE task_templates SET llm_template_ids_json = ?, updated_at = ? WHERE id = ?');
+      for (const row of rows) {
+        const previous = parseJsonObject<string[]>(row.llm_template_ids_json, []);
+        if (!Array.isArray(previous)) continue;
+        const retained = previous.filter(id => !ids.has(id));
+        if (retained.length !== previous.length) update.run(JSON.stringify(retained), nowIso(), String(row.id));
+      }
+      return ids.size;
+    });
+  }
+
   getLLMTemplate(id: string): (LLMTemplatePublic & { api_key: string }) | null {
     const row = this.db.prepare('SELECT * FROM llm_templates WHERE id = ?').get(id) as Row | undefined;
     if (!row) return null;
@@ -835,7 +968,7 @@ export class FleetDB {
   createLLMTemplate(input: LLMTemplateInput): LLMTemplatePublic {
     const id = crypto.randomUUID();
     const ts = nowIso();
-    return this.withWriteTransaction(() => {
+    return this.writeTemplate(() => {
       if (input.is_default) {
         this.db.prepare('UPDATE llm_templates SET is_default = 0 WHERE is_default = 1').run();
       }
@@ -869,7 +1002,7 @@ export class FleetDB {
   }
 
   updateLLMTemplate(id: string, patch: Partial<LLMTemplateInput>): LLMTemplatePublic | null {
-    return this.withWriteTransaction(() => {
+    return this.writeTemplate(() => {
       const existing = this.db.prepare('SELECT * FROM llm_templates WHERE id = ?').get(id) as Row | undefined;
       if (!existing) return null;
       const ts = nowIso();
@@ -907,6 +1040,11 @@ export class FleetDB {
   deleteLLMTemplate(id: string): boolean {
     const info = this.db.prepare('DELETE FROM llm_templates WHERE id = ?').run(id);
     return Number(info.changes) > 0;
+  }
+
+  // A batch import already holds the writer lock and rolls back the whole batch on failure.
+  private writeTemplate<T>(write: () => T): T {
+    return this.db.isTransaction ? write() : this.withWriteTransaction(write);
   }
 
   upsertLLMTemplateByName(input: LLMTemplateInput): { template: LLMTemplatePublic; action: 'created' | 'updated' } {
@@ -1145,21 +1283,65 @@ export class FleetDB {
   }
 
   patchSnapshotTask(nodeId: string, taskId: string, patch: Record<string, unknown>): void {
+    this.withWriteTransaction(() => this.writeSnapshotTaskPatch(nodeId, taskId, patch));
+  }
+
+  private writeSnapshotTaskPatch(nodeId: string, taskId: string, patch: Record<string, unknown>): void {
+    const row = this.db.prepare('SELECT tasks_json FROM node_snapshots WHERE node_id = ?').get(nodeId) as Row | undefined;
+    if (!row) return;
+    const tasks = parseJsonObject<Array<Record<string, unknown>>>(row.tasks_json, []);
+    if (!Array.isArray(tasks)) return;
+    const task = tasks.find((t) => String(t?.id ?? '') === taskId);
+    if (!task) return;
+    for (const [key, value] of Object.entries(patch)) {
+      if (value !== undefined) task[key] = value;
+    }
+    Object.assign(task, taskTiming(task));
+    this.db.prepare('UPDATE node_snapshots SET tasks_json = ? WHERE node_id = ?').run(JSON.stringify(tasks), nodeId);
+  }
+
+  recordTaskSuspension(nodeId: string, taskId: string, status: string): void {
+    const finished = nowIso();
     this.withWriteTransaction(() => {
-      const row = this.db.prepare('SELECT tasks_json FROM node_snapshots WHERE node_id = ?').get(nodeId) as Row | undefined;
-      if (!row) return;
-      const tasks = parseJsonObject<Array<Record<string, unknown>>>(row.tasks_json, []);
-      if (!Array.isArray(tasks)) return;
-      const task = tasks.find((t) => String(t?.id ?? '') === taskId);
-      if (!task) return;
-      for (const [key, value] of Object.entries(patch)) {
-        if (value !== undefined) task[key] = value;
+      const session = this.listSessionIndex({ nodeId, taskId })[0];
+      if (session) {
+        const timing = taskTiming({ ...session, task_status: status, task_finished_at: finished });
+        this.db.prepare(
+          `UPDATE session_index SET task_status = ?, task_finished_at = ?, runtime_seconds = ?,
+            active_worker_count = 0, needs_human_decision = 0 WHERE node_id = ? AND task_id = ?`,
+        ).run(status, finished, timing.runtime_seconds, nodeId, taskId);
       }
-      this.db.prepare('UPDATE node_snapshots SET tasks_json = ? WHERE node_id = ?').run(JSON.stringify(tasks), nodeId);
+      this.writeSnapshotTaskPatch(nodeId, taskId, {
+        status, paused: status === 'paused', queued: false, in_flight: 0,
+        updated_at: finished, finished_at: finished, task_finished_at: finished,
+      });
     });
   }
 
   upsertSnapshot(snapshot: NodeSnapshotRecord): void {
+    const tasks = snapshot.tasks.map((task): Record<string, unknown> & ReturnType<typeof taskTiming> =>
+      ({ ...task, ...taskTiming(task) }));
+    this.withWriteTransaction(() => {
+      this.writeSnapshot({ ...snapshot, tasks });
+      if (snapshot.sync_error) return;
+      // Scheduled snapshots can observe completion long before the next full session collection.
+      const update = this.db.prepare(
+        `UPDATE session_index SET task_status = ?, task_created_at = ?, task_started_at = ?,
+          task_finished_at = ?, runtime_seconds = ?,
+          needs_human_decision = CASE WHEN ? THEN 0 ELSE needs_human_decision END
+         WHERE node_id = ? AND task_id = ? AND collected_at <= ?`,
+      );
+      for (const task of tasks) {
+        const status = String(task.status || '').toLowerCase();
+        if (!status || task.id == null) continue;
+        const clearReminder = !['running', 'paused'].includes(status) || Number(task.in_flight) > 0;
+        update.run(status, task.task_created_at, task.task_started_at, task.task_finished_at,
+          task.runtime_seconds, Number(clearReminder), snapshot.node_id, String(task.id), snapshot.synced_at);
+      }
+    });
+  }
+
+  private writeSnapshot(snapshot: NodeSnapshotRecord): void {
     this.db
       .prepare(
         `INSERT INTO node_snapshots (
@@ -1198,7 +1380,8 @@ export class FleetDB {
       node_id: String(r.node_id),
       synced_at: String(r.synced_at || ''),
       stats: parseJsonObject<Record<string, unknown>>(r.stats_json, {}),
-      tasks: parseJsonObject<Array<Record<string, unknown>>>(r.tasks_json, []),
+      tasks: parseJsonObject<Array<Record<string, unknown>>>(r.tasks_json, [])
+        .map((task) => ({ ...task, ...taskTiming(task) })),
       findings: parseJsonObject<Array<Record<string, unknown>>>(r.findings_json, []),
       finding_stats: parseJsonObject<Record<string, unknown>>(r.finding_stats_json, {}),
       pending_intercepts: parseJsonObject<Array<Record<string, unknown>>>(r.pending_intercepts_json, []),
@@ -1411,7 +1594,18 @@ export class FleetDB {
           'recon_default_exclude_cn',
           'recon_default_exclude_ddns',
           'recon_default_exclude_cn_entities',
-          'recon_default_dedup_pool'
+          'recon_default_dedup_pool',
+          'recon_auto_forge_enabled',
+          'recon_stack_capacity',
+          'recon_llm_model',
+          'recon_default_prompt_id',
+          'recon_default_asset_template_id',
+          'recon_target_domains_per_bullet',
+          'recon_top_n',
+          'recon_max_candidates',
+          'recon_shodan_pages',
+          'recon_probe_concurrency',
+          'recon_use_llm_scoring'
         )`,
       )
       .all() as Array<{ key: string; value: string }>;
@@ -1424,6 +1618,17 @@ export class FleetDB {
       default_exclude_ddns: map.get('recon_default_exclude_ddns') !== 'false',
       default_exclude_cn_entities: map.get('recon_default_exclude_cn_entities') !== 'false',
       default_dedup_pool: map.get('recon_default_dedup_pool') !== 'false',
+      auto_forge_enabled: map.get('recon_auto_forge_enabled') === 'true',
+      stack_capacity: Math.max(1, Math.min(50, Number(map.get('recon_stack_capacity')) || 10)),
+      llm_model: map.get('recon_llm_model') || '',
+      default_prompt_id: map.get('recon_default_prompt_id') || 'builtin-ai-smb',
+      default_asset_template_id: map.get('recon_default_asset_template_id') || 'builtin-n8n-6sheet',
+      target_domains_per_bullet: Math.max(10, Math.min(2000, Number(map.get('recon_target_domains_per_bullet')) || 573)),
+      top_n: Math.max(5, Math.min(100, Number(map.get('recon_top_n')) || 20)),
+      max_candidates: Math.max(50, Math.min(5000, Number(map.get('recon_max_candidates')) || 2231)),
+      shodan_pages: Math.max(1, Math.min(10, Number(map.get('recon_shodan_pages')) || 2)),
+      probe_concurrency: Math.max(4, Math.min(64, Number(map.get('recon_probe_concurrency')) || 16)),
+      use_llm_scoring: map.get('recon_use_llm_scoring') !== 'false',
     };
   }
 
@@ -1438,6 +1643,17 @@ export class FleetDB {
       default_exclude_ddns: s.default_exclude_ddns,
       default_exclude_cn_entities: s.default_exclude_cn_entities,
       default_dedup_pool: s.default_dedup_pool,
+      auto_forge_enabled: false,
+      stack_capacity: s.stack_capacity,
+      llm_model: s.llm_model,
+      default_prompt_id: s.default_prompt_id,
+      default_asset_template_id: s.default_asset_template_id,
+      target_domains_per_bullet: s.target_domains_per_bullet,
+      top_n: s.top_n,
+      max_candidates: s.max_candidates,
+      shodan_pages: s.shodan_pages,
+      probe_concurrency: s.probe_concurrency,
+      use_llm_scoring: false,
     };
   }
 
@@ -1457,6 +1673,17 @@ export class FleetDB {
     const exDdns = patch.default_exclude_ddns !== undefined ? Boolean(patch.default_exclude_ddns) : current.default_exclude_ddns;
     const exEnt = patch.default_exclude_cn_entities !== undefined ? Boolean(patch.default_exclude_cn_entities) : current.default_exclude_cn_entities;
     const dedup = patch.default_dedup_pool !== undefined ? Boolean(patch.default_dedup_pool) : current.default_dedup_pool;
+    const autoForge = patch.auto_forge_enabled !== undefined ? Boolean(patch.auto_forge_enabled) : current.auto_forge_enabled;
+    const stackCap = patch.stack_capacity !== undefined ? Math.max(1, Math.min(50, Math.floor(Number(patch.stack_capacity) || 10))) : current.stack_capacity;
+    const llmModel = patch.llm_model !== undefined ? patch.llm_model.trim() : current.llm_model;
+    const promptId = patch.default_prompt_id !== undefined ? patch.default_prompt_id.trim() : current.default_prompt_id;
+    const assetTplId = patch.default_asset_template_id !== undefined ? patch.default_asset_template_id.trim() : current.default_asset_template_id;
+    const targetDomains = patch.target_domains_per_bullet !== undefined ? Math.max(10, Math.min(2000, Math.floor(Number(patch.target_domains_per_bullet) || 573))) : current.target_domains_per_bullet;
+    const topN = patch.top_n !== undefined ? Math.max(5, Math.min(100, Math.floor(Number(patch.top_n) || 20))) : current.top_n;
+    const maxCand = patch.max_candidates !== undefined ? Math.max(50, Math.min(5000, Math.floor(Number(patch.max_candidates) || 2231))) : current.max_candidates;
+    const shodanPages = patch.shodan_pages !== undefined ? Math.max(1, Math.min(10, Math.floor(Number(patch.shodan_pages) || 2))) : current.shodan_pages;
+    const probeConc = patch.probe_concurrency !== undefined ? Math.max(4, Math.min(64, Math.floor(Number(patch.probe_concurrency) || 16))) : current.probe_concurrency;
+    const useLlm = patch.use_llm_scoring !== undefined ? Boolean(patch.use_llm_scoring) : current.use_llm_scoring;
 
     stmt.run('recon_shodan_base_url', nextBaseUrl, ts);
     stmt.run('recon_proxy_url', nextProxy, ts);
@@ -1464,6 +1691,17 @@ export class FleetDB {
     stmt.run('recon_default_exclude_ddns', exDdns ? 'true' : 'false', ts);
     stmt.run('recon_default_exclude_cn_entities', exEnt ? 'true' : 'false', ts);
     stmt.run('recon_default_dedup_pool', dedup ? 'true' : 'false', ts);
+    stmt.run('recon_auto_forge_enabled', autoForge ? 'true' : 'false', ts);
+    stmt.run('recon_stack_capacity', String(stackCap), ts);
+    stmt.run('recon_llm_model', llmModel, ts);
+    stmt.run('recon_default_prompt_id', promptId, ts);
+    stmt.run('recon_default_asset_template_id', assetTplId, ts);
+    stmt.run('recon_target_domains_per_bullet', String(targetDomains), ts);
+    stmt.run('recon_top_n', String(topN), ts);
+    stmt.run('recon_max_candidates', String(maxCand), ts);
+    stmt.run('recon_shodan_pages', String(shodanPages), ts);
+    stmt.run('recon_probe_concurrency', String(probeConc), ts);
+    stmt.run('recon_use_llm_scoring', useLlm ? 'true' : 'false', ts);
 
     if (patch.shodan_api_key !== undefined) {
       const k = patch.shodan_api_key.trim();
@@ -1759,6 +1997,8 @@ export class FleetDB {
       archived_count: Number(row.archived_count || 0),
       credentials: parseJsonObject<Array<Record<string, unknown>>>(row.credentials_json, []),
       milestones: parseJsonObject<Array<Record<string, unknown>>>(row.milestones_json, []),
+      ...taskTiming(row),
+      needs_human_decision: Boolean(row.needs_human_decision),
       collected_at: String(row.collected_at || ''),
       error: String(row.error || ''),
     };
@@ -1772,8 +2012,10 @@ export class FleetDB {
           main_session_count, current_main_seg, worker_count, active_worker_count, failed_worker_count,
           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
           last_activity_seq, last_activity_ts, last_activity_summary, last_worker,
-          has_pending_intercept, archived_count, credentials_json, milestones_json, collected_at, error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          has_pending_intercept, archived_count, credentials_json, milestones_json,
+          task_created_at, task_started_at, task_finished_at, runtime_seconds, needs_human_decision,
+          collected_at, error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(node_id, task_id) DO UPDATE SET
           node_name = excluded.node_name,
           task_name = excluded.task_name,
@@ -1794,8 +2036,13 @@ export class FleetDB {
           last_worker = excluded.last_worker,
           has_pending_intercept = excluded.has_pending_intercept,
           archived_count = excluded.archived_count,
-          credentials_json = excluded.credentials_json,
+          credentials_json = CASE WHEN ? THEN excluded.credentials_json ELSE session_index.credentials_json END,
           milestones_json = excluded.milestones_json,
+          task_created_at = excluded.task_created_at,
+          task_started_at = excluded.task_started_at,
+          task_finished_at = excluded.task_finished_at,
+          runtime_seconds = excluded.runtime_seconds,
+          needs_human_decision = excluded.needs_human_decision,
           collected_at = excluded.collected_at,
           error = excluded.error`,
       )
@@ -1823,8 +2070,14 @@ export class FleetDB {
         rec.archived_count,
         JSON.stringify(rec.credentials ?? []),
         JSON.stringify(rec.milestones ?? []),
+        rec.task_created_at || '',
+        rec.task_started_at || '',
+        rec.task_finished_at || '',
+        Math.max(0, Math.floor(Number(rec.runtime_seconds) || 0)),
+        rec.needs_human_decision ? 1 : 0,
         rec.collected_at,
         rec.error,
+        Number(rec.credentials !== undefined),
       );
   }
 
@@ -2800,6 +3053,346 @@ export class FleetDB {
 
   deleteReconRun(id: string): boolean {
     const info = this.db.prepare('DELETE FROM recon_runs WHERE id = ?').run(id);
+    return Number(info.changes) > 0;
+  }
+
+  // ── Built-in Recon Prompts, Standard Asset Templates, 10-Slot Ammo Stack & Global Dispatch Seq ──
+
+  private seedDefaultAssetTemplate(): void {
+    const ts = nowIso();
+    const tplCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM recon_asset_templates').get() as { cnt: number };
+    if (Number(tplCount?.cnt || 0) === 0) {
+      const defaultSheets: ReconAssetTemplateSheetSpec[] = [
+        { name: '概览', headers: ['项目', '说明'], sample_row_count: 10 },
+        { name: 'Top20新资产', headers: ['#', '域名', '托管', '业务定位（站点标题）', 'n8n 实例', '版本', '认证', '独立IP', '站点词数', '量化分'], sample_row_count: 20 },
+        { name: '域名汇总_新批', headers: ['#', '域名', '托管', 'n8n主机', '实例数', '独立IP', '版本', '认证', 'SSO', '站点标题', '词数', '量化分'], sample_row_count: 573 },
+        { name: '实例明细_新批', headers: ['域名', 'n8n 主机', 'IP', '页面版本', 'settings版本', '认证', 'SSO', '标题'], sample_row_count: 735 },
+        { name: '排除清单', headers: ['域名', '排除原因', '托管', '备注'], sample_row_count: 9 },
+        { name: '全量候选域名', headers: ['域名', 'Shodan佐证主机数', '查询来源', '是否在线n8n'], sample_row_count: 2231 },
+      ];
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO recon_asset_templates (
+            id, name, source_file_name, sheets_json, default_target_domains, default_top_n, default_max_candidates, is_default, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'builtin-n8n-6sheet',
+          '标准 AI/n8n 6-Sheet 资产模板',
+          'n8n_assets_batch2_foreign_2026-12-01.xlsx',
+          JSON.stringify(defaultSheets),
+          573,
+          20,
+          2231,
+          1,
+          ts,
+        );
+    }
+  }
+
+  getDispatchSeq(): number {
+    const row = this.db.prepare("SELECT value FROM settings WHERE key = 'dispatch_seq'").get() as { value?: string } | undefined;
+    const n = Number(row?.value || 0);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  }
+
+  setDispatchSeq(nextBase: number): number {
+    const safe = Math.max(0, Math.floor(Number(nextBase) || 0));
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES ('dispatch_seq', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(String(safe), nowIso());
+    return safe;
+  }
+
+  allocateNextDispatchSeq(): number {
+    return this.withWriteTransaction(() => {
+      const current = this.getDispatchSeq();
+      const next = current + 1;
+      this.setDispatchSeq(next);
+      return next;
+    });
+  }
+
+  getAutoFeederConfig(): AutoFeederConfig {
+    const row = this.db.prepare("SELECT value FROM settings WHERE key = 'auto_feeder_config'").get() as { value?: string } | undefined;
+    const parsed = parseJsonObject<Partial<AutoFeederConfig>>(row?.value || '{}', {});
+    return {
+      enabled: Boolean(parsed.enabled),
+      template_id: String(parsed.template_id || ''),
+      interval_sec: Math.max(10, Math.min(300, Number(parsed.interval_sec) || 30)),
+      last_run_at: String(parsed.last_run_at || ''),
+      last_note: String(parsed.last_note || ''),
+    };
+  }
+
+  saveAutoFeederConfig(patch: Partial<AutoFeederConfig>): AutoFeederConfig {
+    const cur = this.getAutoFeederConfig();
+    const next: AutoFeederConfig = {
+      enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
+      template_id: patch.template_id !== undefined ? String(patch.template_id).trim() : cur.template_id,
+      interval_sec: patch.interval_sec !== undefined ? Math.max(10, Math.min(300, Math.floor(Number(patch.interval_sec) || 30))) : cur.interval_sec,
+      last_run_at: patch.last_run_at !== undefined ? String(patch.last_run_at) : cur.last_run_at,
+      last_note: patch.last_note !== undefined ? String(patch.last_note) : cur.last_note,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES ('auto_feeder_config', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(JSON.stringify(next), nowIso());
+    return next;
+  }
+
+  private toReconPrompt(row: Row): ReconPromptRecord {
+    return {
+      id: String(row.id),
+      name: String(row.name || ''),
+      description: String(row.description || ''),
+      prompt_text: String(row.prompt_text || ''),
+      target_techs: String(row.target_techs || ''),
+      queries: parseJsonObject<ReconQueryItem[]>(row.queries_json, []),
+      is_default: Boolean(row.is_default),
+      created_at: String(row.created_at || ''),
+      updated_at: String(row.updated_at || ''),
+    };
+  }
+
+  listReconPrompts(): ReconPromptRecord[] {
+    const rows = this.db.prepare('SELECT * FROM recon_prompts ORDER BY is_default DESC, updated_at DESC').all() as Row[];
+    return rows.map((r) => this.toReconPrompt(r));
+  }
+
+  getReconPrompt(id: string): ReconPromptRecord | null {
+    const row = this.db.prepare('SELECT * FROM recon_prompts WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.toReconPrompt(row) : null;
+  }
+
+  upsertReconPrompt(input: ReconPromptInput & { id?: string }): ReconPromptRecord {
+    const id = input.id?.trim() || crypto.randomUUID();
+    const ts = nowIso();
+    const existing = this.getReconPrompt(id);
+    if (input.is_default) {
+      this.db.prepare('UPDATE recon_prompts SET is_default = 0').run();
+    }
+    this.db
+      .prepare(
+        `INSERT INTO recon_prompts (
+          id, name, description, prompt_text, target_techs, queries_json, is_default, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          description = excluded.description,
+          prompt_text = excluded.prompt_text,
+          target_techs = excluded.target_techs,
+          queries_json = excluded.queries_json,
+          is_default = excluded.is_default,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        id,
+        input.name.trim(),
+        (input.description || '').trim(),
+        input.prompt_text.trim(),
+        (input.target_techs || 'n8n,litellm,langflow').trim(),
+        JSON.stringify(input.queries || []),
+        input.is_default ? 1 : existing?.is_default ? 1 : 0,
+        existing?.created_at || ts,
+        ts,
+      );
+    return this.getReconPrompt(id)!;
+  }
+
+  deleteReconPrompt(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM recon_prompts WHERE id = ?').run(id);
+    return Number(info.changes) > 0;
+  }
+
+  private toReconAssetTemplate(row: Row): ReconAssetTemplateRecord {
+    return {
+      id: String(row.id),
+      name: String(row.name || ''),
+      source_file_name: String(row.source_file_name || ''),
+      sheets: parseJsonObject<ReconAssetTemplateSheetSpec[]>(row.sheets_json, []),
+      default_target_domains: Number(row.default_target_domains || 573),
+      default_top_n: Number(row.default_top_n || 20),
+      default_max_candidates: Number(row.default_max_candidates || 2231),
+      is_default: Boolean(row.is_default),
+      created_at: String(row.created_at || ''),
+    };
+  }
+
+  listReconAssetTemplates(): ReconAssetTemplateRecord[] {
+    const rows = this.db.prepare('SELECT * FROM recon_asset_templates ORDER BY is_default DESC, created_at DESC').all() as Row[];
+    return rows.map((r) => this.toReconAssetTemplate(r));
+  }
+
+  getReconAssetTemplate(id: string): ReconAssetTemplateRecord | null {
+    const row = this.db.prepare('SELECT * FROM recon_asset_templates WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.toReconAssetTemplate(row) : null;
+  }
+
+  createReconAssetTemplate(input: {
+    name: string;
+    source_file_name: string;
+    sheets: ReconAssetTemplateSheetSpec[];
+    default_target_domains?: number;
+    default_top_n?: number;
+    default_max_candidates?: number;
+    is_default?: boolean;
+  }): ReconAssetTemplateRecord {
+    const id = crypto.randomUUID();
+    const ts = nowIso();
+    if (input.is_default) {
+      this.db.prepare('UPDATE recon_asset_templates SET is_default = 0').run();
+    }
+    this.db
+      .prepare(
+        `INSERT INTO recon_asset_templates (
+          id, name, source_file_name, sheets_json, default_target_domains, default_top_n, default_max_candidates, is_default, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name.trim(),
+        input.source_file_name.trim(),
+        JSON.stringify(input.sheets || []),
+        Math.max(10, Math.min(2000, Number(input.default_target_domains) || 573)),
+        Math.max(5, Math.min(100, Number(input.default_top_n) || 20)),
+        Math.max(50, Math.min(5000, Number(input.default_max_candidates) || 2231)),
+        input.is_default ? 1 : 0,
+        ts,
+      );
+    return this.getReconAssetTemplate(id)!;
+  }
+
+  deleteReconAssetTemplate(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM recon_asset_templates WHERE id = ?').run(id);
+    return Number(info.changes) > 0;
+  }
+
+  private toAmmoStackItem(row: Row): AmmoStackItem {
+    const rawStatus = String(row.status || 'ready');
+    const status: AmmoStackStatus =
+      rawStatus === 'dispatched' || rawStatus === 'discarded' ? rawStatus : 'ready';
+    return {
+      id: String(row.id),
+      file_name: String(row.file_name || ''),
+      attachment_id: String(row.attachment_id || ''),
+      run_id: String(row.run_id || ''),
+      prompt_id: String(row.prompt_id || ''),
+      prompt_name: String(row.prompt_name || ''),
+      template_name: String(row.template_name || ''),
+      domain_count: Number(row.domain_count || 0),
+      instance_count: Number(row.instance_count || 0),
+      top_preview: parseJsonObject<string[]>(row.top_preview_json, []),
+      status,
+      stack_order: Number(row.stack_order || 0),
+      dispatched_task_name: String(row.dispatched_task_name || ''),
+      dispatched_node_name: String(row.dispatched_node_name || ''),
+      created_at: String(row.created_at || ''),
+      dispatched_at: String(row.dispatched_at || ''),
+    };
+  }
+
+  pushAmmoStackItem(input: {
+    file_name: string;
+    attachment_id: string;
+    run_id?: string;
+    prompt_id?: string;
+    prompt_name?: string;
+    template_name?: string;
+    domain_count?: number;
+    instance_count?: number;
+    top_preview?: string[];
+  }): AmmoStackItem {
+    const id = crypto.randomUUID();
+    const ts = nowIso();
+    const maxRow = this.db.prepare('SELECT COALESCE(MAX(stack_order), 0) AS m FROM ammo_stack').get() as { m?: number };
+    const nextOrder = Number(maxRow?.m || 0) + 1;
+    this.db
+      .prepare(
+        `INSERT INTO ammo_stack (
+          id, file_name, attachment_id, run_id, prompt_id, prompt_name, template_name,
+          domain_count, instance_count, top_preview_json, status, stack_order,
+          dispatched_task_name, dispatched_node_name, created_at, dispatched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, '', '', ?, '')`,
+      )
+      .run(
+        id,
+        input.file_name,
+        input.attachment_id,
+        input.run_id || '',
+        input.prompt_id || '',
+        input.prompt_name || '',
+        input.template_name || '',
+        Number(input.domain_count || 0),
+        Number(input.instance_count || 0),
+        JSON.stringify((input.top_preview || []).slice(0, 8)),
+        nextOrder,
+        ts,
+      );
+    return this.getAmmoStackItem(id)!;
+  }
+
+  getAmmoStackItem(id: string): AmmoStackItem | null {
+    const row = this.db.prepare('SELECT * FROM ammo_stack WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.toAmmoStackItem(row) : null;
+  }
+
+  listAmmoStack(opts: { status?: AmmoStackStatus | 'all'; limit?: number } = {}): AmmoStackItem[] {
+    const limit = Math.max(1, Math.min(200, Number(opts.limit) || 50));
+    if (!opts.status || opts.status === 'all') {
+      const rows = this.db
+        .prepare('SELECT * FROM ammo_stack ORDER BY CASE WHEN status = \'ready\' THEN 0 ELSE 1 END, stack_order DESC, created_at DESC LIMIT ?')
+        .all(limit) as Row[];
+      return rows.map((r) => this.toAmmoStackItem(r));
+    }
+    const rows = this.db
+      .prepare('SELECT * FROM ammo_stack WHERE status = ? ORDER BY stack_order DESC, created_at DESC LIMIT ?')
+      .all(opts.status, limit) as Row[];
+    return rows.map((r) => this.toAmmoStackItem(r));
+  }
+
+  countReadyAmmoStack(): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS cnt FROM ammo_stack WHERE status = 'ready'").get() as { cnt?: number };
+    return Number(row?.cnt || 0);
+  }
+
+  peekTopAmmoStackItem(): AmmoStackItem | null {
+    const row = this.db
+      .prepare("SELECT * FROM ammo_stack WHERE status = 'ready' ORDER BY stack_order DESC, created_at DESC LIMIT 1")
+      .get() as Row | undefined;
+    return row ? this.toAmmoStackItem(row) : null;
+  }
+
+  moveAmmoStackItemToTop(id: string): AmmoStackItem | null {
+    const existing = this.getAmmoStackItem(id);
+    if (!existing || existing.status !== 'ready') return null;
+    const maxRow = this.db.prepare('SELECT COALESCE(MAX(stack_order), 0) AS m FROM ammo_stack').get() as { m?: number };
+    const nextOrder = Number(maxRow?.m || 0) + 1;
+    this.db.prepare('UPDATE ammo_stack SET stack_order = ? WHERE id = ?').run(nextOrder, id);
+    return this.getAmmoStackItem(id);
+  }
+
+  markAmmoStackDispatched(id: string, taskName: string, nodeName: string): AmmoStackItem | null {
+    this.db
+      .prepare(
+        "UPDATE ammo_stack SET status = 'dispatched', dispatched_task_name = ?, dispatched_node_name = ?, dispatched_at = ? WHERE id = ?",
+      )
+      .run(taskName, nodeName, nowIso(), id);
+    return this.getAmmoStackItem(id);
+  }
+
+  discardAmmoStackItem(id: string): boolean {
+    const info = this.db.prepare("UPDATE ammo_stack SET status = 'discarded' WHERE id = ?").run(id);
+    return Number(info.changes) > 0;
+  }
+
+  deleteAmmoStackItem(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM ammo_stack WHERE id = ?').run(id);
     return Number(info.changes) > 0;
   }
 }
