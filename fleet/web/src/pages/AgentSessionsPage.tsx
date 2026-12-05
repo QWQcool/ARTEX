@@ -172,6 +172,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   };
   const [indexRows, setSessionsIndex] = useState<SessionIndexRecord[]>([]);
   const [intel, setIntel] = useState<ClusterHighlightsResponse | null>(null);
+  const [loadingIntel, setLoadingIntel] = useState(false);
   const [collecting, setCollecting] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [includeWorkersOnArchive, setIncludeWorkersOnArchive] = useState(true);
@@ -324,26 +325,28 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     };
   }, [refreshIndex]);
 
-  const showingReports = tab === 'highlights';
   const loadHubData = useCallback(async () => {
-    if (!showingReports) return;
     const reqId = ++hubReqRef.current;
+    setLoadingIntel(true);
     try {
       const qs = nodeFilter ? `?node_id=${encodeURIComponent(nodeFilter)}` : '';
       const hlRes = await apiFetch<ClusterHighlightsResponse>(`/api/sessions/highlights${qs}`);
       if (hubReqRef.current !== reqId) return;
       setIntel(hlRes);
     } catch {
-      // ignore initial empty state
+      // preserve existing state on transient error
+    } finally {
+      if (hubReqRef.current === reqId) setLoadingIntel(false);
     }
-  }, [nodeFilter, showingReports]);
+  }, [nodeFilter]);
 
   const refreshHub = useRef(loadHubData);
-  useLayoutEffect(() => {
+  useEffect(() => {
     refreshHub.current = loadHubData;
-    setIntel(null);
     void loadHubData();
-    return () => { hubReqRef.current++; };
+    return () => {
+      hubReqRef.current++;
+    };
   }, [loadHubData]);
 
   useEffect(() => {
@@ -1224,7 +1227,20 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         body: JSON.stringify({ secrets }),
       });
       notify('success', `已将当前 ${secrets.length} 条记录标记为已提取`);
-      await refreshIndex();
+      await Promise.all([refreshIndex(), loadHubData()]);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setMarkingHarvested(false);
+    }
+  };
+
+  const handleResetHarvested = async () => {
+    setMarkingHarvested(true);
+    try {
+      await apiFetch('/api/sessions/credentials/harvest', { method: 'DELETE' });
+      notify('success', '已重置全部已提取标记');
+      await loadHubData();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -2982,6 +2998,15 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" /> 标记当前为已提取
                 </button>
+                <button
+                  type="button"
+                  disabled={markingHarvested}
+                  onClick={() => void handleResetHarvested()}
+                  className={`px-2.5 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                  title="清空已提取标记，恢复全部凭据为未提取状态"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> 重置标记
+                </button>
                 <a
                   href={withTokenQuery(
                     `/api/sessions/credentials/export?format=csv${nodeFilter ? `&node_id=${encodeURIComponent(nodeFilter)}` : ''}`,
@@ -2997,7 +3022,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           {/* Main Credential Display Area */}
           {groupedCredentials.length === 0 ? (
             <div className="bg-surface border border-dashed border-line rounded-xl py-14 text-center text-ink-muted">
-              当前筛选条件下暂无记录（可点击右上角「收集全集群会话」同步最新会话内容）。
+              {loadingIntel
+                ? '正在加载全集群凭据池数据...'
+                : '当前筛选条件下暂无记录（可点击右上角「收集全集群会话」同步最新会话内容）。'}
             </div>
           ) : !credSelectMode ? (
             <div className="grid grid-cols-1 gap-3">

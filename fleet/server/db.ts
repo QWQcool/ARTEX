@@ -2326,7 +2326,7 @@ export class FleetDB {
   }
 
   listRecentActivitiesForIntel(opts: { nodeId?: string; taskId?: string; limit?: number } = {}): ArchivedActivityRecord[] {
-    const limit = Math.max(1, Math.min(800, opts.limit ?? 300));
+    const limit = Math.max(1, Math.min(5000, opts.limit ?? 800));
     const where: string[] = ["kind IN ('text', 'result', 'tool_result')"];
     const args: Array<string | number> = [];
     if (opts.nodeId) {
