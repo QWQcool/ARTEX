@@ -10,6 +10,7 @@ export type NavTab =
   | 'llm'
   | 'ops'
   | 'templates'
+  | 'recon'
   | 'dispatch'
   | 'sessions'
   | 'reports'
@@ -324,6 +325,7 @@ export type FleetLogCategory =
   | 'session'
   | 'sync'
   | 'node'
+  | 'recon'
   | 'system';
 
 export interface FleetLogRecord {
@@ -1006,4 +1008,148 @@ export interface BatchTaskLLMUpdateResult {
   active_llm_profile_id?: number | null;
   llm_rotate?: boolean;
   error?: string;
+}
+
+export interface XlsxSheetSummary {
+  index: number;
+  name: string;
+  path: string;
+  row_count: number;
+  target_count: number;
+  excluded_by_default: boolean;
+  exclude_reason: string;
+  sample_headers: string[];
+}
+
+export type ReconPresetId = 'n8n' | 'dify' | 'openwebui' | 'grafana' | 'custom';
+
+export interface ReconQueryItem {
+  tag: string;
+  query: string;
+}
+
+export interface ReconPresetDefinition {
+  id: ReconPresetId;
+  label: string;
+  description: string;
+  queries: ReconQueryItem[];
+  subdomain_prefixes: string[];
+  probe_ports: number[];
+  probe_path: string;
+  match_keywords: string[];
+  default_exclude_tlds: string[];
+}
+
+export interface ReconConfigPublic {
+  has_shodan_api_key: boolean;
+  shodan_api_key_hint: string;
+  shodan_base_url: string;
+  proxy_url: string;
+  default_exclude_cn: boolean;
+  default_exclude_ddns: boolean;
+  default_exclude_cn_entities: boolean;
+  default_dedup_pool: boolean;
+}
+
+export interface ReconRunRequest {
+  title?: string;
+  preset?: ReconPresetId;
+  queries?: ReconQueryItem[];
+  seed_domains_text?: string;
+  subdomain_prefixes?: string[];
+  probe_ports?: number[];
+  probe_path?: string;
+  match_keywords?: string[];
+  exclude_cn_region?: boolean;
+  exclude_ddns?: boolean;
+  exclude_cn_entities?: boolean;
+  exclude_tlds?: string[];
+  include_tlds?: string[];
+  dedup_with_pool?: boolean;
+  max_candidates?: number;
+  shodan_pages?: number;
+}
+
+export interface ReconFunnelStats {
+  shodan_queries_run: number;
+  raw_shodan_candidates: number;
+  seed_candidates: number;
+  dedup_skipped_count: number;
+  excluded_cn_region_count: number;
+  excluded_ddns_count: number;
+  excluded_cn_entities_count: number;
+  excluded_tld_count: number;
+  candidate_domains_total: number;
+  subdomain_queries: number;
+  resolved_hosts: number;
+  probed_endpoints: number;
+  verified_instances: number;
+  verified_domains: number;
+}
+
+export interface ReconDomainSummaryItem {
+  rank: number;
+  domain: string;
+  country: string;
+  primary_host: string;
+  instance_count: number;
+  unique_ips: number;
+  version: string;
+  auth_summary: string;
+  sso: '是' | '否';
+  site_title: string;
+  word_count: number;
+  score: number;
+  business_note: string;
+}
+
+export interface ReconExcludedItem {
+  domain: string;
+  reason: string;
+  country: string;
+  note: string;
+}
+
+export interface ReconRunSummary {
+  warnings: string[];
+  auth_breakdown: Record<string, number>;
+  top_versions: Array<{ version: string; count: number }>;
+  top_countries: Array<{ country: string; count: number }>;
+  top20: ReconDomainSummaryItem[];
+  excluded_sample: ReconExcludedItem[];
+}
+
+export type ReconRunStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface ReconRunRecord {
+  id: string;
+  title: string;
+  preset: ReconPresetId;
+  status: ReconRunStatus;
+  stage: string;
+  progress_note: string;
+  config: ReconRunRequest;
+  funnel: ReconFunnelStats;
+  summary: ReconRunSummary;
+  attachment_id: string;
+  file_name: string;
+  error: string;
+  created_at: string;
+  updated_at: string;
+  finished_at: string;
+}
+
+export interface SplitXlsxPartItem {
+  attachment: TemplateAttachmentRecord;
+  targets_count: number;
+  credentials_count: number;
+}
+
+export interface SplitXlsxResponse {
+  parts: SplitXlsxPartItem[];
+  total_targets: number;
+  fresh_targets: number;
+  skipped_duplicates: number;
+  truncated_targets: number;
+  selected_sheets: string[];
 }

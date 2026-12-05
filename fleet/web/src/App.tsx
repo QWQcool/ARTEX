@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  Crosshair,
   Database,
   ExternalLink,
   FileSpreadsheet,
@@ -48,6 +49,7 @@ import { LLMHubPage } from './pages/LLMHubPage';
 import { LogsPage } from './pages/LogsPage';
 import { NodesPage } from './pages/NodesPage';
 import { OperationsPage } from './pages/OperationsPage';
+import { ReconForgePage } from './pages/ReconForgePage';
 import { ReportsPage } from './pages/ReportsPage';
 import { TaskTemplatesPage } from './pages/TaskTemplatesPage';
 import type {
@@ -63,6 +65,7 @@ import type {
   NodePublic,
   SsoSessionInfo,
   TaskTemplateRecord,
+  TemplateAttachmentRecord,
   TunnelInfo,
 } from './types';
 
@@ -74,6 +77,7 @@ const VALID_TABS: NavTab[] = [
   'llm',
   'ops',
   'templates',
+  'recon',
   'dispatch',
   'sessions',
   'reports',
@@ -87,7 +91,7 @@ function parseHashTab(): NavTab {
   return VALID_TABS.includes(raw) ? raw : 'dashboard';
 }
 
-const SIMPLE_CORE_TABS: NavTab[] = ['dashboard', 'dispatch', 'sessions', 'reports', 'llm', 'connect'];
+const SIMPLE_CORE_TABS: NavTab[] = ['dashboard', 'recon', 'dispatch', 'sessions', 'reports', 'llm', 'connect'];
 const SIMPLE_MORE_TABS: NavTab[] = ['templates', 'nodes', 'deploy', 'cluster', 'command', 'ops', 'logs'];
 
 export const App: React.FC = () => {
@@ -120,6 +124,7 @@ export const App: React.FC = () => {
 
   const [preselectedDeployIds, setPreselectedDeployIds] = useState<string[]>([]);
   const [preselectedDispatchTemplateId, setPreselectedDispatchTemplateId] = useState<string | null>(null);
+  const [preloadedDispatchAttachments, setPreloadedDispatchAttachments] = useState<TemplateAttachmentRecord[]>([]);
   const [sessionFocus, setSessionFocus] = useState<{ nodeId: string; taskId?: string } | null>(null);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [syncingCluster, setSyncingCluster] = useState(false);
@@ -470,6 +475,7 @@ export const App: React.FC = () => {
     llm: { id: 'llm', label: 'LLM 模型中心', icon: Cpu, badge: templates.length || undefined },
     ops: { id: 'ops', label: '运维与备份', icon: Wrench },
     templates: { id: 'templates', label: '任务模板库', icon: FileText, badge: taskTemplates.length || undefined },
+    recon: { id: 'recon', label: '造弹工坊', icon: Crosshair },
     dispatch: { id: 'dispatch', label: isSimpleMode ? '一键开火' : '任务分发', icon: Send },
     sessions: { id: 'sessions', label: 'Agent 会话', icon: MessageSquare },
     reports: { id: 'reports', label: '报告中心', icon: FileSpreadsheet },
@@ -485,7 +491,7 @@ export const App: React.FC = () => {
     },
     {
       section: '任务编排',
-      items: [navById.templates, navById.dispatch],
+      items: [navById.templates, navById.recon, navById.dispatch],
     },
     {
       section: '战果与监控',
@@ -891,6 +897,16 @@ export const App: React.FC = () => {
             />
           )}
 
+          {tab === 'recon' && (
+            <ReconForgePage
+              onLoadBulletsToDispatch={(atts) => {
+                setPreloadedDispatchAttachments(atts);
+                navigateTab('dispatch');
+              }}
+              notify={notify}
+            />
+          )}
+
           {tab === 'dispatch' && (
             <DispatchPage
               nodes={nodes}
@@ -899,6 +915,8 @@ export const App: React.FC = () => {
               uiMode={uiMode}
               preselectedTemplateId={preselectedDispatchTemplateId}
               onClearPreselectedTemplate={() => setPreselectedDispatchTemplateId(null)}
+              preloadedAttachments={preloadedDispatchAttachments}
+              onClearPreloadedAttachments={() => setPreloadedDispatchAttachments([])}
               onNavigate={navigateTab}
               onOpenSession={openSession}
               onRefresh={refreshAll}

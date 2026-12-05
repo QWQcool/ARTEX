@@ -39,6 +39,7 @@ import {
   type NodeProxyManager,
 } from './node-proxy.js';
 import { runPreflight } from './preflight.js';
+import { ReconForgeManager, testShodanConnection } from './recon-forge.js';
 import { SSHConnection, shellQuote } from './ssh.js';
 import type { AutoSyncScheduler } from './scheduler.js';
 import {
@@ -66,8 +67,11 @@ import type {
   GatewayProtocol,
   LLMTemplateInput,
   NodeInput,
+  ReconConfigPatch,
+  ReconRunRequest,
   RemoteNodeTaskTemplate,
   ScopeKindMode,
+  SplitXlsxPartItem,
   Sub2ApiDiscoveredModel,
   Sub2ApiOverview,
   TargetGateMode,
@@ -82,6 +86,7 @@ import {
   extractCanonicalTargetsFromBuffer,
   extractCredentialsFromBuffer,
   extractScopesFromAttachmentBuffer,
+  inspectXlsxSheets,
   type CanonicalAssetTarget,
 } from './xlsx-scope.js';
 
@@ -187,10 +192,12 @@ export interface RouterDeps {
   artexClient: ArtexClient;
   orchestrator: FleetOrchestrator;
   scheduler?: AutoSyncScheduler;
+  reconForge?: ReconForgeManager;
 }
 
 export function createApiApp(deps: RouterDeps): express.Express {
   const { config, db, masterKey, tunnels, nodeProxies, artexClient, orchestrator, scheduler } = deps;
+  const reconForge = deps.reconForge ?? new ReconForgeManager(db, config);
   const app = express();
 
   const panelSecret = crypto
@@ -3988,6 +3995,292 @@ export function createApiApp(deps: RouterDeps): express.Express {
         void orchestrator.syncClusterQuiet(Array.from(touchedNodes));
       }
       res.json({ results });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // ── Recon & Ammo Forge (Shodan 6-Sheet Generator & Smart Multi-Sheet Splitter) ──
+  app.get('/api/recon/presets', (_req, res) => {
+    res.json({ presets: reconForge.getPresets() });
+  });
+
+  app.get('/api/recon/config', (_req, res) => {
+    res.json({ config: db.getReconConfig() });
+  });
+
+  app.put('/api/recon/config', (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const patch: ReconConfigPatch = {
+        shodan_api_key: typeof body.shodan_api_key === 'string' ? body.shodan_api_key : undefined,
+        shodan_base_url: typeof body.shodan_base_url === 'string' ? body.shodan_base_url : undefined,
+        proxy_url: typeof body.proxy_url === 'string' ? body.proxy_url : undefined,
+        default_exclude_cn:
+          typeof body.default_exclude_cn === 'boolean' ? body.default_exclude_cn : undefined,
+        default_exclude_ddns:
+          typeof body.default_exclude_ddns === 'boolean' ? body.default_exclude_ddns : undefined,
+        default_exclude_cn_entities:
+          typeof body.default_exclude_cn_entities === 'boolean'
+            ? body.default_exclude_cn_entities
+            : undefined,
+        default_dedup_pool:
+          typeof body.default_dedup_pool === 'boolean' ? body.default_dedup_pool : undefined,
+      };
+      const cfg = db.saveReconConfig(patch);
+      db.addLog({
+        level: 'info',
+        category: 'recon',
+        title: '更新造弹工坊 Shodan 与默认过滤配置',
+        detail: `key_set=${cfg.has_shodan_api_key} base=${cfg.shodan_base_url} proxy=${cfg.proxy_url ? 'set' : 'none'}`,
+      });
+      res.json({ config: cfg });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/recon/test-shodan', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const secrets = db.getReconSecrets();
+      const apiKey =
+        typeof body.shodan_api_key === 'string' && body.shodan_api_key.trim()
+          ? body.shodan_api_key.trim()
+          : secrets.shodan_api_key;
+      const baseUrl =
+        typeof body.shodan_base_url === 'string' && body.shodan_base_url.trim()
+          ? body.shodan_base_url.trim().replace(/\/+$/, '')
+          : secrets.shodan_base_url;
+      const proxyUrl =
+        typeof body.proxy_url === 'string'
+          ? body.proxy_url.trim()
+          : secrets.proxy_url;
+      if (!apiKey) {
+        res.status(400).json({ ok: false, error: '请先填写或保存 Shodan API Key' });
+        return;
+      }
+      const result = await testShodanConnection(apiKey, { baseUrl, proxyUrl: proxyUrl || undefined });
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/recon/runs', (req, res) => {
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 20));
+    res.json({ runs: db.listReconRuns(limit) });
+  });
+
+  app.get('/api/recon/runs/:id', (req, res) => {
+    const run = db.getReconRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: '测绘任务不存在' });
+      return;
+    }
+    res.json({ run });
+  });
+
+  app.post('/api/recon/runs', (req, res) => {
+    try {
+      const run = reconForge.startRun((req.body || {}) as ReconRunRequest);
+      res.status(201).json({ run });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/recon/runs/:id/cancel', (req, res) => {
+    const run = reconForge.cancelRun(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: '测绘任务不存在' });
+      return;
+    }
+    res.json({ run });
+  });
+
+  app.delete('/api/recon/runs/:id', (req, res) => {
+    const existing = db.getReconRun(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: '测绘任务不存在' });
+      return;
+    }
+    if (existing.status === 'running') {
+      reconForge.cancelRun(req.params.id);
+    }
+    db.deleteReconRun(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/recon/inspect-sheets', (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const attachmentId = typeof body.attachment_id === 'string' ? body.attachment_id.trim() : '';
+      if (!attachmentId) {
+        res.status(400).json({ error: '缺少 attachment_id 参数' });
+        return;
+      }
+      const att = db.getAttachment(attachmentId);
+      if (!att) {
+        res.status(404).json({ error: '附件不存在' });
+        return;
+      }
+      const resolved = resolveAttachmentPath(att.stored_path);
+      if (!resolved || !fs.existsSync(resolved)) {
+        res.status(404).json({ error: '附件文件丢失或路径无效' });
+        return;
+      }
+      const scopeMode = (typeof body.scope_mode === 'string' ? body.scope_mode : 'auto') as ScopeKindMode;
+      const buf = fs.readFileSync(resolved);
+      const sheets = inspectXlsxSheets(att.original_name, buf, scopeMode);
+      res.json({ attachment: att, sheets });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/recon/split-xlsx', (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const attachmentId = typeof body.attachment_id === 'string' ? body.attachment_id.trim() : '';
+      if (!attachmentId) {
+        res.status(400).json({ error: '缺少 attachment_id 参数' });
+        return;
+      }
+      const att = db.getAttachment(attachmentId);
+      if (!att) {
+        res.status(404).json({ error: '附件不存在' });
+        return;
+      }
+      const resolved = resolveAttachmentPath(att.stored_path);
+      if (!resolved || !fs.existsSync(resolved)) {
+        res.status(404).json({ error: '附件文件丢失或路径无效' });
+        return;
+      }
+
+      const rawSheets = Array.isArray(body.selected_sheets)
+        ? body.selected_sheets.map((s) => String(s).trim()).filter(Boolean)
+        : [];
+      const scopeMode = (typeof body.scope_mode === 'string' ? body.scope_mode : 'auto') as ScopeKindMode;
+      const chunkSize = Math.max(1, Math.min(500, Math.round(Number(body.chunk_size) || 30)));
+      const maxFiles = Math.max(1, Math.min(50, Math.round(Number(body.max_files) || 10)));
+      const dedupTargets = body.dedup_targets !== false;
+
+      const buf = fs.readFileSync(resolved);
+      const sheetSummary = inspectXlsxSheets(att.original_name, buf, scopeMode);
+      const selectedSheetsResolved =
+        rawSheets.length > 0
+          ? sheetSummary
+              .filter((s) => rawSheets.some((sel) => sel.toLowerCase() === s.name.toLowerCase()))
+              .map((s) => s.name)
+          : sheetSummary.filter((s) => !s.excluded_by_default).map((s) => s.name);
+
+      const canon = extractCanonicalTargetsFromBuffer(att.original_name, buf, scopeMode, {
+        selectedSheets: rawSheets.length > 0 ? rawSheets : undefined,
+        respectSmartSheetFilter: true,
+      });
+
+      if (!canon.parsed || canon.targets.length === 0) {
+        res.status(400).json({ error: '所选工作表中未解析出有效域名、IP 或 URL 目标' });
+        return;
+      }
+
+      const fileCreds = extractCredentialsFromBuffer(
+        att.original_name,
+        buf,
+        rawSheets.length > 0 ? rawSheets : undefined,
+      );
+
+      let freshTargets = canon.targets;
+      let skippedDuplicates = 0;
+      if (dedupTargets) {
+        const existingSet = db.findExistingAssetTargets(canon.targets.map((t) => t.key));
+        freshTargets = canon.targets.filter((t) => {
+          if (existingSet.has(t.key)) {
+            skippedDuplicates++;
+            return false;
+          }
+          return true;
+        });
+      }
+
+      if (freshTargets.length === 0) {
+        res.json({
+          parts: [],
+          total_targets: canon.targets.length,
+          fresh_targets: 0,
+          skipped_duplicates: skippedDuplicates,
+          truncated_targets: 0,
+          selected_sheets: selectedSheetsResolved,
+        });
+        return;
+      }
+
+      const maxUsableTargets = maxFiles * chunkSize;
+      const usableTargets = freshTargets.slice(0, maxUsableTargets);
+      const truncatedTargets = Math.max(0, freshTargets.length - usableTargets.length);
+
+      const rawBaseName =
+        typeof body.base_name === 'string' && body.base_name.trim()
+          ? body.base_name.trim()
+          : att.original_name.replace(/\.[^.]+$/, '') || 'assets';
+      const safeBase = sanitizeFilename(rawBaseName.replace(/\.xlsx$/i, ''));
+
+      const parts: SplitXlsxPartItem[] = [];
+      const totalParts = Math.ceil(usableTargets.length / chunkSize);
+
+      for (let i = 0; i < totalParts; i++) {
+        const chunk = usableTargets.slice(i * chunkSize, (i + 1) * chunkSize);
+        const partFileName = `${safeBase}_part${String(i + 1).padStart(2, '0')}.xlsx`;
+        const built = buildDeduplicatedAssetFile(partFileName, chunk, fileCreds);
+        const partId = crypto.randomUUID();
+        const partDir = path.join(config.attachmentsDir, partId);
+        fs.mkdirSync(partDir, { recursive: true });
+        const storedPath = path.join(partDir, sanitizeFilename(partFileName));
+        fs.writeFileSync(storedPath, built.buffer);
+        const sha256 = crypto.createHash('sha256').update(built.buffer).digest('hex');
+
+        const partAtt = db.addAttachment({
+          id: partId,
+          template_id: '',
+          original_name: partFileName,
+          stored_path: storedPath,
+          mime_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          size_bytes: built.buffer.length,
+          sha256,
+        });
+
+        const chunkCredCount = fileCreds.filter((c) => {
+          const dom = c.domain.trim().toLowerCase().replace(/:\d+$/, '');
+          return chunk.some(
+            (t) =>
+              t.scope_value.toLowerCase() === dom ||
+              t.display.toLowerCase().includes(dom),
+          );
+        }).length;
+
+        parts.push({
+          attachment: partAtt,
+          targets_count: chunk.length,
+          credentials_count: chunkCredCount,
+        });
+      }
+
+      db.addLog({
+        level: 'info',
+        category: 'recon',
+        title: `大表智能拆弹完成：${att.original_name}`,
+        detail: `sheets=${selectedSheetsResolved.join(',') || 'all'} fresh=${freshTargets.length} parts=${parts.length} skipped_dup=${skippedDuplicates}`,
+      });
+
+      res.json({
+        parts,
+        total_targets: canon.targets.length,
+        fresh_targets: freshTargets.length,
+        skipped_duplicates: skippedDuplicates,
+        truncated_targets: truncatedTargets,
+        selected_sheets: selectedSheetsResolved,
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }

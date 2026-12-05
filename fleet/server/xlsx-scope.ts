@@ -6,6 +6,7 @@ import type {
   AttachmentScopeParseResult,
   ScopeKindMode,
   TaskCredentialInput,
+  XlsxSheetSummary,
 } from './types.js';
 
 const MAX_ZIP_ENTRIES = 200;
@@ -135,15 +136,112 @@ function extractTextTags(xmlChunk: string): string {
   return parts.join('');
 }
 
-/** Extract all cell strings, inline strings, numeric/formula values, and hyperlinks from an .xlsx buffer. */
-export function extractTextTokensFromXlsx(buf: Buffer): string[] {
+interface ParsedXlsxSheet {
+  index: number;
+  name: string;
+  path: string;
+  rows: string[][];
+  tokens: string[];
+}
+
+const EXCLUDE_SHEET_RE = /(?:排除|exclude|excluded|blacklist|ignore|skip)/i;
+const META_SHEET_RE = /(?:概览|overview|summary|说明|readme|统计)/i;
+const CANDIDATE_SHEET_RE = /(?:全量候选|候选域名|all_?candidates|candidates)/i;
+
+export function classifySheetExclusion(
+  sheetName: string,
+  allSheetNames: string[],
+): { excluded: boolean; reason: string } {
+  const name = sheetName.trim();
+  if (!name) return { excluded: false, reason: '' };
+  if (EXCLUDE_SHEET_RE.test(name)) {
+    return { excluded: true, reason: '排除清单工作表' };
+  }
+  const hasNonMeta = allSheetNames.some((n) => {
+    const trimmed = n.trim();
+    return trimmed && !EXCLUDE_SHEET_RE.test(trimmed) && !META_SHEET_RE.test(trimmed);
+  });
+  if (META_SHEET_RE.test(name) && hasNonMeta) {
+    return { excluded: true, reason: '概览/统计表' };
+  }
+  const hasVerified = allSheetNames.some((n) => {
+    const trimmed = n.trim();
+    return trimmed && !EXCLUDE_SHEET_RE.test(trimmed) && !META_SHEET_RE.test(trimmed) && !CANDIDATE_SHEET_RE.test(trimmed);
+  });
+  if (CANDIDATE_SHEET_RE.test(name) && hasVerified) {
+    return { excluded: true, reason: '未验证的全量候选表' };
+  }
+  return { excluded: false, reason: '' };
+}
+
+function normalizeWorkbookRelTarget(rawTarget: string): string {
+  const cleaned = decodeXmlEntities(rawTarget).replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!cleaned) return '';
+  return cleaned.toLowerCase().startsWith('xl/') ? cleaned.toLowerCase() : `xl/${cleaned.toLowerCase()}`;
+}
+
+function parseSheetCellsAndTokens(
+  xml: string,
+  relsXml: string | undefined,
+  sharedStrings: string[],
+): { rows: string[][]; tokens: string[] } {
+  const rows: string[][] = [];
+  const tokens: string[] = [];
+
+  const rowRe = /<row\b[^>]*>([\s\S]*?)<\/row>/gi;
+  let rm: RegExpExecArray | null;
+  while ((rm = rowRe.exec(xml)) !== null) {
+    const rowBody = rm[1];
+    const rowCells: string[] = [];
+    let fallbackCol = 0;
+    const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi;
+    let cm: RegExpExecArray | null;
+    while ((cm = cellRe.exec(rowBody)) !== null) {
+      const attrs = cm[1] || '';
+      const body = cm[2] || '';
+      const refMatch = /\br\s*=\s*["']([A-Z]+)\d+["']/i.exec(attrs);
+      const colIdx = refMatch ? columnLettersToIndex(refMatch[1]) : fallbackCol;
+      fallbackCol = colIdx + 1;
+      while (rowCells.length <= colIdx) rowCells.push('');
+
+      const formulaMatch = /<f(?:\s[^>]*)?>([\s\S]*?)<\/f>/i.exec(body);
+      if (formulaMatch?.[1] && /https?:\/\//i.test(formulaMatch[1])) {
+        tokens.push(decodeXmlEntities(formulaMatch[1]).trim());
+      }
+
+      const val = resolveCellValue(attrs, body, sharedStrings);
+      rowCells[colIdx] = val;
+      if (val) tokens.push(val);
+    }
+    if (rowCells.some((c) => c.trim() !== '')) {
+      rows.push(rowCells);
+    }
+  }
+
+  if (relsXml) {
+    const relRe = /<Relationship\b([^>]*)\/?\s*>/gi;
+    let relm: RegExpExecArray | null;
+    while ((relm = relRe.exec(relsXml)) !== null) {
+      const attrs = relm[1] || '';
+      if (!/hyperlink/i.test(attrs)) continue;
+      const targetMatch = /\bTarget\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      if (targetMatch?.[1]) {
+        const href = decodeXmlEntities(targetMatch[1]).trim();
+        if (href) tokens.push(href);
+      }
+    }
+  }
+
+  return { rows, tokens };
+}
+
+function parseXlsxSheetsDetailed(buf: Buffer): ParsedXlsxSheet[] {
   const zip = readZipEntries(buf);
   const byLowerName = new Map<string, Buffer>();
   for (const [k, v] of zip.entries()) {
     byLowerName.set(k.replace(/\\/g, '/').toLowerCase(), v);
   }
 
-  // Shared strings table
   const sharedStrings: string[] = [];
   const ssBuf = byLowerName.get('xl/sharedstrings.xml');
   if (ssBuf) {
@@ -155,59 +253,166 @@ export function extractTextTokensFromXlsx(buf: Buffer): string[] {
     }
   }
 
-  const tokens: string[] = [];
-  for (const [name, content] of byLowerName.entries()) {
-    if (/^xl\/worksheets\/[^/]+\.xml$/i.test(name)) {
-      const xml = content.toString('utf8');
-      const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi;
-      let cm: RegExpExecArray | null;
-      while ((cm = cellRe.exec(xml)) !== null) {
-        const attrs = cm[1] || '';
-        const body = cm[2] || '';
-        const typeMatch = /\bt\s*=\s*["']([^"']+)["']/i.exec(attrs);
-        const cellType = typeMatch ? typeMatch[1] : '';
-
-        const formulaMatch = /<f(?:\s[^>]*)?>([\s\S]*?)<\/f>/i.exec(body);
-        if (formulaMatch?.[1] && /https?:\/\//i.test(formulaMatch[1])) {
-          tokens.push(decodeXmlEntities(formulaMatch[1]).trim());
-        }
-
-        if (cellType === 'inlineStr' || /<is\b/i.test(body)) {
-          const val = extractTextTags(body).trim();
-          if (val) tokens.push(val);
-          continue;
-        }
-
-        const vMatch = /<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/i.exec(body);
-        if (!vMatch) continue;
-        const rawVal = decodeXmlEntities(vMatch[1]).trim();
-        if (!rawVal) continue;
-
-        if (cellType === 's') {
-          const idx = Number.parseInt(rawVal, 10);
-          if (Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length) {
-            if (sharedStrings[idx]) tokens.push(sharedStrings[idx]);
-          }
-        } else {
-          tokens.push(rawVal);
-        }
-      }
-    } else if (/^xl\/worksheets\/_rels\/[^/]+\.xml\.rels$/i.test(name)) {
-      const xml = content.toString('utf8');
-      const relRe = /<Relationship\b([^>]*)\/?\s*>/gi;
-      let rm: RegExpExecArray | null;
-      while ((rm = relRe.exec(xml)) !== null) {
-        const attrs = rm[1] || '';
-        if (!/hyperlink/i.test(attrs)) continue;
-        const targetMatch = /\bTarget\s*=\s*["']([^"']+)["']/i.exec(attrs);
-        if (targetMatch?.[1]) {
-          tokens.push(decodeXmlEntities(targetMatch[1]).trim());
-        }
+  const relMap = new Map<string, string>();
+  const relsBuf = byLowerName.get('xl/_rels/workbook.xml.rels');
+  if (relsBuf) {
+    const relsXml = relsBuf.toString('utf8');
+    const relRe = /<Relationship\b([^>]*)\/?\s*>/gi;
+    let rm: RegExpExecArray | null;
+    while ((rm = relRe.exec(relsXml)) !== null) {
+      const attrs = rm[1] || '';
+      const idMatch = /\bId\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      const targetMatch = /\bTarget\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      if (idMatch?.[1] && targetMatch?.[1]) {
+        relMap.set(idMatch[1], normalizeWorkbookRelTarget(targetMatch[1]));
       }
     }
   }
 
-  return tokens;
+  const sheetEntries: Array<{ name: string; path: string }> = [];
+  const wbBuf = byLowerName.get('xl/workbook.xml');
+  if (wbBuf) {
+    const wbXml = wbBuf.toString('utf8');
+    const sheetTagRe = /<sheet\b([^>]*)\/?\s*>/gi;
+    let sm: RegExpExecArray | null;
+    while ((sm = sheetTagRe.exec(wbXml)) !== null) {
+      const attrs = sm[1] || '';
+      const nameMatch = /\bname\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      const ridMatch = /\br:id\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      if (!ridMatch?.[1]) continue;
+      const targetPath = relMap.get(ridMatch[1]);
+      if (targetPath && byLowerName.has(targetPath)) {
+        sheetEntries.push({
+          name: nameMatch?.[1] ? decodeXmlEntities(nameMatch[1]) : `Sheet${sheetEntries.length + 1}`,
+          path: targetPath,
+        });
+      }
+    }
+  }
+
+  if (sheetEntries.length === 0) {
+    const fallbackPaths = Array.from(byLowerName.keys())
+      .filter((k) => /^xl\/worksheets\/[^/]+\.xml$/i.test(k))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    fallbackPaths.forEach((p, idx) => {
+      sheetEntries.push({ name: `Sheet${idx + 1}`, path: p });
+    });
+  }
+
+  return sheetEntries.map((entry, idx) => {
+    const xml = byLowerName.get(entry.path)?.toString('utf8') || '';
+    const relsPath = entry.path.replace(/^xl\/worksheets\/([^/]+)$/i, 'xl/worksheets/_rels/$1.rels');
+    const relsXml = byLowerName.get(relsPath)?.toString('utf8');
+    const { rows, tokens } = parseSheetCellsAndTokens(xml, relsXml, sharedStrings);
+    return {
+      index: idx,
+      name: entry.name,
+      path: entry.path,
+      rows,
+      tokens,
+    };
+  });
+}
+
+function selectSheetsForExtraction(
+  sheets: ParsedXlsxSheet[],
+  selectedSheetNames?: string[],
+  respectSmartFilter = true,
+): { kept: ParsedXlsxSheet[]; skippedNames: string[] } {
+  if (selectedSheetNames && selectedSheetNames.length > 0) {
+    const wanted = new Set(selectedSheetNames.map((s) => s.trim().toLowerCase()).filter(Boolean));
+    const kept = sheets.filter((s) => wanted.has(s.name.trim().toLowerCase()));
+    const skippedNames = sheets.filter((s) => !wanted.has(s.name.trim().toLowerCase())).map((s) => s.name);
+    return { kept, skippedNames };
+  }
+
+  if (respectSmartFilter && sheets.length >= 2) {
+    const allNames = sheets.map((s) => s.name);
+    const kept: ParsedXlsxSheet[] = [];
+    const skippedNames: string[] = [];
+    for (const s of sheets) {
+      const cls = classifySheetExclusion(s.name, allNames);
+      if (cls.excluded) skippedNames.push(s.name);
+      else kept.push(s);
+    }
+    if (kept.length > 0) {
+      return { kept, skippedNames };
+    }
+  }
+
+  return { kept: sheets, skippedNames: [] };
+}
+
+function extractTextTokensFromXlsxWithMeta(
+  buf: Buffer,
+  selectedSheetNames?: string[],
+  respectSmartFilter = true,
+): { tokens: string[]; skippedSheets: string[] } {
+  const sheets = parseXlsxSheetsDetailed(buf);
+  const { kept, skippedNames } = selectSheetsForExtraction(sheets, selectedSheetNames, respectSmartFilter);
+  return {
+    tokens: kept.flatMap((s) => s.tokens),
+    skippedSheets: skippedNames,
+  };
+}
+
+/** Extract all cell strings, inline strings, numeric/formula values, and hyperlinks from an .xlsx buffer. */
+export function extractTextTokensFromXlsx(
+  buf: Buffer,
+  selectedSheetNames?: string[],
+  respectSmartFilter = true,
+): string[] {
+  return extractTextTokensFromXlsxWithMeta(buf, selectedSheetNames, respectSmartFilter).tokens;
+}
+
+/** Inspect sheet names, row counts, target counts and smart exclusion classifications in an .xlsx/.csv file. */
+export function inspectXlsxSheets(
+  fileName: string,
+  buf: Buffer,
+  scopeMode: ScopeKindMode = 'auto',
+): XlsxSheetSummary[] {
+  const lower = fileName.trim().toLowerCase();
+  const isZipMagic = buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
+  if (!lower.endsWith('.xlsx') && !lower.endsWith('.xlsm') && !isZipMagic) {
+    const rows = extractTableRowsFromBuffer(fileName, buf);
+    const canon = extractCanonicalTargetsFromBuffer(fileName, buf, scopeMode, { respectSmartSheetFilter: false });
+    return [
+      {
+        index: 0,
+        name: fileName || 'Sheet1',
+        path: 'text',
+        row_count: rows.length,
+        target_count: canon.targets.length,
+        excluded_by_default: false,
+        exclude_reason: '',
+        sample_headers: (rows[0] || []).slice(0, 8),
+      },
+    ];
+  }
+
+  const sheets = parseXlsxSheetsDetailed(buf);
+  const allNames = sheets.map((s) => s.name);
+  const applySmart = sheets.length >= 2;
+
+  return sheets.map((s) => {
+    const rawCands = extractRawTargetCandidates(s.tokens);
+    const keys = new Set<string>();
+    for (const raw of rawCands) {
+      const c = canonicalizeAssetTarget(raw, scopeMode);
+      if (c) keys.add(c.key);
+    }
+    const cls = applySmart ? classifySheetExclusion(s.name, allNames) : { excluded: false, reason: '' };
+    return {
+      index: s.index,
+      name: s.name,
+      path: s.path,
+      row_count: s.rows.length,
+      target_count: keys.size,
+      excluded_by_default: cls.excluded,
+      exclude_reason: cls.reason,
+      sample_headers: (s.rows[0] || []).slice(0, 8),
+    };
+  });
 }
 
 export interface CanonicalAssetTarget {
@@ -321,46 +526,18 @@ function parseCsvRows(text: string): string[][] {
 }
 
 /** Extract column-aligned 2D rows from an .xlsx/.xlsm, .csv, or .tsv buffer. */
-export function extractTableRowsFromBuffer(fileName: string, buf: Buffer): string[][] {
+export function extractTableRowsFromBuffer(
+  fileName: string,
+  buf: Buffer,
+  selectedSheetNames?: string[],
+  respectSmartFilter = true,
+): string[][] {
   const lower = fileName.trim().toLowerCase();
   const isZipMagic = buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
   if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm') || isZipMagic) {
-    const zip = readZipEntries(buf);
-    const byLowerName = new Map<string, Buffer>();
-    for (const [k, v] of zip.entries()) {
-      byLowerName.set(k.replace(/\\/g, '/').toLowerCase(), v);
-    }
-    const sharedStrings = parseSharedStringsTable(byLowerName);
-    const sheetNames = Array.from(byLowerName.keys())
-      .filter((k) => /^xl\/worksheets\/[^/]+\.xml$/i.test(k))
-      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-
-    const rows: string[][] = [];
-    for (const name of sheetNames) {
-      const xml = byLowerName.get(name)!.toString('utf8');
-      const rowRe = /<row\b[^>]*>([\s\S]*?)<\/row>/gi;
-      let rm: RegExpExecArray | null;
-      while ((rm = rowRe.exec(xml)) !== null) {
-        const rowBody = rm[1];
-        const rowCells: string[] = [];
-        let fallbackCol = 0;
-        const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi;
-        let cm: RegExpExecArray | null;
-        while ((cm = cellRe.exec(rowBody)) !== null) {
-          const attrs = cm[1] || '';
-          const body = cm[2] || '';
-          const refMatch = /\br\s*=\s*["']([A-Z]+)\d+["']/i.exec(attrs);
-          const colIdx = refMatch ? columnLettersToIndex(refMatch[1]) : fallbackCol;
-          fallbackCol = colIdx + 1;
-          while (rowCells.length <= colIdx) rowCells.push('');
-          rowCells[colIdx] = resolveCellValue(attrs, body, sharedStrings);
-        }
-        if (rowCells.some((c) => c.trim() !== '')) {
-          rows.push(rowCells);
-        }
-      }
-    }
-    return rows;
+    const sheets = parseXlsxSheetsDetailed(buf);
+    const { kept } = selectSheetsForExtraction(sheets, selectedSheetNames, respectSmartFilter);
+    return kept.flatMap((s) => s.rows);
   }
 
   const text = buf.toString('utf8').replace(/^\uFEFF/, '');
@@ -411,10 +588,14 @@ function normalizeCredentialDomain(raw: string): string {
 }
 
 /** Extract structured credentials from .xlsx/.csv/.tsv files that declare username & password header columns. */
-export function extractCredentialsFromBuffer(fileName: string, buf: Buffer): TaskCredentialInput[] {
+export function extractCredentialsFromBuffer(
+  fileName: string,
+  buf: Buffer,
+  selectedSheetNames?: string[],
+): TaskCredentialInput[] {
   let rows: string[][];
   try {
-    rows = extractTableRowsFromBuffer(fileName, buf);
+    rows = extractTableRowsFromBuffer(fileName, buf, selectedSheetNames, true);
   } catch {
     return [];
   }
@@ -452,7 +633,7 @@ export function extractCredentialsFromBuffer(fileName: string, buf: Buffer): Tas
 
   let fallbackTarget = '';
   try {
-    const canon = extractCanonicalTargetsFromBuffer(fileName, buf, 'auto');
+    const canon = extractCanonicalTargetsFromBuffer(fileName, buf, 'auto', { selectedSheets: selectedSheetNames });
     if (canon.targets.length > 0) {
       fallbackTarget = normalizeCredentialDomain(canon.targets[0].display) || canon.targets[0].scope_value;
     }
@@ -637,10 +818,16 @@ export function canonicalizeAssetTarget(
   };
 }
 
+export interface ExtractTargetsOptions {
+  selectedSheets?: string[];
+  respectSmartSheetFilter?: boolean;
+}
+
 export function extractCanonicalTargetsFromBuffer(
   fileName: string,
   buf: Buffer,
   scopeMode: ScopeKindMode = 'auto',
+  options?: ExtractTargetsOptions,
 ): CanonicalExtractResult {
   const lower = fileName.trim().toLowerCase();
   const isZipMagic =
@@ -665,8 +852,19 @@ export function extractCanonicalTargetsFromBuffer(
   }
 
   try {
-    const texts =
-      isXlsx || isZipMagic ? extractTextTokensFromXlsx(buf) : textTableCells(lower, buf);
+    let texts: string[];
+    let skippedSheets: string[] = [];
+    if (isXlsx || isZipMagic) {
+      const meta = extractTextTokensFromXlsxWithMeta(
+        buf,
+        options?.selectedSheets,
+        options?.respectSmartSheetFilter ?? true,
+      );
+      texts = meta.tokens;
+      skippedSheets = meta.skippedSheets;
+    } else {
+      texts = textTableCells(lower, buf);
+    }
     const rawTargets = extractRawTargetCandidates(texts);
     const seenKeys = new Set<string>();
     const targets: CanonicalAssetTarget[] = [];
@@ -687,6 +885,11 @@ export function extractCanonicalTargetsFromBuffer(
       }
     }
 
+    const skipSuffix =
+      skippedSheets.length > 0 && !options?.selectedSheets?.length
+        ? `（已自动忽略：${skippedSheets.join('、')}）`
+        : '';
+
     return {
       parsed: true,
       targets,
@@ -694,8 +897,8 @@ export function extractCanonicalTargetsFromBuffer(
       rawCount,
       note:
         targets.length > 0
-          ? `已解析 ${targets.length} 条去重目标（${scopeMap.size} 条 Scope）`
-          : '未在文件中识别出有效域名/IP/CIDR，将上传原文件交由 Agent 自行读取',
+          ? `已解析 ${targets.length} 条去重目标（${scopeMap.size} 条 Scope）${skipSuffix}`
+          : `未在文件中识别出有效域名/IP/CIDR，将上传原文件交由 Agent 自行读取${skipSuffix}`,
     };
   } catch {
     return {
@@ -813,6 +1016,169 @@ function colIndexToLetter(idx: number): string {
     n = Math.floor((n - 1) / 26);
   }
   return out;
+}
+
+export interface XlsxSheetInput {
+  name: string;
+  headers: string[];
+  rows: Array<Array<string | number | boolean | null | undefined>>;
+}
+
+function sanitizeUniqueSheetNames(names: string[]): string[] {
+  const used = new Set<string>();
+  return names.map((raw, idx) => {
+    let base = cleanXmlText(raw || '').replace(/[\\/?*[\]:]/g, '').trim().replace(/^'+|'+$/g, '');
+    if (!base) base = `Sheet${idx + 1}`;
+    base = base.slice(0, 31).trim() || `Sheet${idx + 1}`;
+    let candidate = base;
+    let suffix = 2;
+    while (used.has(candidate.toLowerCase())) {
+      const tag = `_${suffix++}`;
+      candidate = `${base.slice(0, 31 - tag.length)}${tag}`;
+    }
+    used.add(candidate.toLowerCase());
+    return candidate;
+  });
+}
+
+function buildStyledWorksheetXml(
+  headers: string[],
+  rows: Array<Array<string | number | boolean | null | undefined>>,
+): string {
+  if (rows.length >= 1048576) throw new Error('数据超过 Excel 单表行数限制，请使用 CSV 导出');
+  if (headers.length > 16384) throw new Error('数据超过 Excel 单表列数限制');
+
+  const parts: string[] = [];
+  if (headers.length > 0) {
+    const hCells = headers
+      .map((val, cIdx) => {
+        const ref = `${colIndexToLetter(cIdx)}1`;
+        const text = String(val ?? '');
+        if (text.length > 32767) throw new Error(`表头 ${ref} 超过 32767 字符限制`);
+        return `<c r="${ref}" s="1" t="inlineStr"><is><t xml:space="preserve">${escapeXmlValue(text)}</t></is></c>`;
+      })
+      .join('');
+    parts.push(`<row r="1">${hCells}</row>`);
+  }
+
+  const rowOffset = headers.length > 0 ? 2 : 1;
+  rows.forEach((row, rIdx) => {
+    if (row.length > 16384) throw new Error('数据超过 Excel 单表列数限制');
+    const rowNum = rIdx + rowOffset;
+    const cellsXml = row
+      .map((rawVal, cIdx) => {
+        const ref = `${colIndexToLetter(cIdx)}${rowNum}`;
+        if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+          return `<c r="${ref}"><v>${rawVal}</v></c>`;
+        }
+        const value = rawVal === null || rawVal === undefined ? '' : String(rawVal);
+        if (value.length > 32767) throw new Error(`单元格 ${ref} 超过 Excel 的 32767 字符限制，请使用 CSV`);
+        return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${escapeXmlValue(value)}</t></is></c>`;
+      })
+      .join('');
+    parts.push(`<row r="${rowNum}">${cellsXml}</row>`);
+  });
+
+  return (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    `<sheetData>${parts.join('')}</sheetData>` +
+    '</worksheet>'
+  );
+}
+
+/** Build a zero-dependency styled multi-sheet OpenXML .xlsx workbook readable by Excel, LibreOffice & ArtexFleet. */
+export function buildMultiSheetXlsxBuffer(sheets: XlsxSheetInput[]): Buffer {
+  if (!sheets || sheets.length === 0) {
+    throw new Error('至少需要 1 个工作表');
+  }
+  const sheetNames = sanitizeUniqueSheetNames(sheets.map((s) => s.name));
+
+  const stylesXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    '<fonts count="2">' +
+    '<font><sz val="10"/><name val="Arial"/></font>' +
+    '<font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Arial"/></font>' +
+    '</fonts>' +
+    '<fills count="3">' +
+    '<fill><patternFill patternType="none"/></fill>' +
+    '<fill><patternFill patternType="gray125"/></fill>' +
+    '<fill><patternFill patternType="solid"><fgColor rgb="FF1F4E78"/><bgColor indexed="64"/></patternFill></fill>' +
+    '</fills>' +
+    '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+    '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+    '<cellXfs count="2">' +
+    '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+    '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>' +
+    '</cellXfs>' +
+    '</styleSheet>';
+
+  const overrideEntries = sheets
+    .map(
+      (_s, idx) =>
+        `<Override PartName="/xl/worksheets/sheet${idx + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`,
+    )
+    .join('');
+
+  const contentTypesXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Default Extension="xml" ContentType="application/xml"/>' +
+    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+    '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+    `${overrideEntries}` +
+    '</Types>';
+
+  const rootRelsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+    '</Relationships>';
+
+  const sheetTagsXml = sheetNames
+    .map((name, idx) => `<sheet name="${escapeXmlValue(name)}" sheetId="${idx + 1}" r:id="rId${idx + 1}"/>`)
+    .join('');
+
+  const workbookXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+    `<sheets>${sheetTagsXml}</sheets>` +
+    '</workbook>';
+
+  const wbRelsXml =
+    sheets
+      .map(
+        (_s, idx) =>
+          `<Relationship Id="rId${idx + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${idx + 1}.xml"/>`,
+      )
+      .join('') +
+    `<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`;
+
+  const workbookRelsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    `${wbRelsXml}` +
+    '</Relationships>';
+
+  const zipEntries: Array<{ name: string; data: Buffer }> = [
+    { name: '[Content_Types].xml', data: Buffer.from(contentTypesXml, 'utf8') },
+    { name: '_rels/.rels', data: Buffer.from(rootRelsXml, 'utf8') },
+    { name: 'xl/workbook.xml', data: Buffer.from(workbookXml, 'utf8') },
+    { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(workbookRelsXml, 'utf8') },
+    { name: 'xl/styles.xml', data: Buffer.from(stylesXml, 'utf8') },
+  ];
+
+  sheets.forEach((s, idx) => {
+    zipEntries.push({
+      name: `xl/worksheets/sheet${idx + 1}.xml`,
+      data: Buffer.from(buildStyledWorksheetXml(s.headers, s.rows), 'utf8'),
+    });
+  });
+
+  return buildStoreZipBuffer(zipEntries);
 }
 
 /** Build a zero-dependency valid OpenXML .xlsx spreadsheet readable by Excel, LibreOffice & extractTextTokensFromXlsx. */
@@ -958,6 +1324,7 @@ export function extractScopesFromAttachmentBuffer(
   fileName: string,
   buf: Buffer,
   scopeMode: ScopeKindMode = 'auto',
+  options?: ExtractTargetsOptions,
 ): AttachmentScopeParseResult {
   const lower = fileName.trim().toLowerCase();
   const isZipMagic = buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
@@ -982,11 +1349,26 @@ export function extractScopesFromAttachmentBuffer(
   }
 
   try {
-    const texts = isXlsx || isZipMagic
-      ? extractTextTokensFromXlsx(buf)
-      : textTableCells(lower, buf);
+    let texts: string[];
+    let skippedSheets: string[] = [];
+    if (isXlsx || isZipMagic) {
+      const meta = extractTextTokensFromXlsxWithMeta(
+        buf,
+        options?.selectedSheets,
+        options?.respectSmartSheetFilter ?? true,
+      );
+      texts = meta.tokens;
+      skippedSheets = meta.skippedSheets;
+    } else {
+      texts = textTableCells(lower, buf);
+    }
 
     const extracted = extractScopesFromText(texts, scopeMode);
+    const skipSuffix =
+      skippedSheets.length > 0 && !options?.selectedSheets?.length
+        ? `（已自动忽略：${skippedSheets.join('、')}）`
+        : '';
+
     if (extracted.scopes.length === 0) {
       return {
         parsed: true,
@@ -994,7 +1376,7 @@ export function extractScopesFromAttachmentBuffer(
         raw_targets_count: 0,
         sample_targets: [],
         fallback_to_agent: true,
-        note: '未在文件中识别出有效域名/IP/CIDR，将上传原文件交由 Agent 自行读取',
+        note: `未在文件中识别出有效域名/IP/CIDR，将上传原文件交由 Agent 自行读取${skipSuffix}`,
       };
     }
 
@@ -1004,7 +1386,7 @@ export function extractScopesFromAttachmentBuffer(
       raw_targets_count: extracted.rawCount,
       sample_targets: extracted.sampleTargets,
       fallback_to_agent: false,
-      note: `已自动解析 ${extracted.scopes.length} 条 Scope`,
+      note: `已自动解析 ${extracted.scopes.length} 条 Scope${skipSuffix}`,
     };
   } catch {
     return {

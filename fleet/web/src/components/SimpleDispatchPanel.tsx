@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Clock,
   Cpu,
+  Crosshair,
   Download,
   FileSpreadsheet,
   KeyRound,
@@ -64,6 +65,8 @@ interface SimpleDispatchPanelProps {
   loadingCategories?: boolean;
   preselectedTemplateId?: string | null;
   onClearPreselectedTemplate?: () => void;
+  preloadedAttachments?: TemplateAttachmentRecord[];
+  onClearPreloadedAttachments?: () => void;
   onNavigate?: (tab: NavTab) => void;
   onOpenSession: (nodeId: string, taskId?: string) => void;
   onRefresh: () => Promise<void>;
@@ -129,6 +132,8 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
   loadingCategories = false,
   preselectedTemplateId,
   onClearPreselectedTemplate,
+  preloadedAttachments,
+  onClearPreloadedAttachments,
   onNavigate,
   onOpenSession,
   onRefresh,
@@ -310,6 +315,27 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
     },
     [],
   );
+
+  useEffect(() => {
+    if (!preloadedAttachments || preloadedAttachments.length === 0) return;
+    const atts = [...preloadedAttachments];
+    onClearPreloadedAttachments?.();
+    void (async () => {
+      const inspectMap = await inspectUploaded(
+        atts.map((a) => a.id),
+        draft.scope_mode,
+        dedupTargets,
+      );
+      setStagedFiles((prev) => {
+        const existingIds = new Set(prev.map((s) => s.attachment.id));
+        const additions = atts
+          .filter((a) => !existingIds.has(a.id))
+          .map((att) => ({ attachment: att, inspect: inspectMap[att.id] }));
+        return [...prev, ...additions];
+      });
+      notify('success', `已从造弹工坊装填 ${atts.length} 份 .xlsx 子弹到弹药库`);
+    })();
+  }, [preloadedAttachments, onClearPreloadedAttachments, inspectUploaded, draft.scope_mode, dedupTargets, notify]);
 
   const handleUploadFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -830,10 +856,21 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
               <span className="text-[11px] font-mono px-2 py-1 rounded bg-surface border border-line text-ink-muted">
                 队列 {pendingQueueFiles}/{queueCap}
               </span>
+              {onNavigate && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('recon')}
+                  className={`px-3 py-2 inline-flex items-center gap-1.5 text-xs ${BTN_SECONDARY}`}
+                  title="打开造弹工坊：从 Shodan 生成 6-Sheet .xlsx 或把大表拆成多份小子弹"
+                >
+                  <Crosshair className="w-3.5 h-3.5 text-brand-fg" />
+                  造弹 / 拆大表
+                </button>
+              )}
               <button
                 type="button"
                 disabled={uploading}

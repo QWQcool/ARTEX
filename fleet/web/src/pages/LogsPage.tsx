@@ -34,6 +34,7 @@ const CATEGORY_LABELS: Record<FleetLogCategory, string> = {
   session: 'Agent 会话',
   sync: '巡检同步',
   node: '节点管理',
+  recon: '造弹工坊',
   system: '系统设置',
 };
 

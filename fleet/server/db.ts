@@ -39,6 +39,15 @@ import type {
   NodeSnapshotRecord,
   NodeStatus,
   OsInfo,
+  ReconConfigPatch,
+  ReconConfigPublic,
+  ReconConfigSecrets,
+  ReconFunnelStats,
+  ReconPresetId,
+  ReconRunRecord,
+  ReconRunRequest,
+  ReconRunStatus,
+  ReconRunSummary,
   ScopeKindMode,
   SessionIndexRecord,
   Sub2ApiConfigPatch,
@@ -514,6 +523,36 @@ export class FleetDB {
     if (!existingSessCols.has('milestones_json')) {
       this.db.exec("ALTER TABLE session_index ADD COLUMN milestones_json TEXT NOT NULL DEFAULT '[]'");
     }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS recon_runs (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preset TEXT NOT NULL DEFAULT 'custom',
+        status TEXT NOT NULL DEFAULT 'running',
+        stage TEXT NOT NULL DEFAULT 'queued',
+        progress_note TEXT NOT NULL DEFAULT '',
+        config_json TEXT NOT NULL DEFAULT '{}',
+        funnel_json TEXT NOT NULL DEFAULT '{}',
+        summary_json TEXT NOT NULL DEFAULT '{}',
+        attachment_id TEXT NOT NULL DEFAULT '',
+        file_name TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_recon_runs_created ON recon_runs(created_at DESC);
+    `);
+
+    const restartTs = nowIso();
+    this.db
+      .prepare(
+        "UPDATE recon_runs SET status = 'failed', error = '服务重启导致测绘任务中断', finished_at = ?, updated_at = ? WHERE status = 'running'",
+      )
+      .run(restartTs, restartTs);
+
     this.normalizeSingleDefaultLlmTemplate();
   }
 
@@ -1360,6 +1399,78 @@ export class FleetDB {
     }
 
     return this.getSub2ApiConfig();
+  }
+
+  getReconSecrets(): ReconConfigSecrets {
+    const rows = this.db
+      .prepare(
+        `SELECT key, value FROM settings WHERE key IN (
+          'recon_shodan_api_key_enc',
+          'recon_shodan_base_url',
+          'recon_proxy_url',
+          'recon_default_exclude_cn',
+          'recon_default_exclude_ddns',
+          'recon_default_exclude_cn_entities',
+          'recon_default_dedup_pool'
+        )`,
+      )
+      .all() as Array<{ key: string; value: string }>;
+    const map = new Map(rows.map((r) => [r.key, r.value]));
+    return {
+      shodan_api_key: this.dec(map.get('recon_shodan_api_key_enc') || ''),
+      shodan_base_url: map.get('recon_shodan_base_url') || 'https://api.shodan.io',
+      proxy_url: map.get('recon_proxy_url') || '',
+      default_exclude_cn: map.get('recon_default_exclude_cn') !== 'false',
+      default_exclude_ddns: map.get('recon_default_exclude_ddns') !== 'false',
+      default_exclude_cn_entities: map.get('recon_default_exclude_cn_entities') !== 'false',
+      default_dedup_pool: map.get('recon_default_dedup_pool') !== 'false',
+    };
+  }
+
+  getReconConfig(): ReconConfigPublic {
+    const s = this.getReconSecrets();
+    return {
+      has_shodan_api_key: s.shodan_api_key !== '',
+      shodan_api_key_hint: maskSecret(s.shodan_api_key),
+      shodan_base_url: s.shodan_base_url,
+      proxy_url: s.proxy_url,
+      default_exclude_cn: s.default_exclude_cn,
+      default_exclude_ddns: s.default_exclude_ddns,
+      default_exclude_cn_entities: s.default_exclude_cn_entities,
+      default_dedup_pool: s.default_dedup_pool,
+    };
+  }
+
+  saveReconConfig(patch: ReconConfigPatch): ReconConfigPublic {
+    const current = this.getReconSecrets();
+    const ts = nowIso();
+    const stmt = this.db.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    );
+    const nextBaseUrl =
+      patch.shodan_base_url !== undefined
+        ? (patch.shodan_base_url.trim().replace(/\/+$/, '') || 'https://api.shodan.io')
+        : current.shodan_base_url;
+    const nextProxy = patch.proxy_url !== undefined ? patch.proxy_url.trim() : current.proxy_url;
+    const exCn = patch.default_exclude_cn !== undefined ? Boolean(patch.default_exclude_cn) : current.default_exclude_cn;
+    const exDdns = patch.default_exclude_ddns !== undefined ? Boolean(patch.default_exclude_ddns) : current.default_exclude_ddns;
+    const exEnt = patch.default_exclude_cn_entities !== undefined ? Boolean(patch.default_exclude_cn_entities) : current.default_exclude_cn_entities;
+    const dedup = patch.default_dedup_pool !== undefined ? Boolean(patch.default_dedup_pool) : current.default_dedup_pool;
+
+    stmt.run('recon_shodan_base_url', nextBaseUrl, ts);
+    stmt.run('recon_proxy_url', nextProxy, ts);
+    stmt.run('recon_default_exclude_cn', exCn ? 'true' : 'false', ts);
+    stmt.run('recon_default_exclude_ddns', exDdns ? 'true' : 'false', ts);
+    stmt.run('recon_default_exclude_cn_entities', exEnt ? 'true' : 'false', ts);
+    stmt.run('recon_default_dedup_pool', dedup ? 'true' : 'false', ts);
+
+    if (patch.shodan_api_key !== undefined) {
+      const k = patch.shodan_api_key.trim();
+      stmt.run('recon_shodan_api_key_enc', k ? this.enc(k) : '', ts);
+    }
+
+    return this.getReconConfig();
   }
 
   addDispatchRecord(record: Omit<DispatchRecord, 'id' | 'created_at'>): DispatchRecord {
@@ -2550,5 +2661,145 @@ export class FleetDB {
     }
     const info = this.db.prepare('DELETE FROM dispatched_asset_targets').run();
     return Number(info.changes);
+  }
+
+  private toReconRunRecord(row: Row): ReconRunRecord {
+    const emptyFunnel: ReconFunnelStats = {
+      shodan_queries_run: 0,
+      raw_shodan_candidates: 0,
+      seed_candidates: 0,
+      dedup_skipped_count: 0,
+      excluded_cn_region_count: 0,
+      excluded_ddns_count: 0,
+      excluded_cn_entities_count: 0,
+      excluded_tld_count: 0,
+      candidate_domains_total: 0,
+      subdomain_queries: 0,
+      resolved_hosts: 0,
+      probed_endpoints: 0,
+      verified_instances: 0,
+      verified_domains: 0,
+    };
+    const emptySummary: ReconRunSummary = {
+      warnings: [],
+      auth_breakdown: {},
+      top_versions: [],
+      top_countries: [],
+      top20: [],
+      excluded_sample: [],
+    };
+    const rawPreset = String(row.preset || 'custom');
+    const preset: ReconPresetId =
+      rawPreset === 'n8n' ||
+      rawPreset === 'dify' ||
+      rawPreset === 'openwebui' ||
+      rawPreset === 'grafana' ||
+      rawPreset === 'custom'
+        ? rawPreset
+        : 'custom';
+    const rawStatus = String(row.status || 'running');
+    const status: ReconRunStatus =
+      rawStatus === 'completed' || rawStatus === 'failed' || rawStatus === 'cancelled'
+        ? rawStatus
+        : 'running';
+
+    return {
+      id: String(row.id),
+      title: String(row.title || ''),
+      preset,
+      status,
+      stage: String(row.stage || ''),
+      progress_note: String(row.progress_note || ''),
+      config: parseJsonObject<ReconRunRequest>(row.config_json, {}),
+      funnel: { ...emptyFunnel, ...parseJsonObject<Partial<ReconFunnelStats>>(row.funnel_json, {}) },
+      summary: { ...emptySummary, ...parseJsonObject<Partial<ReconRunSummary>>(row.summary_json, {}) },
+      attachment_id: String(row.attachment_id || ''),
+      file_name: String(row.file_name || ''),
+      error: String(row.error || ''),
+      created_at: String(row.created_at || ''),
+      updated_at: String(row.updated_at || ''),
+      finished_at: String(row.finished_at || ''),
+    };
+  }
+
+  createReconRun(input: {
+    id?: string;
+    title: string;
+    preset: ReconPresetId;
+    config: ReconRunRequest;
+    progress_note?: string;
+  }): ReconRunRecord {
+    const id = input.id || crypto.randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO recon_runs (
+          id, title, preset, status, stage, progress_note,
+          config_json, funnel_json, summary_json,
+          attachment_id, file_name, error, created_at, updated_at, finished_at
+        ) VALUES (?, ?, ?, 'running', 'queued', ?, ?, '{}', '{}', '', '', '', ?, ?, '')`,
+      )
+      .run(id, input.title, input.preset, input.progress_note || '排队中', JSON.stringify(input.config || {}), ts, ts);
+    return this.getReconRun(id)!;
+  }
+
+  updateReconRun(
+    id: string,
+    patch: Partial<{
+      status: ReconRunStatus;
+      stage: string;
+      progress_note: string;
+      funnel: ReconFunnelStats;
+      summary: ReconRunSummary;
+      attachment_id: string;
+      file_name: string;
+      error: string;
+      finished_at: string;
+    }>,
+  ): ReconRunRecord | null {
+    const row = this.db.prepare('SELECT * FROM recon_runs WHERE id = ?').get(id) as Row | undefined;
+    if (!row) return null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE recon_runs SET
+          status = ?, stage = ?, progress_note = ?,
+          funnel_json = ?, summary_json = ?,
+          attachment_id = ?, file_name = ?, error = ?,
+          updated_at = ?, finished_at = ?
+        WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? String(row.status),
+        patch.stage ?? String(row.stage),
+        patch.progress_note ?? String(row.progress_note),
+        patch.funnel ? JSON.stringify(patch.funnel) : String(row.funnel_json),
+        patch.summary ? JSON.stringify(patch.summary) : String(row.summary_json),
+        patch.attachment_id ?? String(row.attachment_id),
+        patch.file_name ?? String(row.file_name),
+        patch.error ?? String(row.error),
+        ts,
+        patch.finished_at ?? String(row.finished_at),
+        id,
+      );
+    return this.getReconRun(id);
+  }
+
+  getReconRun(id: string): ReconRunRecord | null {
+    const row = this.db.prepare('SELECT * FROM recon_runs WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.toReconRunRecord(row) : null;
+  }
+
+  listReconRuns(limit = 20): ReconRunRecord[] {
+    const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
+    const rows = this.db
+      .prepare('SELECT * FROM recon_runs ORDER BY created_at DESC LIMIT ?')
+      .all(safeLimit) as Row[];
+    return rows.map((r) => this.toReconRunRecord(r));
+  }
+
+  deleteReconRun(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM recon_runs WHERE id = ?').run(id);
+    return Number(info.changes) > 0;
   }
 }

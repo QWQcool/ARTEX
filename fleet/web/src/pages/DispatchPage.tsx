@@ -45,6 +45,7 @@ import type {
   NavTab,
   NodePublic,
   TaskTemplateRecord,
+  TemplateAttachmentRecord,
 } from '../types';
 
 interface DispatchPageProps {
@@ -54,6 +55,8 @@ interface DispatchPageProps {
   uiMode?: FleetUiMode;
   preselectedTemplateId: string | null;
   onClearPreselectedTemplate: () => void;
+  preloadedAttachments?: TemplateAttachmentRecord[];
+  onClearPreloadedAttachments?: () => void;
   onNavigate: (tab: NavTab) => void;
   onOpenSession: (nodeId: string, taskId?: string) => void;
   onRefresh: () => Promise<void>;
@@ -139,6 +142,8 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
   uiMode = 'simple',
   preselectedTemplateId,
   onClearPreselectedTemplate,
+  preloadedAttachments,
+  onClearPreloadedAttachments,
   onNavigate,
   onOpenSession,
   onRefresh,
@@ -563,6 +568,8 @@ export const DispatchPage: React.FC<DispatchPageProps> = ({
           loadingCategories={loadingCategories}
           preselectedTemplateId={preselectedTemplateId}
           onClearPreselectedTemplate={onClearPreselectedTemplate}
+          preloadedAttachments={preloadedAttachments}
+          onClearPreloadedAttachments={onClearPreloadedAttachments}
           onNavigate={onNavigate}
           onOpenSession={onOpenSession}
           onRefresh={onRefresh}
