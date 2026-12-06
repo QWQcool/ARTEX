@@ -179,15 +179,21 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
     void loadDispatchContext();
   }, [loadDispatchContext]);
 
+  const didAutoSelectTplRef = useRef(false);
+
   // Apply initial or preselected template
   useEffect(() => {
     if (preselectedTemplateId) {
       const hit = taskTemplates.find((t) => t.id === preselectedTemplateId);
-      if (hit) applyTemplate(hit);
+      if (hit) {
+        didAutoSelectTplRef.current = true;
+        applyTemplate(hit);
+      }
       onClearPreselectedTemplate?.();
       return;
     }
-    if (!selectedTemplateId && taskTemplates.length > 0) {
+    if (!didAutoSelectTplRef.current && !selectedTemplateId && taskTemplates.length > 0) {
+      didAutoSelectTplRef.current = true;
       applyTemplate(taskTemplates[0]);
     }
   }, [preselectedTemplateId, onClearPreselectedTemplate, taskTemplates, selectedTemplateId, applyTemplate]);
@@ -383,7 +389,11 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
             onChange={(e) => {
               const id = e.target.value;
               if (!id) {
+                didAutoSelectTplRef.current = true;
                 setSelectedTemplateId('');
+                setDescription('');
+                setGoal('');
+                setCategory('');
                 return;
               }
               applyTemplate(taskTemplates.find((t) => t.id === id));
