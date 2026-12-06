@@ -109,13 +109,22 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
   const [probingIdle, setProbingIdle] = useState(false);
   const [targetNodeId, setTargetNodeId] = useState('');
   const [fillAllIdle, setFillAllIdle] = useState(false);
+  const [manualBatchCount, setManualBatchCount] = useState<number>(2);
   const [autoFeeder, setAutoFeeder] = useState<AutoFeederConfig>({
     enabled: false,
     template_id: '',
     interval_sec: 30,
+    quota_mode: 'quota',
+    quota_total: 10,
+    dispatched_in_session: 0,
+    reserve_idle_nodes: 0,
+    max_concurrent_nodes: 0,
     last_run_at: '',
     last_note: '',
   });
+  const [quotaTotalDraft, setQuotaTotalDraft] = useState('10');
+  const [reserveIdleDraft, setReserveIdleDraft] = useState('0');
+  const [maxConcurrentDraft, setMaxConcurrentDraft] = useState('0');
 
   // Save-as-template modal
   const [saveTplModalOpen, setSaveTplModalOpen] = useState(false);
@@ -170,7 +179,11 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
     }
 
     if (feederRes.status === 'fulfilled') {
-      setAutoFeeder(feederRes.value.config);
+      const cfg = feederRes.value.config;
+      setAutoFeeder(cfg);
+      setQuotaTotalDraft(String(cfg.quota_total || 10));
+      setReserveIdleDraft(String(cfg.reserve_idle_nodes ?? 0));
+      setMaxConcurrentDraft(String(cfg.max_concurrent_nodes ?? 0));
     }
     setProbingIdle(false);
   }, []);
@@ -220,6 +233,17 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
     [nodeStatuses],
   );
 
+  const maxBatchAvailable = useMemo(
+    () => Math.min(idleNodes.length, stackItems.length),
+    [idleNodes.length, stackItems.length],
+  );
+
+  useEffect(() => {
+    if (maxBatchAvailable > 0) {
+      setManualBatchCount((cur) => (cur < 1 || cur > maxBatchAvailable ? maxBatchAvailable : cur));
+    }
+  }, [maxBatchAvailable]);
+
   const previewNode = useMemo(() => {
     if (targetNodeId) return idleNodes.find((n) => n.node_id === targetNodeId) || null;
     return idleNodes[0] || null;
@@ -262,7 +286,8 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
     }
     setSubmitting(true);
     try {
-      const maxCount = !localAttachment && fillAllIdle ? Math.min(idleNodes.length, stackItems.length) : 1;
+      const effectiveBatch = Math.max(1, Math.min(maxBatchAvailable || 1, manualBatchCount || maxBatchAvailable || 1));
+      const maxCount = !localAttachment && !targetNodeId && fillAllIdle ? effectiveBatch : 1;
       const res = await apiFetch<{
         dispatched: DispatchedItemResult[];
       }>('/api/dispatch/fire-stack', {
@@ -295,22 +320,38 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
     }
   };
 
-  const handleToggleAutoFeeder = async (enabled: boolean, tplOverride?: string) => {
+  const updateAutoFeederPatch = async (
+    patch: Partial<AutoFeederConfig> & { reset_count?: boolean },
+    toastMsg?: string,
+  ) => {
     try {
-      const tplId = tplOverride !== undefined ? tplOverride : autoFeeder.template_id || selectedTemplateId;
       const res = await apiFetch<{ config: AutoFeederConfig }>('/api/dispatch/auto-feeder', {
         method: 'PUT',
         body: JSON.stringify({
-          enabled,
-          template_id: tplId,
+          template_id: autoFeeder.template_id || selectedTemplateId,
+          ...patch,
         }),
       });
-      setAutoFeeder(res.config);
-      notify('success', enabled ? '已开启空闲机器自动取栈顶工作表派发' : '已暂停自动派发守护');
+      const cfg = res.config;
+      setAutoFeeder(cfg);
+      setQuotaTotalDraft(String(cfg.quota_total || 10));
+      setReserveIdleDraft(String(cfg.reserve_idle_nodes ?? 0));
+      setMaxConcurrentDraft(String(cfg.max_concurrent_nodes ?? 0));
+      if (toastMsg) notify('success', toastMsg);
       await loadDispatchContext();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleToggleAutoFeeder = async (enabled: boolean, tplOverride?: string) => {
+    await updateAutoFeederPatch(
+      {
+        enabled,
+        ...(tplOverride !== undefined ? { template_id: tplOverride } : {}),
+      },
+      enabled ? '已开启空闲机器自动取栈顶工作表派发' : '已暂停自动派发守护',
+    );
   };
 
   const handleSaveAsTemplate = async () => {
@@ -610,17 +651,37 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
               ))}
             </select>
 
-            {!localAttachment && idleNodes.length > 1 && stackItems.length > 1 && !targetNodeId && (
-              <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+            {!localAttachment && maxBatchAvailable > 1 && !targetNodeId && (
+              <div className="inline-flex items-center gap-1.5 text-ink-secondary">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={fillAllIdle}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setFillAllIdle(checked);
+                      if (checked) setManualBatchCount(maxBatchAvailable);
+                    }}
+                  />
+                  <span>批量并发下发</span>
+                </label>
                 <input
-                  type="checkbox"
-                  checked={fillAllIdle}
-                  onChange={(e) => setFillAllIdle(e.target.checked)}
+                  type="number"
+                  min={1}
+                  max={maxBatchAvailable}
+                  aria-label="手动批量并发下发台数"
+                  value={manualBatchCount}
+                  onClick={(e) => e.stopPropagation()}
+                  onChange={(e) => {
+                    const v = Math.max(1, Math.min(maxBatchAvailable, Math.floor(Number(e.target.value) || 1)));
+                    setManualBatchCount(v);
+                    if (v > 1 && !fillAllIdle) setFillAllIdle(true);
+                  }}
+                  className="w-12 h-7 px-1 rounded border border-line bg-surface text-center font-mono font-semibold text-ink focus:outline-none focus:border-brand"
+                  title={`最多可同时发 ${maxBatchAvailable} 台（空闲机器 ${idleNodes.length} 台 · 待发栈 ${stackItems.length} 份）`}
                 />
-                <span>
-                  一次性填满 {Math.min(idleNodes.length, stackItems.length)} 台空闲机（各机按自身序号递增）
-                </span>
-              </label>
+                <span>台空闲机（各机按自身序号递增）</span>
+              </div>
             )}
           </div>
 
@@ -631,7 +692,11 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
             className={`px-5 h-9 inline-flex items-center gap-1.5 font-semibold ${BTN_PRIMARY}`}
           >
             {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-            {submitting ? '正在创建并上传工作表…' : '创建并下发给空闲机器'}
+            {submitting
+              ? '正在创建并上传工作表…'
+              : !localAttachment && !targetNodeId && fillAllIdle && maxBatchAvailable > 1
+                ? `创建并并发下发 ${Math.max(1, Math.min(maxBatchAvailable, manualBatchCount))} 台机器`
+                : '创建并下发给空闲机器'}
           </button>
         </div>
       </div>
@@ -644,7 +709,7 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
             <div>
               <h3 className="text-sm font-semibold text-ink">空闲机器全自动补弹下发</h3>
               <p className="text-[11px] text-ink-muted mt-0.5">
-                开启后自动检测无运行任务的空闲 ARTEX 节点，自动取栈顶子弹并按各节点下一 S 编号命名创建任务。
+                自动检测无运行任务的空闲节点，取栈顶子弹按各机下一 S 编号下发，可设总单数阀门与预留机动机器。
               </p>
             </div>
             <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-subtle border border-line cursor-pointer shrink-0">
@@ -670,6 +735,154 @@ export const SimpleDispatchPanel: React.FC<SimpleDispatchPanelProps> = ({
                 </option>
               ))}
             </select>
+          </div>
+
+          {/* Valve 1: Session Total Quota vs Unlimited */}
+          <div className="rounded-lg border border-line bg-subtle/40 p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-ink">总派发配额上限</span>
+              <div className="inline-flex items-center rounded-md bg-surface border border-line p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateAutoFeederPatch({ quota_mode: 'quota' }, '已切换为定量自动停火模式')
+                  }
+                  className={`px-2 py-0.5 rounded transition-colors ${
+                    autoFeeder.quota_mode !== 'unlimited'
+                      ? 'bg-primary text-primary-ink font-medium'
+                      : 'text-ink-secondary hover:text-ink'
+                  }`}
+                >
+                  定量停火
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateAutoFeederPatch({ quota_mode: 'unlimited' }, '已切换为无限巡航模式')
+                  }
+                  className={`px-2 py-0.5 rounded transition-colors ${
+                    autoFeeder.quota_mode === 'unlimited'
+                      ? 'bg-amber-600 text-white font-medium'
+                      : 'text-ink-secondary hover:text-ink'
+                  }`}
+                >
+                  不限总数
+                </button>
+              </div>
+            </div>
+
+            {autoFeeder.quota_mode !== 'unlimited' ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="inline-flex items-center gap-1.5 text-ink-secondary">
+                  <span>跑满</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={500}
+                    aria-label="本轮自动派发总单数上限"
+                    value={quotaTotalDraft}
+                    onChange={(e) => setQuotaTotalDraft(e.target.value)}
+                    onBlur={() => {
+                      const next = Math.max(1, Math.min(500, Math.floor(Number(quotaTotalDraft) || 10)));
+                      setQuotaTotalDraft(String(next));
+                      if (next !== autoFeeder.quota_total) {
+                        void updateAutoFeederPatch({ quota_total: next }, `已设置自动派发上限为 ${next} 单`);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur();
+                    }}
+                    className="w-14 h-6 px-1 rounded border border-line bg-surface text-center font-mono font-semibold text-ink focus:outline-none focus:border-brand"
+                  />
+                  <span>单自动关闭</span>
+                </div>
+                <div className="inline-flex items-center gap-1.5 tabular-nums">
+                  <span className="px-2 py-0.5 rounded bg-surface border border-line font-mono text-ink-secondary">
+                    本轮已发 {autoFeeder.dispatched_in_session || 0} / {autoFeeder.quota_total || 10}
+                  </span>
+                  {(autoFeeder.dispatched_in_session || 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void updateAutoFeederPatch({ reset_count: true }, '已重置本轮派发计数')}
+                      className="text-brand-fg hover:underline"
+                    >
+                      重置
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded px-2 py-1.5">
+                无限巡航：只要弹夹有余粮且有满足条件的空闲机将持续下发（若同时开启自动生产将持续消耗额度）。
+              </div>
+            )}
+          </div>
+
+          {/* Valve 2: Reserve Idle Nodes & Concurrent Machine Cap */}
+          <div className="grid grid-cols-2 gap-2">
+            <div className="rounded-lg border border-line bg-subtle/40 p-2 space-y-1">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-medium text-ink">保底预留空机</span>
+                <div className="inline-flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    aria-label="保底预留空闲机器台数"
+                    value={reserveIdleDraft}
+                    onChange={(e) => setReserveIdleDraft(e.target.value)}
+                    onBlur={() => {
+                      const next = Math.max(0, Math.min(50, Math.floor(Number(reserveIdleDraft) || 0)));
+                      setReserveIdleDraft(String(next));
+                      if (next !== (autoFeeder.reserve_idle_nodes ?? 0)) {
+                        void updateAutoFeederPatch(
+                          { reserve_idle_nodes: next },
+                          next > 0 ? `已预留至少 ${next} 台空闲机供手动调遣` : '已取消空闲机预留限制',
+                        );
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur();
+                    }}
+                    className="w-12 h-6 px-1 rounded border border-line bg-surface text-center font-mono font-semibold text-ink focus:outline-none focus:border-brand"
+                  />
+                  <span className="text-[11px] text-ink-secondary">台</span>
+                </div>
+              </div>
+              <p className="text-[10px] text-ink-muted leading-tight">留作手动临时插队（0=全可用）</p>
+            </div>
+
+            <div className="rounded-lg border border-line bg-subtle/40 p-2 space-y-1">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-medium text-ink">最多占机上限</span>
+                <div className="inline-flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    aria-label="全自动最多同时占用机器台数"
+                    value={maxConcurrentDraft}
+                    onChange={(e) => setMaxConcurrentDraft(e.target.value)}
+                    onBlur={() => {
+                      const next = Math.max(0, Math.min(50, Math.floor(Number(maxConcurrentDraft) || 0)));
+                      setMaxConcurrentDraft(String(next));
+                      if (next !== (autoFeeder.max_concurrent_nodes ?? 0)) {
+                        void updateAutoFeederPatch(
+                          { max_concurrent_nodes: next },
+                          next > 0 ? `已限制最多同时占用 ${next} 台机器` : '已恢复不限同时占机数',
+                        );
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur();
+                    }}
+                    className="w-12 h-6 px-1 rounded border border-line bg-surface text-center font-mono font-semibold text-ink focus:outline-none focus:border-brand"
+                  />
+                  <span className="text-[11px] text-ink-secondary">台</span>
+                </div>
+              </div>
+              <p className="text-[10px] text-ink-muted leading-tight">集群运行机上限（0=不限）</p>
+            </div>
           </div>
 
           {autoFeeder.last_note && (

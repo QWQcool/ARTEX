@@ -4801,10 +4801,27 @@ export function createApiApp(deps: RouterDeps): express.Express {
       enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
       template_id: typeof body.template_id === 'string' ? body.template_id : undefined,
       interval_sec: body.interval_sec !== undefined ? Number(body.interval_sec) : undefined,
+      quota_mode:
+        body.quota_mode === 'unlimited' || body.quota_mode === 'quota' ? body.quota_mode : undefined,
+      quota_total: body.quota_total !== undefined ? Number(body.quota_total) : undefined,
+      dispatched_in_session:
+        body.reset_count === true
+          ? 0
+          : body.dispatched_in_session !== undefined
+            ? Number(body.dispatched_in_session)
+            : undefined,
+      reserve_idle_nodes:
+        body.reserve_idle_nodes !== undefined ? Number(body.reserve_idle_nodes) : undefined,
+      max_concurrent_nodes:
+        body.max_concurrent_nodes !== undefined ? Number(body.max_concurrent_nodes) : undefined,
     });
     scheduler?.reconfigure();
     if (saved.enabled) {
-      void orchestrator.tickAutoFeeder();
+      void orchestrator.tickAutoFeeder().then((dispatched) => {
+        if (dispatched > 0 && db.getReconConfig().auto_forge_enabled) {
+          reconForge.maybeTriggerAutoForge();
+        }
+      });
     }
     res.json({ config: saved });
   });

@@ -109,6 +109,9 @@ export class AutoSyncScheduler {
       this.reconForge?.maybeTriggerAutoForge();
       const batchDispatched = await this.orchestrator.tickAutoWatchFileBatches();
       const stackDispatched = await this.orchestrator.tickAutoFeeder();
+      if (stackDispatched > 0) {
+        this.reconForge?.maybeTriggerAutoForge();
+      }
       this.lastFileWatchAt = new Date().toISOString();
       return batchDispatched + stackDispatched;
     } catch {

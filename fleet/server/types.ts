@@ -1160,6 +1160,11 @@ export interface AutoFeederConfig {
   enabled: boolean;
   template_id: string;
   interval_sec: number;
+  quota_mode: 'quota' | 'unlimited';
+  quota_total: number;
+  dispatched_in_session: number;
+  reserve_idle_nodes: number;
+  max_concurrent_nodes: number;
   last_run_at: string;
   last_note: string;
 }

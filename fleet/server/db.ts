@@ -1862,7 +1862,7 @@ export class FleetDB {
       default_exclude_cn_entities: map.get('recon_default_exclude_cn_entities') !== 'false',
       default_dedup_pool: map.get('recon_default_dedup_pool') !== 'false',
       auto_forge_enabled: map.get('recon_auto_forge_enabled') === 'true',
-      stack_capacity: Math.max(1, Math.min(50, Number(map.get('recon_stack_capacity')) || 10)),
+      stack_capacity: Math.max(1, Math.min(100, Number(map.get('recon_stack_capacity')) || 10)),
       llm_model: map.get('recon_llm_model') || '',
       default_prompt_id: map.get('recon_default_prompt_id') || 'builtin-ai-inventory',
       default_asset_template_id: map.get('recon_default_asset_template_id') || 'builtin-n8n-6sheet',
@@ -1917,7 +1917,7 @@ export class FleetDB {
     const exEnt = patch.default_exclude_cn_entities !== undefined ? Boolean(patch.default_exclude_cn_entities) : current.default_exclude_cn_entities;
     const dedup = patch.default_dedup_pool !== undefined ? Boolean(patch.default_dedup_pool) : current.default_dedup_pool;
     const autoForge = patch.auto_forge_enabled !== undefined ? Boolean(patch.auto_forge_enabled) : current.auto_forge_enabled;
-    const stackCap = patch.stack_capacity !== undefined ? Math.max(1, Math.min(50, Math.floor(Number(patch.stack_capacity) || 10))) : current.stack_capacity;
+    const stackCap = patch.stack_capacity !== undefined ? Math.max(1, Math.min(100, Math.floor(Number(patch.stack_capacity) || 10))) : current.stack_capacity;
     const llmModel = patch.llm_model !== undefined ? patch.llm_model.trim() : current.llm_model;
     const promptId = patch.default_prompt_id !== undefined ? patch.default_prompt_id.trim() : current.default_prompt_id;
     const assetTplId = patch.default_asset_template_id !== undefined ? patch.default_asset_template_id.trim() : current.default_asset_template_id;
@@ -3588,6 +3588,11 @@ export class FleetDB {
       enabled: Boolean(parsed.enabled),
       template_id: String(parsed.template_id || ''),
       interval_sec: Math.max(10, Math.min(300, Number(parsed.interval_sec) || 30)),
+      quota_mode: parsed.quota_mode === 'unlimited' ? 'unlimited' : 'quota',
+      quota_total: Math.max(1, Math.min(500, Math.floor(Number(parsed.quota_total) || 10))),
+      dispatched_in_session: Math.max(0, Math.floor(Number(parsed.dispatched_in_session) || 0)),
+      reserve_idle_nodes: Math.max(0, Math.min(50, Math.floor(Number(parsed.reserve_idle_nodes) || 0))),
+      max_concurrent_nodes: Math.max(0, Math.min(50, Math.floor(Number(parsed.max_concurrent_nodes) || 0))),
       last_run_at: String(parsed.last_run_at || ''),
       last_note: String(parsed.last_note || ''),
     };
@@ -3595,10 +3600,42 @@ export class FleetDB {
 
   saveAutoFeederConfig(patch: Partial<AutoFeederConfig>): AutoFeederConfig {
     const cur = this.getAutoFeederConfig();
+    const nextQuotaMode: 'quota' | 'unlimited' =
+      patch.quota_mode !== undefined ? (patch.quota_mode === 'unlimited' ? 'unlimited' : 'quota') : cur.quota_mode;
+    const nextQuotaTotal =
+      patch.quota_total !== undefined
+        ? Math.max(1, Math.min(500, Math.floor(Number(patch.quota_total) || 10)))
+        : cur.quota_total;
+    let nextDispatched =
+      patch.dispatched_in_session !== undefined
+        ? Math.max(0, Math.floor(Number(patch.dispatched_in_session) || 0))
+        : cur.dispatched_in_session;
+    const nextEnabled = patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled;
+    // When re-enabling after a completed quota cycle, start a fresh round automatically
+    if (
+      !cur.enabled &&
+      nextEnabled &&
+      patch.dispatched_in_session === undefined &&
+      nextQuotaMode === 'quota' &&
+      nextDispatched >= nextQuotaTotal
+    ) {
+      nextDispatched = 0;
+    }
     const next: AutoFeederConfig = {
-      enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
+      enabled: nextEnabled,
       template_id: patch.template_id !== undefined ? String(patch.template_id).trim() : cur.template_id,
       interval_sec: patch.interval_sec !== undefined ? Math.max(10, Math.min(300, Math.floor(Number(patch.interval_sec) || 30))) : cur.interval_sec,
+      quota_mode: nextQuotaMode,
+      quota_total: nextQuotaTotal,
+      dispatched_in_session: nextDispatched,
+      reserve_idle_nodes:
+        patch.reserve_idle_nodes !== undefined
+          ? Math.max(0, Math.min(50, Math.floor(Number(patch.reserve_idle_nodes) || 0)))
+          : cur.reserve_idle_nodes,
+      max_concurrent_nodes:
+        patch.max_concurrent_nodes !== undefined
+          ? Math.max(0, Math.min(50, Math.floor(Number(patch.max_concurrent_nodes) || 0)))
+          : cur.max_concurrent_nodes,
       last_run_at: patch.last_run_at !== undefined ? String(patch.last_run_at) : cur.last_run_at,
       last_note: patch.last_note !== undefined ? String(patch.last_note) : cur.last_note,
     };

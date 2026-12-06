@@ -75,6 +75,7 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
   const [shodanTestNote, setShodanTestNote] = useState('');
   const [testingShodan, setTestingShodan] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [stackCapacityDraft, setStackCapacityDraft] = useState('10');
 
   const [selectedModel, setSelectedModel] = useState('');
   const [useLlmScoring, setUseLlmScoring] = useState(true);
@@ -148,6 +149,7 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
       setShodanPages(c.shodan_pages ?? 2);
       setProbeConcurrency(c.probe_concurrency || 16);
       setStackCapacity(c.stack_capacity || 10);
+      setStackCapacityDraft(String(c.stack_capacity || 10));
       setProxyUrl(c.proxy_url || '');
       setExcludeCn(c.default_exclude_cn !== false);
       setExcludeCnEntities(c.default_exclude_cn_entities !== false);
@@ -252,6 +254,15 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
 
   const handleToggleAutoForge = async (enabled: boolean) => {
     await handleSaveConfig({ auto_forge_enabled: enabled });
+  };
+
+  const handleCommitStackCapacity = async () => {
+    const parsed = Math.max(1, Math.min(100, Math.floor(Number(stackCapacityDraft) || stackCapacity || 10)));
+    setStackCapacity(parsed);
+    setStackCapacityDraft(String(parsed));
+    if (parsed !== (config?.stack_capacity || 10)) {
+      await handleSaveConfig({ stack_capacity: parsed });
+    }
   };
 
   const handleTestShodan = async () => {
@@ -567,14 +578,34 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-subtle border border-line cursor-pointer">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-subtle border border-line">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={Boolean(config?.auto_forge_enabled)}
+                onChange={(e) => void handleToggleAutoForge(e.target.checked)}
+              />
+              <span className="font-medium text-ink">自动生产维持</span>
+            </label>
             <input
-              type="checkbox"
-              checked={Boolean(config?.auto_forge_enabled)}
-              onChange={(e) => void handleToggleAutoForge(e.target.checked)}
+              type="number"
+              min={1}
+              max={100}
+              aria-label="弹夹满仓上限份数"
+              value={stackCapacityDraft}
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => setStackCapacityDraft(e.target.value)}
+              onBlur={() => void handleCommitStackCapacity()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.currentTarget.blur();
+                }
+              }}
+              className="w-14 h-6 px-1.5 rounded border border-line bg-surface text-center font-mono font-semibold text-ink focus:outline-none focus:border-brand"
+              title="设置弹夹栈自动生产上限（1 ~ 100 份，失焦或按回车自动保存）"
             />
-            <span className="font-medium text-ink">自动生产维持 {stackCapacity} 份满仓</span>
-          </label>
+            <span className="font-medium text-ink">份满仓</span>
+          </div>
           {onNavigate && (
             <button
               type="button"

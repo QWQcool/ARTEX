@@ -1962,15 +1962,42 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   }, [taskSummaries, snapshots, nodes, machineCustomOrder, machineSortMode]);
 
   const groupedByNode = useMemo(() => {
-    const map = new Map<string, { nodeId: string; nodeName: string; items: SessionIndexRecord[] }>();
+    const map = new Map<
+      string,
+      { nodeId: string; nodeName: string; items: SessionIndexRecord[]; online: boolean }
+    >();
+    const onlineByNode = new Map<string, boolean>();
+    machineSlots.forEach((slot) => onlineByNode.set(slot.node.id, slot.online));
+
     for (const s of filteredSessions) {
       let grp = map.get(s.node_id);
       if (!grp) {
-        grp = { nodeId: s.node_id, nodeName: s.node_name || s.node_id, items: [] };
+        grp = {
+          nodeId: s.node_id,
+          nodeName: s.node_name || s.node_id,
+          items: [],
+          online: onlineByNode.get(s.node_id) ?? true,
+        };
         map.set(s.node_id, grp);
       }
       grp.items.push(s);
     }
+
+    // Include 0-task machines (e.g. newly onboarded idle nodes) when not filtering by task status or keyword
+    if (!statusFilter && !search.trim()) {
+      for (const slot of machineSlots) {
+        if (nodeFilter && slot.node.id !== nodeFilter) continue;
+        if (!map.has(slot.node.id)) {
+          map.set(slot.node.id, {
+            nodeId: slot.node.id,
+            nodeName: slot.node.name || slot.node.id,
+            items: [],
+            online: slot.online,
+          });
+        }
+      }
+    }
+
     const slotRank = new Map<string, number>();
     machineSlots.forEach((slot, idx) => slotRank.set(slot.node.id, idx));
     return Array.from(map.values()).sort((a, b) => {
@@ -1978,7 +2005,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       const rb = slotRank.has(b.nodeId) ? slotRank.get(b.nodeId)! : 999;
       return ra - rb;
     });
-  }, [filteredSessions, machineSlots]);
+  }, [filteredSessions, machineSlots, nodeFilter, search, statusFilter]);
 
   const handleDropMachineCard = useCallback(
     (targetNodeId: string, sourceNodeIdOverride?: string) => {
@@ -1997,31 +2024,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       updateMachineSortMode('custom');
     },
     [draggingNodeId, machineSlots, saveMachineCustomOrder, updateMachineSortMode],
-  );
-
-  const handleClickMachineCard = useCallback(
-    (slot: (typeof machineSlots)[number]) => {
-      const nid = slot.node.id;
-      if (nodeFilter === nid) {
-        setNodeFilter('');
-        return;
-      }
-      setNodeFilter(nid);
-      setExpandedMachines((prev) => ({ ...prev, [nid]: true }));
-      if (wideFocus) toggleWideFocus(false);
-      const preferred =
-        slot.tasks[0] ||
-        sessionsIndex.find((s) => s.node_id === nid) ||
-        slot.allTasks[0];
-      if (preferred) {
-        setActiveTask({
-          nodeId: preferred.node_id,
-          taskId: preferred.task_id,
-          taskName: preferred.task_name,
-        });
-      }
-    },
-    [nodeFilter, sessionsIndex, toggleWideFocus, wideFocus],
   );
 
   const enabledStatusHooksCount = useMemo(
@@ -2240,212 +2242,6 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         </div>
       </div>
 
-      {tab === 'chat' && machineSlots.length > 0 && (
-        <section aria-label="节点工位" className="space-y-1.5 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-medium text-ink-secondary">机器排序：</span>
-              <div className="inline-flex items-center rounded-lg bg-surface border border-line p-0.5 text-[11px]">
-                {(
-                  [
-                    { id: 'running-first', label: '运行优先' },
-                    { id: 'idle-first', label: '空闲优先' },
-                    { id: 'custom', label: '自定义拖拽' },
-                  ] as const
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => updateMachineSortMode(m.id)}
-                    className={`px-2.5 py-0.5 rounded-md transition-colors ${
-                      machineSortMode === m.id
-                        ? 'bg-primary text-primary-ink font-medium'
-                        : 'text-ink-secondary hover:text-ink'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-              {nodeFilter && (
-                <button
-                  type="button"
-                  onClick={() => setNodeFilter('')}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-brand-soft border border-brand/40 text-brand-fg text-[11px] font-medium hover:bg-brand/20"
-                >
-                  <span>当前筛选：{nodeMap.get(nodeFilter)?.name || nodeFilter}</span>
-                  <X className="w-3 h-3" />
-                </button>
-              )}
-            </div>
-            <span className="text-[11px] text-ink-muted hidden sm:inline">
-              可左右拖动卡片排位 · 点击卡片在左侧栏快速筛选该机器
-            </span>
-          </div>
-
-          <div className="flex gap-2 overflow-x-auto pb-1">
-            {machineSlots.map((slot) => {
-              const {
-                node,
-                snapshot,
-                online,
-                known,
-                tasks,
-                allTasks,
-                runningCount,
-                pausedCount,
-                doneCount,
-                failedCount,
-                decisionCount,
-              } = slot;
-              const isFiltered = nodeFilter === node.id;
-              const isDragging = draggingNodeId === node.id;
-              const isDragOver = dragOverNodeId === node.id && draggingNodeId !== node.id;
-              return (
-                <article
-                  key={node.id}
-                  draggable
-                  onDragStart={(e) => {
-                    setDraggingNodeId(node.id);
-                    e.dataTransfer.effectAllowed = 'move';
-                    e.dataTransfer.setData('text/plain', node.id);
-                  }}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    e.dataTransfer.dropEffect = 'move';
-                    if (dragOverNodeId !== node.id) setDragOverNodeId(node.id);
-                  }}
-                  onDragLeave={() => {
-                    if (dragOverNodeId === node.id) setDragOverNodeId(null);
-                  }}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    const fromData = e.dataTransfer.getData('text/plain');
-                    handleDropMachineCard(node.id, fromData || undefined);
-                  }}
-                  onDragEnd={() => {
-                    setDraggingNodeId(null);
-                    setDragOverNodeId(null);
-                  }}
-                  onClick={() => handleClickMachineCard(slot)}
-                  className={`min-w-48 max-w-72 flex-1 rounded-xl border p-2.5 space-y-1 cursor-pointer select-none transition-all ${
-                    isFiltered
-                      ? 'border-brand bg-brand-soft/35 ring-1 ring-brand/40 shadow-xs'
-                      : isDragOver
-                        ? 'border-brand border-dashed bg-brand-soft/20'
-                        : 'border-line bg-surface hover:border-line-strong hover:bg-subtle/30'
-                  } ${isDragging ? 'opacity-50' : ''}`}
-                  title={
-                    snapshot
-                      ? `点击筛选该机器（再点取消）· 按住可拖动排序 · 最近同步 ${formatTaskCreatedAt(snapshot.synced_at)} ${snapshot.sync_error}`
-                      : '点击筛选该机器 · 按住可拖动排序'
-                  }
-                >
-                  <div className="flex items-center justify-between gap-1.5">
-                    <div className="flex items-center gap-1 min-w-0">
-                      <GripVertical className="w-3.5 h-3.5 text-ink-muted/70 shrink-0 cursor-grab active:cursor-grabbing" />
-                      <strong className="truncate text-ink">{node.name}</strong>
-                    </div>
-                    <span
-                      className={`shrink-0 text-[11px] font-medium ${
-                        !online
-                          ? 'text-rose-500'
-                          : !known
-                            ? 'text-ink-muted'
-                            : runningCount > 0
-                              ? 'text-sky-600 dark:text-sky-300'
-                              : decisionCount > 0 || pausedCount > 0
-                                ? 'text-amber-600 dark:text-amber-300'
-                                : 'text-emerald-600 dark:text-emerald-300'
-                      }`}
-                    >
-                      {!online
-                        ? '离线'
-                        : !known
-                          ? '待同步'
-                          : runningCount > 0
-                            ? `运行中 · ${runningCount}`
-                            : pausedCount > 0
-                              ? `空闲 · 暂停 ${pausedCount}`
-                              : '空闲'}
-                    </span>
-                  </div>
-
-                  {tasks.length === 0 ? (
-                    <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px]">
-                      <span className="text-ink-muted truncate tabular-nums">
-                        {!known
-                          ? '暂无同步快照'
-                          : allTasks.length > 0
-                            ? `共 ${allTasks.length} 任务 · 完成 ${doneCount}${failedCount ? ` · 失败 ${failedCount}` : ''}`
-                            : '空闲无任务'}
-                      </span>
-                      {known && onQuickCreateTask && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onQuickCreateTask();
-                          }}
-                          className={`px-2 py-0.5 text-[11px] inline-flex items-center gap-0.5 shrink-0 ${BTN_SECONDARY}`}
-                        >
-                          <Plus className="w-3 h-3" /> 新建
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="space-y-1">
-                      {tasks.slice(0, 2).map((task) => {
-                        const seconds = taskRuntimeSeconds(task, now);
-                        const longRunning = canonicalTaskStatus(task.task_status) === 'running' && seconds > 8 * 3600;
-                        return (
-                          <button
-                            key={task.task_id}
-                            type="button"
-                            className="block w-full text-left rounded px-1 -mx-1 hover:bg-subtle/80 focus-visible:outline-brand text-[11px]"
-                            title={`点击直达会话：${task.task_name} · #${task.task_id}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setNodeFilter(node.id);
-                              setExpandedMachines((prev) => ({ ...prev, [node.id]: true }));
-                              if (wideFocus) toggleWideFocus(false);
-                              setActiveTask({
-                                nodeId: task.node_id,
-                                taskId: task.task_id,
-                                taskName: task.task_name,
-                              });
-                              setTaskViewTab('chat');
-                            }}
-                          >
-                            <div className="flex items-center justify-between gap-1">
-                              <span className="truncate font-medium text-brand-fg">{task.task_name}</span>
-                              <span className="text-ink-muted tabular-nums shrink-0">
-                                {canonicalTaskStatus(task.task_status) === 'paused' ? '暂停 · ' : ''}
-                                {formatTaskRuntime(seconds)}
-                              </span>
-                            </div>
-                            {(task.needs_human_decision || longRunning || task.input_tokens > 500000000) && (
-                              <span className="block text-[10px] text-amber-700 dark:text-amber-300 truncate">
-                                {task.needs_human_decision && '⏳ 等拍板 '}
-                                {longRunning && '超 8h '}
-                                {task.input_tokens > 500000000 && `入 ${fmtTokens(task.input_tokens)}`}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
-                      {tasks.length > 2 && (
-                        <div className="text-[10px] text-ink-muted">+{tasks.length - 2} 个活动任务…</div>
-                      )}
-                    </div>
-                  )}
-                </article>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
       {/* Shared views */}
       <div className="bg-surface border border-line rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -2504,7 +2300,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
       {/* Tab 1 (Default): Machine Accordion Sidebar + Wide Right Conversation Pane */}
       {tab === 'chat' && (
-        <div className="bg-surface border border-line rounded-xl overflow-hidden flex flex-col md:flex-row md:h-[calc(100vh-250px)] md:min-h-[540px]">
+        <div className="bg-surface border border-line rounded-xl overflow-hidden flex flex-col md:flex-row md:h-[calc(100vh-190px)] md:min-h-[560px]">
           {/* Left Pane: Collapsible Machine Dropdowns (Default Collapsed) */}
           {!wideFocus && (
           <div className="w-full md:w-[276px] xl:w-[296px] shrink-0 border-b md:border-b-0 md:border-r border-line flex flex-col min-h-0">
@@ -2539,6 +2335,31 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               </div>
               <div className="flex items-center justify-between gap-1.5">
                 <div className="flex-1 min-w-0">{searchInput}</div>
+              </div>
+              <div className="flex items-center justify-between gap-1 text-[10px]">
+                <span className="text-ink-muted shrink-0">机器排位：</span>
+                <div className="inline-flex items-center rounded-md bg-surface border border-line p-0.5">
+                  {(
+                    [
+                      { id: 'running-first', label: '运行优先' },
+                      { id: 'idle-first', label: '空闲优先' },
+                      { id: 'custom', label: '拖拽' },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => updateMachineSortMode(m.id)}
+                      className={`px-1.5 py-0.5 rounded transition-colors ${
+                        machineSortMode === m.id
+                          ? 'bg-primary text-primary-ink font-medium'
+                          : 'text-ink-secondary hover:text-ink'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer whitespace-nowrap">
@@ -2643,9 +2464,10 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                 </div>
               ) : (
                 groupedByNode.map((group) => {
-                  const allNodeChecked = group.items.every((s) =>
-                    Boolean(checkedTargets[`${s.node_id}:${s.task_id}`]),
-                  );
+                  const hasItems = group.items.length > 0;
+                  const allNodeChecked =
+                    hasItems &&
+                    group.items.every((s) => Boolean(checkedTargets[`${s.node_id}:${s.task_id}`]));
                   const forceOpen = Boolean(nodeFilter) || Boolean(search.trim());
                   const isOpen = forceOpen || Boolean(expandedMachines[group.nodeId]);
                   const grpRunning = group.items.filter(
@@ -2655,12 +2477,37 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                   const containsActive = group.items.some(
                     (s) => activeTask?.nodeId === s.node_id && activeTask?.taskId === s.task_id,
                   );
+                  const isDraggingRow = draggingNodeId === group.nodeId;
+                  const isDragOverRow = dragOverNodeId === group.nodeId && draggingNodeId !== group.nodeId;
 
                   return (
                     <div key={group.nodeId}>
                       <div
                         role="button"
                         tabIndex={0}
+                        draggable
+                        onDragStart={(e) => {
+                          setDraggingNodeId(group.nodeId);
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', group.nodeId);
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dragOverNodeId !== group.nodeId) setDragOverNodeId(group.nodeId);
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverNodeId === group.nodeId) setDragOverNodeId(null);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const fromData = e.dataTransfer.getData('text/plain');
+                          handleDropMachineCard(group.nodeId, fromData || undefined);
+                        }}
+                        onDragEnd={() => {
+                          setDraggingNodeId(null);
+                          setDragOverNodeId(null);
+                        }}
                         onClick={() => {
                           if (forceOpen) return;
                           setExpandedMachines((prev) => ({
@@ -2679,15 +2526,19 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             }
                           }
                         }}
-                        className={`px-2.5 py-2 flex items-center justify-between gap-1.5 text-xs cursor-pointer select-none transition-colors ${
-                          containsActive && !isOpen
-                            ? 'bg-brand-soft/45 hover:bg-brand-soft/60'
-                            : 'bg-subtle/50 hover:bg-subtle'
-                        }`}
+                        className={`px-2 py-2 flex items-center justify-between gap-1.5 text-xs cursor-pointer select-none transition-colors ${
+                          isDragOverRow
+                            ? 'bg-brand-soft/40 border-y border-dashed border-brand'
+                            : containsActive && !isOpen
+                              ? 'bg-brand-soft/45 hover:bg-brand-soft/60'
+                              : 'bg-subtle/50 hover:bg-subtle'
+                        } ${isDraggingRow ? 'opacity-50' : ''}`}
                       >
-                        <div className="flex items-center gap-1.5 min-w-0">
+                        <div className="flex items-center gap-1 min-w-0">
+                          <GripVertical className="w-3 h-3 text-ink-muted/60 shrink-0 cursor-grab active:cursor-grabbing" />
                           <input
                             type="checkbox"
+                            disabled={!hasItems}
                             checked={allNodeChecked}
                             onClick={(e) => e.stopPropagation()}
                             onChange={(e) => {
@@ -2709,8 +2560,8 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 return next;
                               });
                             }}
-                            className="shrink-0 cursor-pointer"
-                            title={`全选 ${group.nodeName} 下的任务`}
+                            className="shrink-0 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                            title={hasItems ? `全选 ${group.nodeName} 下的任务` : `${group.nodeName} 暂无任务`}
                           />
                           {isOpen ? (
                             <ChevronDown className="w-3.5 h-3.5 text-ink-muted shrink-0" />
@@ -2723,11 +2574,19 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0 text-[10px] tabular-nums">
-                          {grpRunning > 0 && (
+                          {!group.online ? (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-300 font-medium">
+                              离线
+                            </span>
+                          ) : grpRunning > 0 ? (
                             <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 font-medium">
                               运行 {grpRunning}
                             </span>
-                          )}
+                          ) : !hasItems ? (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium">
+                              空闲
+                            </span>
+                          ) : null}
                           {grpAlert > 0 && (
                             <span
                               className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium inline-flex items-center gap-0.5"
@@ -2744,7 +2603,21 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
                       {isOpen && (
                         <div className="divide-y divide-line/60 border-t border-line/60 bg-surface">
-                          {group.items.map((s) => {
+                          {!hasItems ? (
+                            <div className="pl-6 pr-2.5 py-2.5 flex items-center justify-between gap-2 text-[11px] text-ink-muted">
+                              <span>暂无历史任务 · 空闲待命</span>
+                              {group.online && onQuickCreateTask && (
+                                <button
+                                  type="button"
+                                  onClick={() => onQuickCreateTask()}
+                                  className={`px-2 py-0.5 text-[11px] inline-flex items-center gap-0.5 shrink-0 ${BTN_SECONDARY}`}
+                                >
+                                  <Plus className="w-3 h-3" /> 新建任务
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                          group.items.map((s) => {
                             const key = `${s.node_id}:${s.task_id}`;
                             const isActive =
                               activeTask?.nodeId === s.node_id && activeTask?.taskId === s.task_id;
@@ -2831,7 +2704,8 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 </div>
                               </div>
                             );
-                          })}
+                          })
+                          )}
                         </div>
                       )}
                     </div>

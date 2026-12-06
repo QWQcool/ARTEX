@@ -310,6 +310,136 @@ test('Global end-to-end acceptance gate: auth -> test-shodan auto-save -> reveal
       regJson.items.map((i) => i.display_value).sort(),
       ['team-beta.co.uk', 'workflow-alpha.org'],
     );
+
+    // Step 6: Configurable stack_capacity (up to 100) + Auto-Feeder quota_mode, reserve_idle_nodes & max_concurrent_nodes
+    const capRes = await fetch(`${baseUrl}/api/recon/config`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stack_capacity: 85 }),
+    });
+    assert.equal(capRes.status, 200);
+    const stackCapCheck = (await (
+      await fetch(`${baseUrl}/api/recon/stack?status=ready`, { headers: authHeaders })
+    ).json()) as { capacity: number; ready_count: number };
+    assert.equal(stackCapCheck.capacity, 85);
+
+    // Push 2 more ready bullets so stack has >= 3 items
+    for (const extraName of ['extra_batch_2.xlsx', 'extra_batch_3.xlsx']) {
+      db.pushAmmoStackItem({
+        attachment_id: finishedRun.attachment_id,
+        file_name: extraName,
+        domain_count: 2,
+        instance_count: 2,
+        top_preview: ['workflow-alpha.org'],
+      });
+    }
+
+    // Spin up 3 lightweight mock idle ARTEX nodes
+    const mockNodeServers: http.Server[] = [];
+    const createdTasksByNode = new Map<string, Array<{ id: number; name: string; status: string }>>();
+    try {
+      for (const nodeLabel of ['sim-node-1', 'sim-node-2', 'sim-node-3']) {
+        createdTasksByNode.set(nodeLabel, []);
+        const ns = http.createServer((req, res) => {
+          const u = new URL(req.url || '/', 'http://127.0.0.1');
+          let raw = '';
+          req.on('data', (c) => { raw += c.toString('utf8'); });
+          req.on('end', () => {
+            res.setHeader('Content-Type', 'application/json');
+            if (u.pathname === '/api/auth/login') {
+              res.end(JSON.stringify({ token: `jwt-${nodeLabel}` }));
+              return;
+            }
+            if (u.pathname === '/api/stats' || u.pathname === '/api/health') {
+              res.end(JSON.stringify({ ok: true }));
+              return;
+            }
+            if (u.pathname === '/api/llm/profiles') {
+              res.end(JSON.stringify({ profiles: [{ id: 1, name: 'deepseek', model: 'deepseek-v4.1-flash', is_default: true }] }));
+              return;
+            }
+            if (u.pathname === '/api/chat/upload') {
+              res.end(JSON.stringify({ attachments: [{ name: 'batch.xlsx', path: '/tmp/batch.xlsx', abs: '/tmp/batch.xlsx', size: 128 }] }));
+              return;
+            }
+            if (u.pathname === '/api/tasks' && req.method === 'GET') {
+              res.end(JSON.stringify({ tasks: createdTasksByNode.get(nodeLabel) || [] }));
+              return;
+            }
+            if (u.pathname === '/api/tasks' && req.method === 'POST') {
+              const parsed = JSON.parse(raw || '{}') as { name?: string };
+              const list = createdTasksByNode.get(nodeLabel)!;
+              const nextTask = { id: list.length + 1, name: parsed.name || 'task', status: 'running' };
+              list.push(nextTask);
+              res.end(JSON.stringify(nextTask));
+              return;
+            }
+            res.end(JSON.stringify({ ok: true }));
+          });
+        });
+        ns.listen(0, '127.0.0.1');
+        await new Promise<void>((resolve) => ns.once('listening', resolve));
+        mockNodeServers.push(ns);
+        const port = (ns.address() as { port: number }).port;
+        const n = db.createNode({
+          name: nodeLabel,
+          host: '127.0.0.1',
+          ssh_port: 22,
+          ssh_user: 'root',
+          artex_port: port,
+          artex_url: `http://127.0.0.1:${port}`,
+          access_mode: 'direct',
+          artex_password: 'mock-artex-pass',
+        });
+        db.updateNodeRuntime(n.id, { status: 'running', artex_initialized: true });
+      }
+
+      // Configure Auto-Feeder: quota_mode='quota', quota_total=2, reserve_idle_nodes=1 (out of 3 idle nodes -> max 2 can fire!)
+      const putFeederRes = await fetch(`${baseUrl}/api/dispatch/auto-feeder`, {
+        method: 'PUT',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: false,
+          quota_mode: 'quota',
+          quota_total: 2,
+          reserve_idle_nodes: 1,
+          max_concurrent_nodes: 0,
+        }),
+      });
+      assert.equal(putFeederRes.status, 200);
+
+      // Enable directly in DB and run deterministic tickAutoFeeder()
+      db.saveAutoFeederConfig({ enabled: true });
+      const firedCount = await orchestrator.tickAutoFeeder();
+      assert.equal(firedCount, 2, 'Should fire 2 tasks (leaving 1 reserved idle node untouched)');
+
+      const afterQuotaCfg = db.getAutoFeederConfig();
+      assert.equal(afterQuotaCfg.dispatched_in_session, 2);
+      assert.equal(afterQuotaCfg.enabled, false, 'Auto-Feeder must automatically turn OFF upon hitting quota_total=2');
+
+      // Re-enabling via PUT /api/dispatch/auto-feeder after completed quota automatically starts fresh round (0/2)
+      const reEnableRes = await fetch(`${baseUrl}/api/dispatch/auto-feeder`, {
+        method: 'PUT',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: true,
+          reserve_idle_nodes: 0,
+          max_concurrent_nodes: 2, // 2 nodes are already running -> concurrent cap blocks 3rd node!
+        }),
+      });
+      const reEnableJson = (await reEnableRes.json()) as { config: { dispatched_in_session: number; enabled: boolean } };
+      assert.equal(reEnableJson.config.dispatched_in_session, 0);
+      assert.equal(reEnableJson.config.enabled, true);
+
+      const blockedByCap = await orchestrator.tickAutoFeeder();
+      assert.equal(blockedByCap, 0, 'Should not exceed max_concurrent_nodes=2 when 2 nodes are already running');
+      assert.match(db.getAutoFeederConfig().last_note, /自动占机上限 2 台/);
+    } finally {
+      for (const ns of mockNodeServers) {
+        ns.close();
+        ns.closeAllConnections?.();
+      }
+    }
   } finally {
     nodeProxies.closeAll();
     tunnels.closeAll();

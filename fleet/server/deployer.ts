@@ -2973,8 +2973,27 @@ export class FleetOrchestrator {
   async tickAutoFeeder(): Promise<number> {
     const cfg = this.db.getAutoFeederConfig();
     if (!cfg.enabled) return 0;
-    const readyCount = this.db.countReadyAmmoStack();
     const ts = new Date().toISOString();
+
+    if (cfg.quota_mode === 'quota') {
+      const remainingQuota = Math.max(0, cfg.quota_total - cfg.dispatched_in_session);
+      if (remainingQuota <= 0) {
+        this.db.saveAutoFeederConfig({
+          enabled: false,
+          last_run_at: ts,
+          last_note: `本轮自动派发已满配额 (${cfg.dispatched_in_session}/${cfg.quota_total} 单)，已自动关闭停火`,
+        });
+        this.db.addLog({
+          level: 'info',
+          category: 'dispatch',
+          title: '全自动补弹已达配额自动停火',
+          detail: `dispatched=${cfg.dispatched_in_session}/${cfg.quota_total}`,
+        });
+        return 0;
+      }
+    }
+
+    const readyCount = this.db.countReadyAmmoStack();
     if (readyCount === 0) {
       this.db.saveAutoFeederConfig({ last_run_at: ts, last_note: '堆栈暂无待发工作表，等待补充' });
       return 0;
@@ -2986,16 +3005,57 @@ export class FleetOrchestrator {
         this.db.saveAutoFeederConfig({ last_run_at: ts, last_note: '当前所有在线节点均有运行中任务' });
         return 0;
       }
+      const reserveIdle = Math.max(0, cfg.reserve_idle_nodes || 0);
+      const availAfterReserve = Math.max(0, idleNodes.length - reserveIdle);
+      if (availAfterReserve <= 0) {
+        this.db.saveAutoFeederConfig({
+          last_run_at: ts,
+          last_note: `当前空闲机器 ${idleNodes.length} 台（保底预留 ${reserveIdle} 台），暂不自动下发`,
+        });
+        return 0;
+      }
+      const runningNodesCount = nodeStatuses.filter((s) => s.running_count > 0).length;
+      const availByConcurrent =
+        cfg.max_concurrent_nodes > 0
+          ? Math.max(0, cfg.max_concurrent_nodes - runningNodesCount)
+          : availAfterReserve;
+      if (availByConcurrent <= 0) {
+        this.db.saveAutoFeederConfig({
+          last_run_at: ts,
+          last_note: `当前已有 ${runningNodesCount} 台机器运行中（自动占机上限 ${cfg.max_concurrent_nodes} 台），等待空出工位`,
+        });
+        return 0;
+      }
+
+      const remainingQuota =
+        cfg.quota_mode === 'quota' ? Math.max(0, cfg.quota_total - cfg.dispatched_in_session) : Number.MAX_SAFE_INTEGER;
+      const fireBudget = Math.min(availAfterReserve, availByConcurrent, remainingQuota);
+      if (fireBudget <= 0) return 0;
+
       const fallbackTplId = cfg.template_id || this.db.listTaskTemplates()[0]?.id || undefined;
       const out = await this.fireStackToIdleNodes({
         template_id: fallbackTplId,
-        max_count: idleNodes.length,
+        max_count: fireBudget,
       });
       if (out.dispatched.length > 0) {
+        const nextCount = (cfg.dispatched_in_session || 0) + out.dispatched.length;
+        const hitQuota = cfg.quota_mode === 'quota' && nextCount >= cfg.quota_total;
         this.db.saveAutoFeederConfig({
+          enabled: hitQuota ? false : cfg.enabled,
+          dispatched_in_session: nextCount,
           last_run_at: ts,
-          last_note: `自动派发 ${out.dispatched.length} 项：${out.dispatched.map((d) => `${d.task_name}→${d.node_name}`).join('，')}`,
+          last_note: hitQuota
+            ? `自动派发 ${out.dispatched.length} 项（累计 ${nextCount}/${cfg.quota_total} 单已满额，已自动停火）：${out.dispatched.map((d) => `${d.task_name}→${d.node_name}`).join('，')}`
+            : `自动派发 ${out.dispatched.length} 项${cfg.quota_mode === 'quota' ? `（本轮 ${nextCount}/${cfg.quota_total} 单）` : ''}：${out.dispatched.map((d) => `${d.task_name}→${d.node_name}`).join('，')}`,
         });
+        if (hitQuota) {
+          this.db.addLog({
+            level: 'info',
+            category: 'dispatch',
+            title: '全自动补弹已达配额自动停火',
+            detail: `dispatched=${nextCount}/${cfg.quota_total}`,
+          });
+        }
       }
       return out.dispatched.length;
     } catch (err) {
