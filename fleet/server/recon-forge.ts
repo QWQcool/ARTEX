@@ -273,6 +273,7 @@ export interface ReconHttpOptions {
   insecureTls?: boolean;
   signal?: AbortSignal;
   redirectsLeft?: number;
+  resolvedIp?: string;
 }
 
 export interface ReconForgeDeps {
@@ -470,9 +471,11 @@ export async function defaultReconHttpRequest(
 
   return new Promise<ReconHttpResponse>((resolve, reject) => {
     let finished = false;
+    let wallTimer: NodeJS.Timeout | null = null;
     const done = (err: Error | null, resVal?: ReconHttpResponse) => {
       if (finished) return;
       finished = true;
+      if (wallTimer) clearTimeout(wallTimer);
       opts.signal?.removeEventListener('abort', onAbort);
       if (err) reject(err);
       else if (resVal) resolve(resVal);
@@ -487,7 +490,22 @@ export async function defaultReconHttpRequest(
       : {
           'User-Agent': 'Mozilla/5.0 (compatible; ArtexFleet-Recon/1.0)',
           Accept: 'application/json, text/html;q=0.9, */*;q=0.8',
+          Connection: 'close',
         };
+
+    const customLookup =
+      opts.resolvedIp && !tunnelSocket && net.isIPv4(opts.resolvedIp)
+        ? ((_hostname: string, lookupOpts: unknown, cb: (...args: unknown[]) => void) => {
+            const wantAll = Boolean(
+              lookupOpts && typeof lookupOpts === 'object' && (lookupOpts as { all?: boolean }).all,
+            );
+            if (wantAll) {
+              cb(null, [{ address: opts.resolvedIp!, family: 4 }]);
+            } else {
+              cb(null, opts.resolvedIp!, 4);
+            }
+          })
+        : undefined;
 
     const reqOpts: https.RequestOptions = {
       protocol: parsed.protocol,
@@ -497,8 +515,10 @@ export async function defaultReconHttpRequest(
       method: 'GET',
       headers: reqHeaders,
       timeout: timeoutMs,
+      ...(isShodanApi ? {} : { agent: false }),
+      ...(customLookup ? { lookup: customLookup as https.RequestOptions['lookup'] } : {}),
       ...(tunnelSocket ? { createConnection: () => tunnelSocket! } : {}),
-      ...(isHttps ? { rejectUnauthorized: !opts.insecureTls } : {}),
+      ...(isHttps ? { servername: parsed.hostname, rejectUnauthorized: !opts.insecureTls } : {}),
     };
 
     const decodeResponseBody = (rawBuf: Buffer, encodingHeader?: string): string => {
@@ -577,6 +597,11 @@ export async function defaultReconHttpRequest(
       done(new Error('Aborted'));
     };
 
+    wallTimer = setTimeout(() => {
+      req.destroy(new Error('Wall-clock request timeout'));
+      done(new Error('Wall-clock request timeout'));
+    }, timeoutMs + 500);
+
     if (opts.signal?.aborted) {
       req.destroy(new Error('Aborted'));
       done(new Error('Aborted'));
@@ -592,7 +617,7 @@ export async function defaultReconHttpRequest(
   });
 }
 
-async function defaultDnsResolve4(hostname: string, timeoutMs = 4000): Promise<string[]> {
+async function defaultDnsResolve4(hostname: string, timeoutMs = 2500): Promise<string[]> {
   let timer: NodeJS.Timeout | null = null;
   try {
     return await Promise.race([
@@ -1294,42 +1319,69 @@ export class ReconForgeManager {
         funnel,
       });
 
-      const prefixes = req.subdomain_prefixes || [];
-      const dnsTargets: Array<{ domain: string; host: string }> = [];
+      const prefixes = (req.subdomain_prefixes || []).slice(0, 8);
+      const shodanKnownHosts = new Set<string>();
+      const dnsTargets: Array<{ domain: string; host: string; fromShodan: boolean }> = [];
       const seenHosts = new Set<string>();
       for (const b of activeBuckets) {
-        const hostSet = new Set<string>([b.domain, ...b.hostnames]);
-        for (const p of prefixes) {
-          hostSet.add(`${p}.${b.domain}`);
-        }
-        for (const host of hostSet) {
-          if (seenHosts.has(host)) continue;
-          seenHosts.add(host);
-          dnsTargets.push({ domain: b.domain, host });
+        for (const sh of b.hostnames) shodanKnownHosts.add(sh);
+        const hostList: Array<{ host: string; fromShodan: boolean }> = [
+          { host: b.domain, fromShodan: true },
+          ...Array.from(b.hostnames).map((h) => ({ host: h, fromShodan: true })),
+          ...prefixes.map((p) => ({ host: `${p}.${b.domain}`, fromShodan: false })),
+        ];
+        for (const item of hostList) {
+          if (seenHosts.has(item.host)) continue;
+          seenHosts.add(item.host);
+          dnsTargets.push({ domain: b.domain, host: item.host, fromShodan: item.fromShodan });
         }
       }
 
       funnel.subdomain_queries = dnsTargets.length;
-      const resolvedHosts: Array<{ domain: string; host: string; ips: string[] }> = [];
+      const rawResolvedHosts: Array<{ domain: string; host: string; ips: string[]; fromShodan: boolean }> = [];
 
-      await runWithConcurrency(dnsTargets, 32, async (item) => {
+      await runWithConcurrency(dnsTargets, 64, async (item) => {
         checkCancelled();
         try {
           const ips = await this.dnsResolve4(item.host);
           if (Array.isArray(ips) && ips.length > 0) {
-            resolvedHosts.push({ domain: item.domain, host: item.host, ips: [...new Set(ips)] });
+            rawResolvedHosts.push({
+              domain: item.domain,
+              host: item.host,
+              ips: [...new Set(ips)].sort(),
+              fromShodan: item.fromShodan,
+            });
           }
         } catch {
           // NXDOMAIN / timeout
         }
       });
 
+      // Collapse wildcard DNS duplicates per (domain, IP set) while keeping Shodan-confirmed hosts
+      const syntheticPerIpKey = new Map<string, number>();
+      const resolvedHosts: Array<{ domain: string; host: string; ips: string[] }> = [];
+      const apexIpMap = new Map<string, string>();
+      for (const rh of rawResolvedHosts) {
+        if (rh.host === rh.domain && rh.ips[0]) {
+          apexIpMap.set(rh.domain, rh.ips[0]);
+        }
+        if (rh.fromShodan || shodanKnownHosts.has(rh.host)) {
+          resolvedHosts.push({ domain: rh.domain, host: rh.host, ips: rh.ips });
+          continue;
+        }
+        const ipKey = `${rh.domain}|${rh.ips.join(',')}`;
+        const seenCnt = syntheticPerIpKey.get(ipKey) ?? 0;
+        if (seenCnt >= 1) continue;
+        syntheticPerIpKey.set(ipKey, seenCnt + 1);
+        resolvedHosts.push({ domain: rh.domain, host: rh.host, ips: rh.ips });
+      }
+
       funnel.resolved_hosts = resolvedHosts.length;
 
       // ── Stage 4: Live HTTP/API Fingerprinting + Apex Business Site Check ──
       this.db.updateReconRun(runId, {
         stage: 'probe',
-        progress_note: `阶段 4/5：已解析 ${resolvedHosts.length} 个存活主机，正在探测指纹版本与认证方式...`,
+        progress_note: `阶段 4/5：已去重泛解析并锁定 ${resolvedHosts.length} 个候选主机，正在并发测活...`,
         funnel,
       });
 
@@ -1339,15 +1391,22 @@ export class ReconForgeManager {
       const isN8nPreset = req.preset === 'n8n' || probePath === '/rest/settings';
 
       const verifiedInstances: ReconInstanceItem[] = [];
-      const probeEndpoint = async (scheme: 'http' | 'https', host: string, port: number): Promise<ReconInstanceItem | null> => {
+      const liveVerifiedDomains = new Set<string>();
+      const probeEndpoint = async (
+        scheme: 'http' | 'https',
+        host: string,
+        port: number,
+        resolvedIp?: string,
+      ): Promise<ReconInstanceItem | null> => {
         const portPart = (scheme === 'https' && port === 443) || (scheme === 'http' && port === 80) ? '' : `:${port}`;
         const origin = `${scheme}://${host}${portPart}`;
         funnel.probed_endpoints++;
         try {
           const homeRes = await this.httpRequest(`${origin}/`, {
-            timeoutMs: 6000,
-            maxBytes: 256 * 1024,
+            timeoutMs: 3200,
+            maxBytes: 192 * 1024,
             insecureTls: true,
+            resolvedIp,
             signal,
           });
           if (homeRes.status === 0 || homeRes.status >= 500) return null;
@@ -1358,9 +1417,10 @@ export class ReconForgeManager {
             const pathUrl = `${origin}${probePath.startsWith('/') ? probePath : `/${probePath}`}`;
             try {
               const sRes = await this.httpRequest(pathUrl, {
-                timeoutMs: 5000,
-                maxBytes: 256 * 1024,
+                timeoutMs: 2500,
+                maxBytes: 128 * 1024,
                 insecureTls: true,
+                resolvedIp,
                 signal,
               });
               if (sRes.status >= 200 && sRes.status < 400) {
@@ -1441,26 +1501,42 @@ export class ReconForgeManager {
         }
       };
 
-      const probeConcurrency = Math.max(4, Math.min(64, req.probe_concurrency || 16));
+      const probeConcurrency = Math.max(8, Math.min(64, req.probe_concurrency ? Math.max(28, req.probe_concurrency) : 32));
+      const stdPorts = probePorts.filter((p) => p === 443 || p === 80);
+      const altPorts = probePorts.filter((p) => p !== 443 && p !== 80).slice(0, 1);
+      const orderedPorts = [...new Set([...stdPorts, ...altPorts])];
+      let completedHosts = 0;
+
       await runWithConcurrency(resolvedHosts, probeConcurrency, async (rh) => {
         checkCancelled();
         let matchedHost = false;
-        const orderedPorts = [...new Set(probePorts)];
+        const primaryIp = rh.ips[0];
         for (const port of orderedPorts) {
           if (matchedHost) break;
           const schemes: Array<'https' | 'http'> =
-            port === 443 ? ['https'] : port === 80 ? ['http'] : ['https', 'http'];
+            port === 443 ? ['https'] : ['http'];
           for (const scheme of schemes) {
             checkCancelled();
-            const hit = await probeEndpoint(scheme, rh.host, port);
+            const hit = await probeEndpoint(scheme, rh.host, port, primaryIp);
             if (hit) {
               hit.domain = rh.domain;
               hit.ips = rh.ips;
               verifiedInstances.push(hit);
+              liveVerifiedDomains.add(rh.domain);
               matchedHost = true;
               break;
             }
           }
+        }
+        completedHosts++;
+        if (completedHosts % 20 === 0 || completedHosts === resolvedHosts.length) {
+          funnel.verified_instances = verifiedInstances.length;
+          funnel.verified_domains = liveVerifiedDomains.size;
+          this.db.updateReconRun(runId, {
+            stage: 'probe',
+            progress_note: `阶段 4/5：已探测 ${completedHosts}/${resolvedHosts.length} 主机，当前命中 ${liveVerifiedDomains.size} 个有效域名...`,
+            funnel,
+          });
         }
       });
 
@@ -1475,14 +1551,16 @@ export class ReconForgeManager {
       const siteInfoByDomain = new Map<string, { title: string; wordCount: number }>();
       const verifiedDomainsRaw = Array.from(byDomain.keys());
 
-      await runWithConcurrency(verifiedDomainsRaw, 12, async (dom) => {
+      await runWithConcurrency(verifiedDomainsRaw, 24, async (dom) => {
         checkCancelled();
+        const domIp = apexIpMap.get(dom);
         for (const scheme of ['https', 'http'] as const) {
           try {
             const res = await this.httpRequest(`${scheme}://${dom}/`, {
-              timeoutMs: 5000,
-              maxBytes: 256 * 1024,
+              timeoutMs: 2800,
+              maxBytes: 160 * 1024,
               insecureTls: true,
+              resolvedIp: domIp,
               signal,
             });
             if (res.status > 0 && res.status < 500) {
