@@ -3,6 +3,8 @@ import {
   Archive,
   BookOpen,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Download,
   ExternalLink,
@@ -55,6 +57,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
   const [reportError, setReportError] = useState('');
   const [viewMode, setViewMode] = useState<ReportViewMode>('structured');
   const [wideFocus, setWideFocus] = useState(false);
+  const [expandedMachines, setExpandedMachines] = useState<Record<string, boolean>>({});
 
   const parsedReport = useMemo(
     () => (activeReport?.markdown ? parseArtexReportMarkdown(activeReport.markdown) : null),
@@ -103,6 +106,25 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       );
     });
   }, [items, nodeFilter, statusFilter, search]);
+
+  const groupedByMachine = useMemo(() => {
+    const map = new Map<string, { nodeId: string; nodeName: string; items: ClusterReportSummaryItem[] }>();
+    for (const item of filteredItems) {
+      let grp = map.get(item.node_id);
+      if (!grp) {
+        grp = { nodeId: item.node_id, nodeName: item.node_name || item.node_id, items: [] };
+        map.set(item.node_id, grp);
+      }
+      grp.items.push(item);
+    }
+    const orderIdx = new Map<string, number>();
+    nodes.forEach((n, idx) => orderIdx.set(n.id, idx));
+    return Array.from(map.values()).sort((a, b) => {
+      const ra = orderIdx.has(a.nodeId) ? orderIdx.get(a.nodeId)! : 999;
+      const rb = orderIdx.has(b.nodeId) ? orderIdx.get(b.nodeId)! : 999;
+      return ra - rb;
+    });
+  }, [filteredItems, nodes]);
 
   const openReport = useCallback(
     async (item: { node_id: string; task_id: string }, forceRefresh = false) => {
@@ -309,12 +331,12 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
         </button>
       </div>
 
-      {/* Split Pane */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+      {/* Split Pane: Collapsible Machine Dropdowns (Default Collapsed) + Expanded Report Viewer */}
+      <div className="flex flex-col lg:flex-row gap-3 items-start">
         {/* Left Task Catalog */}
         {!wideFocus && (
-        <div className="lg:col-span-4 bg-surface border border-line rounded-xl overflow-hidden">
-          <div className="px-3.5 py-2.5 border-b border-line flex items-center justify-between text-xs bg-subtle/40">
+        <div className="w-full lg:w-[292px] xl:w-[310px] shrink-0 bg-surface border border-line rounded-xl overflow-hidden">
+          <div className="px-3 py-2.5 border-b border-line flex items-center justify-between gap-2 text-xs bg-subtle/40">
             <button
               type="button"
               onClick={toggleAllVisible}
@@ -325,63 +347,177 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
                 ? '取消全选'
                 : `全选 (${filteredItems.length})`}
             </button>
-            <span className="text-ink-muted">
-              已缓存 {items.filter((i) => i.has_report).length}/{items.length}
-            </span>
+            <div className="flex items-center gap-2 text-[11px]">
+              {!nodeFilter && groupedByMachine.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const allOpen = groupedByMachine.every((g) => expandedMachines[g.nodeId]);
+                    if (allOpen) {
+                      setExpandedMachines({});
+                    } else {
+                      const next: Record<string, boolean> = {};
+                      for (const g of groupedByMachine) next[g.nodeId] = true;
+                      setExpandedMachines(next);
+                    }
+                  }}
+                  className="text-brand-fg hover:underline"
+                >
+                  {groupedByMachine.every((g) => expandedMachines[g.nodeId]) ? '全部收起' : '展开全部'}
+                </button>
+              )}
+              <span className="text-ink-muted tabular-nums">
+                已缓存 {items.filter((i) => i.has_report).length}/{items.length}
+              </span>
+            </div>
           </div>
 
-          <div className="divide-y divide-line max-h-[calc(100vh-17rem)] overflow-y-auto">
-            {filteredItems.length === 0 ? (
+          <div className="divide-y divide-line max-h-[calc(100vh-15rem)] overflow-y-auto">
+            {groupedByMachine.length === 0 ? (
               <div className="py-14 px-4 text-center text-xs text-ink-muted">
                 暂无任务数据（请先在总览同步集群或启动任务）
               </div>
             ) : (
-              filteredItems.map((item) => {
-                const key = itemKey(item);
-                const selected = key === selectedKey;
-                const checked = Boolean(checkedKeys[key]);
+              groupedByMachine.map((group) => {
+                const allGroupChecked =
+                  group.items.length > 0 && group.items.every((it) => Boolean(checkedKeys[itemKey(it)]));
+                const forceOpen = Boolean(nodeFilter) || Boolean(search.trim());
+                const isOpen = forceOpen || Boolean(expandedMachines[group.nodeId]);
+                const runningCnt = group.items.filter(
+                  (it) => it.task_status.toLowerCase() === 'running',
+                ).length;
+                const totalFindings = group.items.reduce((sum, it) => sum + (it.findings_count || 0), 0);
+                const containsSelected = group.items.some((it) => itemKey(it) === selectedKey);
+
                 return (
-                  <div
-                    key={key}
-                    className={`px-3.5 py-2.5 flex items-start gap-2.5 transition-colors cursor-pointer ${
-                      selected ? 'bg-brand-soft/60' : 'hover:bg-subtle/60'
-                    }`}
-                    onClick={() => void openReport(item, false)}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) =>
-                        setCheckedKeys((prev) => ({ ...prev, [key]: e.target.checked }))
-                      }
-                      className="mt-1 shrink-0"
-                    />
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-ink truncate">{item.task_name}</span>
-                        {item.task_status && <StatusBadge status={item.task_status} />}
-                      </div>
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
-                        <span className="font-mono truncate">
-                          {item.node_name} · #{item.task_id}
+                  <div key={group.nodeId}>
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        if (forceOpen) return;
+                        setExpandedMachines((prev) => ({
+                          ...prev,
+                          [group.nodeId]: !prev[group.nodeId],
+                        }));
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          if (!forceOpen) {
+                            setExpandedMachines((prev) => ({
+                              ...prev,
+                              [group.nodeId]: !prev[group.nodeId],
+                            }));
+                          }
+                        }
+                      }}
+                      className={`px-3 py-2 flex items-center justify-between gap-1.5 text-xs cursor-pointer select-none transition-colors ${
+                        containsSelected && !isOpen
+                          ? 'bg-brand-soft/45 hover:bg-brand-soft/60'
+                          : 'bg-subtle/50 hover:bg-subtle'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={allGroupChecked}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => {
+                            const nextChecked = e.target.checked;
+                            setCheckedKeys((prev) => {
+                              const next = { ...prev };
+                              for (const it of group.items) {
+                                next[itemKey(it)] = nextChecked;
+                              }
+                              return next;
+                            });
+                          }}
+                          className="shrink-0 cursor-pointer"
+                          title={`全选 ${group.nodeName} 的报告`}
+                        />
+                        {isOpen ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-ink-muted shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-ink-muted shrink-0" />
+                        )}
+                        <span className="font-semibold text-ink truncate" title={group.nodeName}>
+                          {group.nodeName}
                         </span>
-                        <span className="flex items-center gap-1.5 shrink-0">
-                          <span>{item.findings_count} 漏洞</span>
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] ${
-                              item.error
-                                ? 'bg-rose-500/15 text-rose-500'
-                                : item.has_report
-                                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                                  : 'bg-subtle text-ink-muted'
-                            }`}
-                          >
-                            {item.error ? '失败' : item.has_report ? '已缓存' : '未拉取'}
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0 text-[10px] tabular-nums">
+                        {runningCnt > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 font-medium">
+                            运行 {runningCnt}
                           </span>
+                        )}
+                        {totalFindings > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-subtle border border-line text-ink-secondary">
+                            {totalFindings} 洞
+                          </span>
+                        )}
+                        <span className="px-1.5 py-0.5 rounded bg-surface border border-line font-mono text-ink-muted">
+                          {group.items.length}
                         </span>
                       </div>
                     </div>
+
+                    {isOpen && (
+                      <div className="divide-y divide-line/60 border-t border-line/60 bg-surface">
+                        {group.items.map((item) => {
+                          const key = itemKey(item);
+                          const selected = key === selectedKey;
+                          const checked = Boolean(checkedKeys[key]);
+                          return (
+                            <div
+                              key={key}
+                              className={`pl-5 pr-3 py-2.5 flex items-start gap-2 transition-colors cursor-pointer ${
+                                selected
+                                  ? 'bg-brand-soft/60 border-l-2 border-l-brand'
+                                  : 'hover:bg-subtle/60 border-l-2 border-l-transparent'
+                              }`}
+                              onClick={() => void openReport(item, false)}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) =>
+                                  setCheckedKeys((prev) => ({ ...prev, [key]: e.target.checked }))
+                                }
+                                className="mt-0.5 shrink-0 cursor-pointer"
+                              />
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-semibold text-ink truncate">{item.task_name}</span>
+                                  {item.task_status && <StatusBadge status={item.task_status} />}
+                                </div>
+                                <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
+                                  <span className="font-mono text-brand-fg/85 truncate">
+                                    {item.node_name} · #{item.task_id}
+                                  </span>
+                                  <span className="flex items-center gap-1.5 shrink-0 tabular-nums">
+                                    <span>{item.findings_count} 漏洞</span>
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded text-[10px] ${
+                                        item.error
+                                          ? 'bg-rose-500/15 text-rose-500'
+                                          : item.has_report
+                                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                            : 'bg-subtle text-ink-muted'
+                                      }`}
+                                    >
+                                      {item.error ? '失败' : item.has_report ? '已缓存' : '未拉取'}
+                                    </span>
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })
@@ -391,7 +527,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
         )}
 
         {/* Right Markdown Viewer */}
-        <div className={`${wideFocus ? 'lg:col-span-12' : 'lg:col-span-8'} bg-surface border border-line rounded-xl overflow-hidden min-h-[500px] flex flex-col`}>
+        <div className="flex-1 min-w-0 w-full bg-surface border border-line rounded-xl overflow-hidden min-h-[540px] flex flex-col">
           {activeReport ? (
             <>
               <div className="px-4 py-3 border-b border-line flex flex-wrap items-center justify-between gap-2.5 bg-subtle/40">

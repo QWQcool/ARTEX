@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { taskTiming } from './task-time.js';
 import { decryptSecret, encryptSecret, maskSecret } from './crypto.js';
+import { normalizeRegistryRootOrIp } from './phase3.js';
 import { normalizeSub2ApiOrigin } from './sub2api.js';
 import type {
   AccessMode,
@@ -691,6 +692,7 @@ export class FleetDB {
       .run(restartTs, restartTs);
 
     this.normalizeSingleDefaultLlmTemplate();
+    this.normalizeAssetRegistryInPlace();
   }
 
   private normalizeSingleDefaultLlmTemplate(): void {
@@ -3144,6 +3146,187 @@ export class FleetDB {
       item_id: String(r.item_id || ''),
       first_seen_at: String(r.first_seen_at || ''),
     }));
+  }
+
+  normalizeAssetRegistryInPlace(opts?: { includeFileBatches?: boolean }): {
+    before: number;
+    after: number;
+    removed: number;
+  } {
+    const whereClause = opts?.includeFileBatches
+      ? ''
+      : 'WHERE batch_id NOT IN (SELECT id FROM file_dispatch_batches)';
+    const rows = this.db
+      .prepare(`SELECT * FROM dispatched_asset_targets ${whereClause} ORDER BY first_seen_at ASC`)
+      .all() as Row[];
+
+    if (rows.length > 0) {
+      let needsRewrite = false;
+      const merged = new Map<
+        string,
+        {
+          target_key: string;
+          display_value: string;
+          scope_kind: string;
+          source_file: string;
+          batch_id: string;
+          item_id: string;
+          first_seen_at: string;
+        }
+      >();
+
+      for (const r of rows) {
+        const rawKey = String(r.target_key || '');
+        const rawDisplay = String(r.display_value || '');
+        const norm = normalizeRegistryRootOrIp(rawDisplay || rawKey) || normalizeRegistryRootOrIp(rawKey);
+        if (!norm) {
+          needsRewrite = true;
+          continue;
+        }
+        if (
+          rawKey !== norm.target_key ||
+          rawDisplay !== norm.display_value ||
+          String(r.scope_kind || '') !== norm.scope_kind
+        ) {
+          needsRewrite = true;
+        }
+        if (merged.has(norm.target_key)) {
+          needsRewrite = true;
+          continue;
+        }
+        merged.set(norm.target_key, {
+          target_key: norm.target_key,
+          display_value: norm.display_value,
+          scope_kind: norm.scope_kind,
+          source_file: String(r.source_file || ''),
+          batch_id: String(r.batch_id || ''),
+          item_id: String(r.item_id || ''),
+          first_seen_at: String(r.first_seen_at || nowIso()),
+        });
+      }
+
+      if (needsRewrite) {
+        this.withWriteTransaction(() => {
+          if (opts?.includeFileBatches) {
+            this.db.prepare('DELETE FROM dispatched_asset_targets').run();
+          } else {
+            this.db
+              .prepare('DELETE FROM dispatched_asset_targets WHERE batch_id NOT IN (SELECT id FROM file_dispatch_batches)')
+              .run();
+          }
+          const ins = this.db.prepare(
+            `INSERT OR IGNORE INTO dispatched_asset_targets (
+              target_key, display_value, scope_kind, source_file, batch_id, item_id, first_seen_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          );
+          for (const item of merged.values()) {
+            ins.run(
+              item.target_key,
+              item.display_value,
+              item.scope_kind,
+              item.source_file,
+              item.batch_id,
+              item.item_id,
+              item.first_seen_at,
+            );
+          }
+        });
+      }
+    }
+
+    // Also normalize ammo_stack top_preview entries so subdomains do not clutter stack cards
+    const stackRows = this.db.prepare('SELECT id, top_preview_json FROM ammo_stack').all() as Array<{
+      id: string;
+      top_preview_json: string;
+    }>;
+    const updStack = this.db.prepare('UPDATE ammo_stack SET top_preview_json = ? WHERE id = ?');
+    for (const sr of stackRows) {
+      let arr: string[] = [];
+      try {
+        const parsed = JSON.parse(sr.top_preview_json || '[]');
+        if (Array.isArray(parsed)) arr = parsed.map((x) => String(x || ''));
+      } catch {
+        continue;
+      }
+      if (arr.length === 0) continue;
+      const cleanPreview: string[] = [];
+      const seen = new Set<string>();
+      let changed = false;
+      for (const entry of arr) {
+        const norm = normalizeRegistryRootOrIp(entry);
+        const val = norm ? norm.display_value : entry.trim();
+        if (val !== entry) changed = true;
+        if (val && !seen.has(val)) {
+          seen.add(val);
+          cleanPreview.push(val);
+        } else if (val) {
+          changed = true;
+        }
+      }
+      if (changed) {
+        updStack.run(JSON.stringify(cleanPreview.slice(0, 5)), sr.id);
+      }
+    }
+
+    const afterCount = Number(
+      (
+        this.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM dispatched_asset_targets ${whereClause}`)
+          .get() as { cnt?: number } | undefined
+      )?.cnt || 0,
+    );
+    return {
+      before: rows.length,
+      after: afterCount,
+      removed: Math.max(0, rows.length - afterCount),
+    };
+  }
+
+  queryAssetRegistryRootItems(
+    limit = 100,
+    query = '',
+  ): { total_unique_targets: number; items: DispatchedAssetTargetRecord[] } {
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
+    const q = query.trim().toLowerCase();
+    const allRows = this.db
+      .prepare('SELECT * FROM dispatched_asset_targets ORDER BY first_seen_at ASC')
+      .all() as Row[];
+
+    const dedupMap = new Map<string, DispatchedAssetTargetRecord>();
+    for (const r of allRows) {
+      const rawKey = String(r.target_key || '');
+      const rawDisplay = String(r.display_value || '');
+      const norm = normalizeRegistryRootOrIp(rawDisplay || rawKey) || normalizeRegistryRootOrIp(rawKey);
+      if (!norm) continue;
+      if (!dedupMap.has(norm.target_key)) {
+        dedupMap.set(norm.target_key, {
+          target_key: norm.target_key,
+          display_value: norm.display_value,
+          scope_kind: norm.scope_kind,
+          source_file: String(r.source_file || ''),
+          batch_id: String(r.batch_id || ''),
+          item_id: String(r.item_id || ''),
+          first_seen_at: String(r.first_seen_at || ''),
+        });
+      }
+    }
+
+    const sortedDesc = Array.from(dedupMap.values()).sort((a, b) =>
+      b.first_seen_at.localeCompare(a.first_seen_at),
+    );
+    const filtered = q
+      ? sortedDesc.filter(
+          (r) =>
+            r.display_value.toLowerCase().includes(q) ||
+            r.source_file.toLowerCase().includes(q) ||
+            r.target_key.toLowerCase().includes(q),
+        )
+      : sortedDesc;
+
+    return {
+      total_unique_targets: dedupMap.size,
+      items: filtered.slice(0, safeLimit),
+    };
   }
 
   clearAssetTargets(batchId?: string): number {

@@ -4590,12 +4590,15 @@ export function createApiApp(deps: RouterDeps): express.Express {
         return;
       }
       const buf = fs.readFileSync(resolved);
-      const canon = extractCanonicalTargetsFromBuffer(att.original_name, buf, 'auto', {
+      const rootCanon = extractCanonicalTargetsFromBuffer(att.original_name, buf, 'root_domain', {
         respectSmartSheetFilter: true,
       });
-      if (canon.targets.length > 0 && body.register_dedup !== false) {
+      const instanceCanon = extractCanonicalTargetsFromBuffer(att.original_name, buf, 'auto', {
+        respectSmartSheetFilter: true,
+      });
+      if (rootCanon.targets.length > 0 && body.register_dedup !== false) {
         db.recordAssetTargets(
-          canon.targets.map((t) => ({
+          rootCanon.targets.map((t) => ({
             target_key: t.key,
             display_value: t.display,
             scope_kind: t.scope_kind,
@@ -4610,9 +4613,9 @@ export function createApiApp(deps: RouterDeps): express.Express {
         attachment_id: att.id,
         prompt_name: '本地上传入栈',
         template_name: '工作表附件',
-        domain_count: canon.targets.length,
-        instance_count: canon.targets.length,
-        top_preview: canon.targets.slice(0, 5).map((t) => t.display),
+        domain_count: rootCanon.targets.length,
+        instance_count: instanceCanon.targets.length,
+        top_preview: rootCanon.targets.slice(0, 5).map((t) => t.display),
       });
       res.status(201).json({
         item,
@@ -4645,16 +4648,12 @@ export function createApiApp(deps: RouterDeps): express.Express {
   app.get('/api/recon/asset-registry', (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
     const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 100));
-    const summary = db.getAssetPoolSummary(limit);
-    const items = q
-      ? summary.recent_targets.filter(
-          (r) =>
-            r.display_value.toLowerCase().includes(q) ||
-            r.source_file.toLowerCase().includes(q) ||
-            r.target_key.toLowerCase().includes(q),
-        )
-      : summary.recent_targets;
-    res.json({ total_unique_targets: summary.total_targets, items });
+    res.json(db.queryAssetRegistryRootItems(limit, q));
+  });
+
+  app.post('/api/recon/asset-registry/normalize', (_req, res) => {
+    const stats = db.normalizeAssetRegistryInPlace({ includeFileBatches: true });
+    res.json({ ok: true, ...stats, ...db.queryAssetRegistryRootItems(100) });
   });
 
   app.post('/api/recon/asset-registry/import-xlsx', (req, res) => {
@@ -4679,7 +4678,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
       const canon = extractCanonicalTargetsFromBuffer(att.original_name, buf, 'root_domain', {
         respectSmartSheetFilter: false,
       });
-      const before = db.getAssetPoolSummary(1).total_targets;
+      const before = db.queryAssetRegistryRootItems(1).total_unique_targets;
       if (canon.targets.length > 0) {
         db.recordAssetTargets(
           canon.targets.map((t) => ({
@@ -4692,7 +4691,7 @@ export function createApiApp(deps: RouterDeps): express.Express {
           })),
         );
       }
-      const after = db.getAssetPoolSummary(1).total_targets;
+      const after = db.queryAssetRegistryRootItems(1).total_unique_targets;
       res.json({
         ok: true,
         parsed_targets: canon.targets.length,

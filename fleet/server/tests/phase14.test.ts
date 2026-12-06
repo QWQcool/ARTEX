@@ -407,3 +407,76 @@ test('Recon API config masking, Shodan test endpoint, inspect-sheets and split-x
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Asset registry keeps only root domains (eTLD+1) and standalone pure IPs while migrating historical subdomains', () => {
+  const { dir, db } = createTempEnv();
+  try {
+    // Simulate legacy subdomain & URL entries alongside pure IPs
+    db.recordAssetTargets([
+      {
+        target_key: 'domain:n8n.pipingrock.com',
+        display_value: 'n8n.pipingrock.com',
+        scope_kind: 'subdomain',
+        source_file: 'legacy.xlsx',
+        batch_id: 'stack-upload:1',
+        item_id: '1',
+      },
+      {
+        target_key: 'domain:auto.simple.biz',
+        display_value: 'auto.simple.biz',
+        scope_kind: 'subdomain',
+        source_file: 'legacy.xlsx',
+        batch_id: 'stack-upload:1',
+        item_id: '1',
+      },
+      {
+        target_key: 'url:https://n8n.simple.biz:5678/rest/settings',
+        display_value: 'https://n8n.simple.biz:5678/rest/settings',
+        scope_kind: 'subdomain',
+        source_file: 'legacy.xlsx',
+        batch_id: 'stack-upload:1',
+        item_id: '1',
+      },
+      {
+        target_key: 'domain:flow.acme.co.uk',
+        display_value: 'flow.acme.co.uk',
+        scope_kind: 'subdomain',
+        source_file: 'legacy.xlsx',
+        batch_id: 'registry-import:2',
+        item_id: '2',
+      },
+      {
+        target_key: 'ip:104.223.119.143',
+        display_value: '104.223.119.143',
+        scope_kind: 'ip',
+        source_file: 'legacy.xlsx',
+        batch_id: 'stack-upload:1',
+        item_id: '1',
+      },
+    ]);
+
+    const stats = db.normalizeAssetRegistryInPlace();
+    assert.equal(stats.before, 5);
+    assert.equal(stats.after, 4);
+    assert.equal(stats.removed, 1);
+
+    const reg = db.queryAssetRegistryRootItems(50);
+    assert.equal(reg.total_unique_targets, 4);
+    assert.deepEqual(
+      reg.items.map((x) => x.display_value).sort(),
+      ['104.223.119.143', 'acme.co.uk', 'pipingrock.com', 'simple.biz'],
+    );
+
+    // Also verify canonicalizeAssetTarget in root_domain mode keeps pure IP and collapses URLs/subdomains
+    const subUrl = canonicalizeAssetTarget('https://automate.murfy.fr/login', 'root_domain');
+    assert.equal(subUrl?.key, 'domain:murfy.fr');
+    assert.equal(subUrl?.display, 'murfy.fr');
+
+    const pureIp = canonicalizeAssetTarget('http://192.3.8.154:8080/', 'root_domain');
+    assert.equal(pureIp?.key, 'ip:192.3.8.154');
+    assert.equal(pureIp?.display, '192.3.8.154');
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

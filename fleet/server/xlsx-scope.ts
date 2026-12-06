@@ -1,6 +1,6 @@
 import net from 'node:net';
 import zlib from 'node:zlib';
-import { csvEscape, inferTaskScope } from './phase3.js';
+import { csvEscape, inferTaskScope, normalizeRegistryRootOrIp } from './phase3.js';
 import type {
   AttachmentScopeItem,
   AttachmentScopeParseResult,
@@ -775,6 +775,17 @@ export function canonicalizeAssetTarget(
 ): CanonicalAssetTarget | null {
   const cleaned = (raw || '').replace(/[.,;:!?)\]}'"`，；。！？、]+$/g, '').trim();
   if (!cleaned) return null;
+
+  if (scopeMode === 'root_domain') {
+    const norm = normalizeRegistryRootOrIp(cleaned);
+    if (!norm) return null;
+    return {
+      key: norm.target_key,
+      display: norm.display_value,
+      scope_kind: norm.scope_kind,
+      scope_value: norm.display_value,
+    };
+  }
 
   const effectiveMode: ScopeKindMode = scopeMode === 'none' ? 'auto' : scopeMode;
   const scope = inferTaskScope(cleaned, effectiveMode);

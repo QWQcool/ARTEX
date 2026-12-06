@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   CheckCircle2,
   ChevronDown,
@@ -11,8 +12,11 @@ import {
   Eye,
   EyeOff,
   FolderSync,
+  GripVertical,
+  Maximize2,
   Megaphone,
   MessageSquare,
+  Minimize2,
   Paperclip,
   Plus,
   RefreshCw,
@@ -196,11 +200,70 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [archiving, setArchiving] = useState(false);
   const [includeWorkersOnArchive, setIncludeWorkersOnArchive] = useState(true);
 
-  // Filters
+  // Filters & Layout Preferences
   const [search, setSearch] = useState('');
   const [nodeFilter, setNodeFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [sort, setSort] = useState('created-desc');
+  const [wideFocus, setWideFocus] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('artex_sessions_wide_focus_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [expandedMachines, setExpandedMachines] = useState<Record<string, boolean>>({});
+  const [machineSortMode, setMachineSortMode] = useState<'custom' | 'running-first' | 'idle-first'>(() => {
+    try {
+      const saved = window.localStorage.getItem('artex_machine_sort_mode_v1');
+      if (saved === 'running-first' || saved === 'idle-first' || saved === 'custom') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'custom';
+  });
+  const [machineCustomOrder, setMachineCustomOrder] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('artex_machine_custom_order_v1');
+      const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+      if (Array.isArray(parsed) && parsed.every((x) => typeof x === 'string')) return parsed;
+    } catch {
+      // ignore storage errors
+    }
+    return [];
+  });
+  const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+  const [dragOverNodeId, setDragOverNodeId] = useState<string | null>(null);
+
+  const toggleWideFocus = useCallback((next?: boolean) => {
+    setWideFocus((prev) => {
+      const val = typeof next === 'boolean' ? next : !prev;
+      try {
+        window.localStorage.setItem('artex_sessions_wide_focus_v1', val ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return val;
+    });
+  }, []);
+
+  const updateMachineSortMode = useCallback((mode: 'custom' | 'running-first' | 'idle-first') => {
+    setMachineSortMode(mode);
+    try {
+      window.localStorage.setItem('artex_machine_sort_mode_v1', mode);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const saveMachineCustomOrder = useCallback((order: string[]) => {
+    setMachineCustomOrder(order);
+    try {
+      window.localStorage.setItem('artex_machine_custom_order_v1', JSON.stringify(order));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const [now, setNow] = useState(Date.now);
   const [pendingAction, setPendingAction] = useState<TaskAction | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
@@ -216,9 +279,19 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
     return 'all';
   });
-  const [promptMarkOnCopy, setPromptMarkOnCopy] = useState<boolean>(() => {
+  const [autoMarkReadOnCopy, setAutoMarkReadOnCopy] = useState<boolean>(() => {
     try {
-      const saved = window.localStorage.getItem('artex_cred_prompt_mark_on_copy');
+      const saved = window.localStorage.getItem('artex_cred_auto_mark_read_v1');
+      if (saved === '0') return false;
+      if (saved === '1') return true;
+    } catch {
+      // ignore storage access issues
+    }
+    return true;
+  });
+  const [hideMockCredentials, setHideMockCredentials] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('artex_cred_hide_mock_v1');
       if (saved === '0') return false;
       if (saved === '1') return true;
     } catch {
@@ -230,10 +303,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [credCopyWithHeaders, setCredCopyWithHeaders] = useState<boolean>(false);
   const [selectedCredIds, setSelectedCredIds] = useState<Record<string, boolean>>({});
   const [dragSelectedCredIds, setDragSelectedCredIds] = useState<string[]>([]);
-  const [pendingCopiedMark, setPendingCopiedMark] = useState<{
+  const [lastAutoMarked, setLastAutoMarked] = useState<{
     label: string;
     secrets: string[];
-    totalCopied: number;
   } | null>(null);
   const [markingHarvested, setMarkingHarvested] = useState<boolean>(false);
   const plaintextBoxRef = useRef<HTMLDivElement | null>(null);
@@ -482,6 +554,17 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     ...s, ...taskSummaries.get(`${s.node_id}:${s.task_id}`),
   })), [indexRows, taskSummaries]);
 
+  const hasTaskAttention = useCallback((s: {
+    task_status?: string;
+    needs_human_decision?: boolean;
+    last_activity_summary?: string;
+  }): boolean => {
+    if (canonicalTaskStatus(s.task_status || '') === 'failed') return true;
+    if (s.needs_human_decision) return true;
+    const sum = s.last_activity_summary || '';
+    return /验收失败|没有落地成果|无落地成果|基本都没有|主 Agent 出错|error:\s*status\s*[45]\d\d/i.test(sum);
+  }, []);
+
   const filteredSessions = useMemo(() => {
     const q = search.trim().toLowerCase();
     const rows = sessionsIndex.filter((s) => {
@@ -495,33 +578,17 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         s.last_activity_summary.toLowerCase().includes(q)
       );
     });
-    if (sort === 'node') return rows;
-    const direction = sort.endsWith('asc') ? 1 : -1;
+    const effectiveSort = sort === 'node' ? 'created-desc' : sort;
+    const direction = effectiveSort.endsWith('asc') ? 1 : -1;
     return rows.map((row) => ({
       row,
-      value: sort.startsWith('created') ? Date.parse(row.task_created_at || '') : taskRuntimeSeconds(row, now),
+      value: effectiveSort.startsWith('created') ? Date.parse(row.task_created_at || '') : taskRuntimeSeconds(row, now),
     })).sort(({ value: a }, { value: b }) => {
       if (!Number.isFinite(a)) return Number.isFinite(b) ? 1 : 0;
       if (!Number.isFinite(b)) return -1;
       return direction * (a - b);
     }).map(({ row }) => row);
   }, [sessionsIndex, nodeFilter, statusFilter, search, sort, now]);
-
-  const groupedByNode = useMemo(() => {
-    if (sort !== 'node') {
-      return filteredSessions.length ? [{ nodeId: '', nodeName: '', items: filteredSessions }] : [];
-    }
-    const map = new Map<string, { nodeId: string; nodeName: string; items: SessionIndexRecord[] }>();
-    for (const s of filteredSessions) {
-      let grp = map.get(s.node_id);
-      if (!grp) {
-        grp = { nodeId: s.node_id, nodeName: s.node_name || s.node_id, items: [] };
-        map.set(s.node_id, grp);
-      }
-      grp.items.push(s);
-    }
-    return Array.from(map.values());
-  }, [filteredSessions, sort]);
 
   useEffect(() => {
     if (!activeTask && filteredSessions.length > 0) {
@@ -1300,17 +1367,57 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
   };
 
-  const updatePromptMarkOnCopy = (next: boolean) => {
-    setPromptMarkOnCopy(next);
-    if (!next) setPendingCopiedMark(null);
+  const updateAutoMarkReadOnCopy = (next: boolean) => {
+    setAutoMarkReadOnCopy(next);
     try {
-      window.localStorage.setItem('artex_cred_prompt_mark_on_copy', next ? '1' : '0');
+      window.localStorage.setItem('artex_cred_auto_mark_read_v1', next ? '1' : '0');
     } catch {
       // ignore storage access issues
     }
   };
 
-  const queryFilteredCredentials = useMemo(() => {
+  const updateHideMockCredentials = (next: boolean) => {
+    setHideMockCredentials(next);
+    try {
+      window.localStorage.setItem('artex_cred_hide_mock_v1', next ? '1' : '0');
+    } catch {
+      // ignore storage access issues
+    }
+  };
+
+  const isLikelyMockCredential = useCallback((rawSecret: string): boolean => {
+    const s = (rawSecret || '').trim();
+    if (!s) return true;
+    const lower = s.toLowerCase();
+    if (
+      lower.includes('notarealkey') ||
+      lower.includes('mocktest') ||
+      lower.includes('your-api-key') ||
+      lower.includes('your_api_key') ||
+      lower.includes('1234567890abcdef') ||
+      lower.includes('verysecretlongkey') ||
+      lower.includes('setup-token-value') ||
+      lower.includes('placeholder') ||
+      lower.includes('fake-key') ||
+      lower.includes('fake_key') ||
+      lower.endsWith('-test') ||
+      lower.endsWith('_test') ||
+      lower.endsWith('-mock') ||
+      lower.endsWith('_mock')
+    ) {
+      return true;
+    }
+    const antMatch = /^sk-ant-(?:api\d+|oat\d+|usr|sid\d+)-(.+)$/.exec(s);
+    if (antMatch) {
+      const body = antMatch[1];
+      if (!/[A-Z]/.test(body) && /^[a-z0-9]+(?:-[a-z0-9]+){1,8}$/.test(body)) {
+        return true;
+      }
+    }
+    return false;
+  }, []);
+
+  const rawSearchMatchedCredentials = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (intel?.credentials || []).filter((c) => {
       if (!q) return true;
@@ -1323,6 +1430,19 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       );
     });
   }, [intel?.credentials, search]);
+
+  const hiddenMockCredCount = useMemo(
+    () => rawSearchMatchedCredentials.filter((c) => isLikelyMockCredential(c.secret)).length,
+    [rawSearchMatchedCredentials, isLikelyMockCredential],
+  );
+
+  const queryFilteredCredentials = useMemo(
+    () =>
+      hideMockCredentials
+        ? rawSearchMatchedCredentials.filter((c) => !isLikelyMockCredential(c.secret))
+        : rawSearchMatchedCredentials,
+    [rawSearchMatchedCredentials, hideMockCredentials, isLikelyMockCredential],
+  );
 
   const totalProviderCounts = useMemo(() => {
     const counts: Record<string, number> = { all: queryFilteredCredentials.length };
@@ -1486,13 +1606,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     const unreadSecrets = Array.from(
       new Set(items.filter((c) => !c.is_harvested && c.secret?.trim()).map((c) => c.secret.trim())),
     );
-    if (promptMarkOnCopy && unreadSecrets.length > 0) {
-      setPendingCopiedMark({
-        label,
-        secrets: unreadSecrets,
-        totalCopied: items.length,
-      });
-      notify('success', `已复制 ${label}，请确认是否标记为已复制`);
+    if (autoMarkReadOnCopy && unreadSecrets.length > 0) {
+      setLastAutoMarked({ label, secrets: unreadSecrets });
+      await setCredentialsHarvestState(
+        unreadSecrets,
+        true,
+        `已复制 ${label}，并自动标为已读 (${unreadSecrets.length} 条)`,
+      );
     } else {
       notify('success', `已复制 ${label}`);
     }
@@ -1529,7 +1649,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         'success',
         customSuccessMsg ||
           (harvested
-            ? `已将 ${cleanSecrets.length} 条记录标记为已复制/已读`
+            ? `已将 ${cleanSecrets.length} 条记录设为已读`
             : `已将 ${cleanSecrets.length} 条记录恢复为未读`),
       );
       void loadHubData();
@@ -1553,8 +1673,8 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     );
     try {
       await apiFetch('/api/sessions/credentials/harvest', { method: 'DELETE' });
-      setPendingCopiedMark(null);
-      notify('success', '已重置全部已读/已复制标记');
+      setLastAutoMarked(null);
+      notify('success', '已重置全部已读标记');
       await loadHubData();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
@@ -1648,12 +1768,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     const unreadSecrets = Array.from(
       new Set(picked.filter((c) => !c.is_harvested && c.secret?.trim()).map((c) => c.secret.trim())),
     );
-    if (promptMarkOnCopy && unreadSecrets.length > 0) {
-      setPendingCopiedMark({
-        label: `鼠标框选 (${picked.length} 条)`,
-        secrets: unreadSecrets,
-        totalCopied: picked.length,
-      });
+    if (autoMarkReadOnCopy && unreadSecrets.length > 0) {
+      setLastAutoMarked({ label: `鼠标框选 (${picked.length} 条)`, secrets: unreadSecrets });
+      void setCredentialsHarvestState(
+        unreadSecrets,
+        true,
+        `已按 Ctrl+C 复制 ${picked.length} 条并自动标为已读`,
+      );
     }
   };
 
@@ -1718,17 +1839,137 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   };
 
   const machineSlots = useMemo(() => {
-    const byNode = new Map<string, TaskSummary[]>();
+    const activeByNode = new Map<string, TaskSummary[]>();
+    const allByNode = new Map<string, TaskSummary[]>();
     for (const task of taskSummaries.values()) {
-      if (task.task_status !== 'running' && !task.needs_human_decision) continue;
-      const list = byNode.get(task.node_id) || [];
-      list.push(task);
-      byNode.set(task.node_id, list);
+      const allList = allByNode.get(task.node_id) || [];
+      allList.push(task);
+      allByNode.set(task.node_id, allList);
+      if (canonicalTaskStatus(task.task_status) === 'running' || task.needs_human_decision) {
+        const list = activeByNode.get(task.node_id) || [];
+        list.push(task);
+        activeByNode.set(task.node_id, list);
+      }
     }
-    return nodes.map((node) => ({
-      node, snapshot: snapshots.get(node.id), tasks: byNode.get(node.id) || [],
-    }));
-  }, [taskSummaries, snapshots, nodes]);
+
+    const customIdx = new Map<string, number>();
+    machineCustomOrder.forEach((id, idx) => customIdx.set(id, idx));
+
+    const rawSlots = nodes.map((node, defaultIdx) => {
+      const snapshot = snapshots.get(node.id);
+      const online = node.status === 'online' || node.status === 'running';
+      const known = Boolean(online && snapshot && !snapshot.sync_error);
+      const allTasks = allByNode.get(node.id) || [];
+      const tasks = activeByNode.get(node.id) || [];
+      const runningCount = allTasks.filter((t) => canonicalTaskStatus(t.task_status) === 'running').length;
+      const pausedCount = allTasks.filter((t) => canonicalTaskStatus(t.task_status) === 'paused').length;
+      const doneCount = allTasks.filter((t) => canonicalTaskStatus(t.task_status) === 'done').length;
+      const failedCount = allTasks.filter((t) => canonicalTaskStatus(t.task_status) === 'failed').length;
+      const decisionCount = allTasks.filter((t) => t.needs_human_decision).length;
+      const baseRank = customIdx.has(node.id) ? customIdx.get(node.id)! : 1000 + defaultIdx;
+      return {
+        node,
+        snapshot,
+        online,
+        known,
+        tasks,
+        allTasks,
+        runningCount,
+        pausedCount,
+        doneCount,
+        failedCount,
+        decisionCount,
+        baseRank,
+      };
+    });
+
+    return [...rawSlots].sort((a, b) => {
+      if (machineSortMode === 'running-first') {
+        const score = (x: typeof a) => {
+          if (x.runningCount > 0) return 0;
+          if (x.decisionCount > 0 || x.pausedCount > 0) return 1;
+          if (x.online) return 2;
+          return 3;
+        };
+        const diff = score(a) - score(b);
+        if (diff !== 0) return diff;
+        if (b.runningCount !== a.runningCount) return b.runningCount - a.runningCount;
+      } else if (machineSortMode === 'idle-first') {
+        const score = (x: typeof a) => {
+          if (x.online && x.known && x.runningCount === 0 && x.pausedCount === 0) return 0;
+          if (x.online && x.runningCount === 0) return 1;
+          if (x.runningCount > 0) return 2;
+          return 3;
+        };
+        const diff = score(a) - score(b);
+        if (diff !== 0) return diff;
+      }
+      return a.baseRank - b.baseRank;
+    });
+  }, [taskSummaries, snapshots, nodes, machineCustomOrder, machineSortMode]);
+
+  const groupedByNode = useMemo(() => {
+    const map = new Map<string, { nodeId: string; nodeName: string; items: SessionIndexRecord[] }>();
+    for (const s of filteredSessions) {
+      let grp = map.get(s.node_id);
+      if (!grp) {
+        grp = { nodeId: s.node_id, nodeName: s.node_name || s.node_id, items: [] };
+        map.set(s.node_id, grp);
+      }
+      grp.items.push(s);
+    }
+    const slotRank = new Map<string, number>();
+    machineSlots.forEach((slot, idx) => slotRank.set(slot.node.id, idx));
+    return Array.from(map.values()).sort((a, b) => {
+      const ra = slotRank.has(a.nodeId) ? slotRank.get(a.nodeId)! : 999;
+      const rb = slotRank.has(b.nodeId) ? slotRank.get(b.nodeId)! : 999;
+      return ra - rb;
+    });
+  }, [filteredSessions, machineSlots]);
+
+  const handleDropMachineCard = useCallback(
+    (targetNodeId: string, sourceNodeIdOverride?: string) => {
+      const srcId = sourceNodeIdOverride || draggingNodeId;
+      setDraggingNodeId(null);
+      setDragOverNodeId(null);
+      if (!srcId || srcId === targetNodeId) return;
+      const currentIds = machineSlots.map((s) => s.node.id);
+      const fromIdx = currentIds.indexOf(srcId);
+      const toIdx = currentIds.indexOf(targetNodeId);
+      if (fromIdx < 0 || toIdx < 0) return;
+      const next = [...currentIds];
+      next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, srcId);
+      saveMachineCustomOrder(next);
+      updateMachineSortMode('custom');
+    },
+    [draggingNodeId, machineSlots, saveMachineCustomOrder, updateMachineSortMode],
+  );
+
+  const handleClickMachineCard = useCallback(
+    (slot: (typeof machineSlots)[number]) => {
+      const nid = slot.node.id;
+      if (nodeFilter === nid) {
+        setNodeFilter('');
+        return;
+      }
+      setNodeFilter(nid);
+      setExpandedMachines((prev) => ({ ...prev, [nid]: true }));
+      if (wideFocus) toggleWideFocus(false);
+      const preferred =
+        slot.tasks[0] ||
+        sessionsIndex.find((s) => s.node_id === nid) ||
+        slot.allTasks[0];
+      if (preferred) {
+        setActiveTask({
+          nodeId: preferred.node_id,
+          taskId: preferred.task_id,
+          taskName: preferred.task_name,
+        });
+      }
+    },
+    [nodeFilter, sessionsIndex, toggleWideFocus, wideFocus],
+  );
 
   const enabledStatusHooksCount = useMemo(
     () => statusHookRules.filter((r) => r.enabled).length,
@@ -1947,62 +2188,208 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       </div>
 
       {tab === 'chat' && machineSlots.length > 0 && (
-        <section aria-label="节点工位" className="flex gap-2 overflow-x-auto pb-1 text-xs">
-          {machineSlots.map(({ node, snapshot, tasks }) => {
-            const online = node.status === 'online' || node.status === 'running';
-            const known = online && snapshot && !snapshot.sync_error;
-            const runningCount = tasks.filter((task) => task.task_status === 'running').length;
-            return (
-              <article key={node.id} className="min-w-52 max-w-80 flex-1 rounded-xl border border-line bg-surface p-3 space-y-1.5"
-                title={snapshot ? `最近同步 ${formatTaskCreatedAt(snapshot.synced_at)} ${snapshot.sync_error}` : '尚无节点快照'}>
-                <div className="flex items-center justify-between gap-2">
-                  <strong className="truncate text-ink">{node.name}</strong>
-                  <span className={`shrink-0 ${!known ? 'text-ink-muted' : runningCount ? 'text-sky-600 dark:text-sky-300' : 'text-emerald-600 dark:text-emerald-300'}`}>
-                    {!online ? '未确认在线' : !known ? '待同步' : runningCount ? `运行中 · ${runningCount}` : '空闲'}
-                  </span>
-                </div>
-                {tasks.length === 0 && (
-                  <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <p className="text-ink-muted">{known ? '空闲无运行任务' : '暂无可靠的任务状态'}</p>
-                    {known && onQuickCreateTask && (
-                      <button
-                        type="button"
-                        onClick={onQuickCreateTask}
-                        className={`px-2 py-0.5 text-[11px] inline-flex items-center gap-1 shrink-0 ${BTN_SECONDARY}`}
-                      >
-                        <Plus className="w-3 h-3" /> 新建任务
-                      </button>
-                    )}
+        <section aria-label="节点工位" className="space-y-1.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-medium text-ink-secondary">机器排序：</span>
+              <div className="inline-flex items-center rounded-lg bg-surface border border-line p-0.5 text-[11px]">
+                {(
+                  [
+                    { id: 'running-first', label: '运行优先' },
+                    { id: 'idle-first', label: '空闲优先' },
+                    { id: 'custom', label: '自定义拖拽' },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => updateMachineSortMode(m.id)}
+                    className={`px-2.5 py-0.5 rounded-md transition-colors ${
+                      machineSortMode === m.id
+                        ? 'bg-primary text-primary-ink font-medium'
+                        : 'text-ink-secondary hover:text-ink'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+              {nodeFilter && (
+                <button
+                  type="button"
+                  onClick={() => setNodeFilter('')}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-brand-soft border border-brand/40 text-brand-fg text-[11px] font-medium hover:bg-brand/20"
+                >
+                  <span>当前筛选：{nodeMap.get(nodeFilter)?.name || nodeFilter}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+            <span className="text-[11px] text-ink-muted hidden sm:inline">
+              可左右拖动卡片排位 · 点击卡片在左侧栏快速筛选该机器
+            </span>
+          </div>
+
+          <div className="flex gap-2 overflow-x-auto pb-1">
+            {machineSlots.map((slot) => {
+              const {
+                node,
+                snapshot,
+                online,
+                known,
+                tasks,
+                allTasks,
+                runningCount,
+                pausedCount,
+                doneCount,
+                failedCount,
+                decisionCount,
+              } = slot;
+              const isFiltered = nodeFilter === node.id;
+              const isDragging = draggingNodeId === node.id;
+              const isDragOver = dragOverNodeId === node.id && draggingNodeId !== node.id;
+              return (
+                <article
+                  key={node.id}
+                  draggable
+                  onDragStart={(e) => {
+                    setDraggingNodeId(node.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', node.id);
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverNodeId !== node.id) setDragOverNodeId(node.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverNodeId === node.id) setDragOverNodeId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const fromData = e.dataTransfer.getData('text/plain');
+                    handleDropMachineCard(node.id, fromData || undefined);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingNodeId(null);
+                    setDragOverNodeId(null);
+                  }}
+                  onClick={() => handleClickMachineCard(slot)}
+                  className={`min-w-48 max-w-72 flex-1 rounded-xl border p-2.5 space-y-1 cursor-pointer select-none transition-all ${
+                    isFiltered
+                      ? 'border-brand bg-brand-soft/35 ring-1 ring-brand/40 shadow-xs'
+                      : isDragOver
+                        ? 'border-brand border-dashed bg-brand-soft/20'
+                        : 'border-line bg-surface hover:border-line-strong hover:bg-subtle/30'
+                  } ${isDragging ? 'opacity-50' : ''}`}
+                  title={
+                    snapshot
+                      ? `点击筛选该机器（再点取消）· 按住可拖动排序 · 最近同步 ${formatTaskCreatedAt(snapshot.synced_at)} ${snapshot.sync_error}`
+                      : '点击筛选该机器 · 按住可拖动排序'
+                  }
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1 min-w-0">
+                      <GripVertical className="w-3.5 h-3.5 text-ink-muted/70 shrink-0 cursor-grab active:cursor-grabbing" />
+                      <strong className="truncate text-ink">{node.name}</strong>
+                    </div>
+                    <span
+                      className={`shrink-0 text-[11px] font-medium ${
+                        !online
+                          ? 'text-rose-500'
+                          : !known
+                            ? 'text-ink-muted'
+                            : runningCount > 0
+                              ? 'text-sky-600 dark:text-sky-300'
+                              : decisionCount > 0 || pausedCount > 0
+                                ? 'text-amber-600 dark:text-amber-300'
+                                : 'text-emerald-600 dark:text-emerald-300'
+                      }`}
+                    >
+                      {!online
+                        ? '离线'
+                        : !known
+                          ? '待同步'
+                          : runningCount > 0
+                            ? `运行中 · ${runningCount}`
+                            : pausedCount > 0
+                              ? `空闲 · 暂停 ${pausedCount}`
+                              : '空闲'}
+                    </span>
                   </div>
-                )}
-                {tasks.map((task) => {
-                  const seconds = taskRuntimeSeconds(task, now);
-                  const longRunning = task.task_status === 'running' && seconds > 8 * 3600;
-                  return (
-                    <button key={task.task_id} type="button" className="block w-full text-left rounded hover:bg-subtle focus-visible:outline-brand"
-                      title={`${task.task_name} · #${task.task_id}`}
-                      onClick={() => {
-                        setActiveTask({ nodeId: task.node_id, taskId: task.task_id, taskName: task.task_name });
-                        setTaskViewTab('chat');
-                      }}>
-                      <span className="block truncate text-brand-fg">{task.task_name}</span>
-                      <span className="text-ink-muted tabular-nums">
-                        {task.task_status === 'paused' && '已暂停 · '}
-                        {formatTaskRuntime(seconds)} · 输入 {fmtTokens(task.input_tokens)} / 输出 {fmtTokens(task.output_tokens)} Token
+
+                  {tasks.length === 0 ? (
+                    <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px]">
+                      <span className="text-ink-muted truncate tabular-nums">
+                        {!known
+                          ? '暂无同步快照'
+                          : allTasks.length > 0
+                            ? `共 ${allTasks.length} 任务 · 完成 ${doneCount}${failedCount ? ` · 失败 ${failedCount}` : ''}`
+                            : '空闲无任务'}
                       </span>
-                      {(task.needs_human_decision || longRunning || task.input_tokens > 500000000) && (
-                        <span className="block mt-1 text-amber-700 dark:text-amber-300">
-                          {task.needs_human_decision && '⏳ 等你拍板 '}
-                          {longRunning && '运行超过 8h '}
-                          {task.input_tokens > 500000000 && '输入超过 500M'}
-                        </span>
+                      {known && onQuickCreateTask && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onQuickCreateTask();
+                          }}
+                          className={`px-2 py-0.5 text-[11px] inline-flex items-center gap-0.5 shrink-0 ${BTN_SECONDARY}`}
+                        >
+                          <Plus className="w-3 h-3" /> 新建
+                        </button>
                       )}
-                    </button>
-                  );
-                })}
-              </article>
-            );
-          })}
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      {tasks.slice(0, 2).map((task) => {
+                        const seconds = taskRuntimeSeconds(task, now);
+                        const longRunning = canonicalTaskStatus(task.task_status) === 'running' && seconds > 8 * 3600;
+                        return (
+                          <button
+                            key={task.task_id}
+                            type="button"
+                            className="block w-full text-left rounded px-1 -mx-1 hover:bg-subtle/80 focus-visible:outline-brand text-[11px]"
+                            title={`点击直达会话：${task.task_name} · #${task.task_id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setNodeFilter(node.id);
+                              setExpandedMachines((prev) => ({ ...prev, [node.id]: true }));
+                              if (wideFocus) toggleWideFocus(false);
+                              setActiveTask({
+                                nodeId: task.node_id,
+                                taskId: task.task_id,
+                                taskName: task.task_name,
+                              });
+                              setTaskViewTab('chat');
+                            }}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="truncate font-medium text-brand-fg">{task.task_name}</span>
+                              <span className="text-ink-muted tabular-nums shrink-0">
+                                {canonicalTaskStatus(task.task_status) === 'paused' ? '暂停 · ' : ''}
+                                {formatTaskRuntime(seconds)}
+                              </span>
+                            </div>
+                            {(task.needs_human_decision || longRunning || task.input_tokens > 500000000) && (
+                              <span className="block text-[10px] text-amber-700 dark:text-amber-300 truncate">
+                                {task.needs_human_decision && '⏳ 等拍板 '}
+                                {longRunning && '超 8h '}
+                                {task.input_tokens > 500000000 && `入 ${fmtTokens(task.input_tokens)}`}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                      {tasks.length > 2 && (
+                        <div className="text-[10px] text-ink-muted">+{tasks.length - 2} 个活动任务…</div>
+                      )}
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
         </section>
       )}
 
@@ -2012,7 +2399,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           {[
             { id: 'chat' as HubTab, label: '单任务工作台 & 群发', count: sessionsIndex.length },
             { id: 'highlights' as HubTab, label: '全集群战果汇总', count: intel?.highlights.length },
-            { id: 'credentials' as HubTab, label: '全集群凭据池', count: intel?.credentials.length },
+            { id: 'credentials' as HubTab, label: '全集群凭据池', count: intel ? queryFilteredCredentials.length : undefined },
             { id: 'archive' as HubTab, label: '归档全文检索' },
           ].map((t) => (
             <button
@@ -2040,7 +2427,21 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
           ))}
         </div>
 
-        {tab !== 'chat' && (
+        {tab === 'chat' ? (
+          <div className="flex items-center gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => toggleWideFocus()}
+              className={`px-3 py-1.5 inline-flex items-center gap-1.5 ${
+                wideFocus ? BTN_ACCENT : BTN_SECONDARY
+              }`}
+              title={wideFocus ? '展开左侧机器任务栏' : '收起左侧栏，单独放大右侧会话界面'}
+            >
+              {wideFocus ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              <span>{wideFocus ? '显示机器任务栏' : '宽屏放大会话'}</span>
+            </button>
+          </div>
+        ) : (
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <div className="w-40">{nodePicker}</div>
             {tab !== 'archive' && <div className="w-56">{searchInput}</div>}
@@ -2048,11 +2449,12 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
         )}
       </div>
 
-      {/* Tab 1 (Default): Node -> Task Grouped Workbench */}
+      {/* Tab 1 (Default): Machine Accordion Sidebar + Wide Right Conversation Pane */}
       {tab === 'chat' && (
-        <div className="bg-surface border border-line rounded-xl overflow-hidden grid grid-cols-1 md:grid-cols-12 md:h-[calc(100vh-320px)] md:min-h-[500px]">
-          {/* Left Pane: Node -> Task Directory */}
-          <div className="md:col-span-4 lg:col-span-4 xl:col-span-3 border-b md:border-b-0 md:border-r border-line flex flex-col min-h-0">
+        <div className="bg-surface border border-line rounded-xl overflow-hidden flex flex-col md:flex-row md:h-[calc(100vh-250px)] md:min-h-[540px]">
+          {/* Left Pane: Collapsible Machine Dropdowns (Default Collapsed) */}
+          {!wideFocus && (
+          <div className="w-full md:w-[276px] xl:w-[296px] shrink-0 border-b md:border-b-0 md:border-r border-line flex flex-col min-h-0">
             <div className="p-2.5 border-b border-line bg-subtle/40 space-y-2 shrink-0 text-xs">
               <div className="grid grid-cols-3 gap-1">
                 {nodePicker}
@@ -2074,17 +2476,18 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     </option>
                   ))}
                 </select>
-                <select aria-label="任务排序" value={sort} onChange={(e) => setSort(e.target.value)}
+                <select aria-label="任务排序" value={sort === 'node' ? 'created-desc' : sort} onChange={(e) => setSort(e.target.value)}
                   className={`${SELECT_CLS} min-w-0 h-8 px-1 text-xs`}>
                   <option value="created-desc">创建时间 ↓</option>
                   <option value="created-asc">创建时间 ↑</option>
                   <option value="runtime-desc">运行时长 ↓</option>
                   <option value="runtime-asc">运行时长 ↑</option>
-                  <option value="node">按节点分组</option>
                 </select>
               </div>
-              <div className="flex items-center justify-between gap-2">
-                {searchInput}
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex-1 min-w-0">{searchInput}</div>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[11px]">
                 <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer whitespace-nowrap">
                   <input
                     type="checkbox"
@@ -2110,6 +2513,25 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                   />
                   <span>全选群发 ({filteredSessions.length})</span>
                 </label>
+
+                {!nodeFilter && groupedByNode.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allOpen = groupedByNode.every((g) => expandedMachines[g.nodeId]);
+                      if (allOpen) {
+                        setExpandedMachines({});
+                      } else {
+                        const next: Record<string, boolean> = {};
+                        for (const g of groupedByNode) next[g.nodeId] = true;
+                        setExpandedMachines(next);
+                      }
+                    }}
+                    className="text-brand-fg hover:underline shrink-0"
+                  >
+                    {groupedByNode.every((g) => expandedMachines[g.nodeId]) ? '全部收起' : '展开全部'}
+                  </button>
+                )}
               </div>
 
               {broadcastMode && (
@@ -2153,7 +2575,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               )}
             </div>
 
-            <div className="flex-1 overflow-y-auto divide-y divide-line max-h-72 lg:max-h-none">
+            <div className="flex-1 overflow-y-auto divide-y divide-line max-h-80 md:max-h-none">
               {groupedByNode.length === 0 ? (
                 <div className="py-14 px-4 text-center text-xs text-ink-muted space-y-2">
                   <div>{sessionsIndex.length ? '没有符合筛选条件的任务' : '暂无任务会话记录'}</div>
@@ -2171,13 +2593,50 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                   const allNodeChecked = group.items.every((s) =>
                     Boolean(checkedTargets[`${s.node_id}:${s.task_id}`]),
                   );
+                  const forceOpen = Boolean(nodeFilter) || Boolean(search.trim());
+                  const isOpen = forceOpen || Boolean(expandedMachines[group.nodeId]);
+                  const grpRunning = group.items.filter(
+                    (s) => canonicalTaskStatus(s.task_status) === 'running',
+                  ).length;
+                  const grpAlert = group.items.filter((s) => hasTaskAttention(s)).length;
+                  const containsActive = group.items.some(
+                    (s) => activeTask?.nodeId === s.node_id && activeTask?.taskId === s.task_id,
+                  );
+
                   return (
                     <div key={group.nodeId}>
-                      {sort === 'node' && <div className="px-3 py-1.5 bg-subtle/60 border-b border-line/70 flex items-center justify-between text-[11px]">
-                        <label className="inline-flex items-center gap-1.5 font-semibold text-brand-fg cursor-pointer min-w-0">
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => {
+                          if (forceOpen) return;
+                          setExpandedMachines((prev) => ({
+                            ...prev,
+                            [group.nodeId]: !prev[group.nodeId],
+                          }));
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            if (!forceOpen) {
+                              setExpandedMachines((prev) => ({
+                                ...prev,
+                                [group.nodeId]: !prev[group.nodeId],
+                              }));
+                            }
+                          }
+                        }}
+                        className={`px-2.5 py-2 flex items-center justify-between gap-1.5 text-xs cursor-pointer select-none transition-colors ${
+                          containsActive && !isOpen
+                            ? 'bg-brand-soft/45 hover:bg-brand-soft/60'
+                            : 'bg-subtle/50 hover:bg-subtle'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
                           <input
                             type="checkbox"
                             checked={allNodeChecked}
+                            onClick={(e) => e.stopPropagation()}
                             onChange={(e) => {
                               const checked = e.target.checked;
                               setCheckedTargets((prev) => {
@@ -2197,119 +2656,173 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                                 return next;
                               });
                             }}
+                            className="shrink-0 cursor-pointer"
+                            title={`全选 ${group.nodeName} 下的任务`}
                           />
-                          <span className="truncate">{group.nodeName}</span>
-                        </label>
-                        <span className="font-mono text-ink-muted shrink-0">{group.items.length} 任务</span>
-                      </div>}
+                          {isOpen ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-ink-muted shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-ink-muted shrink-0" />
+                          )}
+                          <span className="font-semibold text-ink truncate" title={group.nodeName}>
+                            {group.nodeName}
+                          </span>
+                        </div>
 
-                      <div className="divide-y divide-line/60">
-                        {group.items.map((s) => {
-                          const key = `${s.node_id}:${s.task_id}`;
-                          const isActive =
-                            activeTask?.nodeId === s.node_id && activeTask?.taskId === s.task_id;
-                          const isChecked = Boolean(checkedTargets[key]);
-                          const hasDraft = Boolean((draftTextByTask[key] || '').trim());
-                          return (
-                            <div
-                              key={key}
-                              onClick={() =>
-                                !isActive && setActiveTask({
-                                  nodeId: s.node_id,
-                                  taskId: s.task_id,
-                                  taskName: s.task_name,
-                                })
-                              }
-                              className={`p-3 cursor-pointer transition-colors flex items-start gap-2.5 text-xs ${
-                                isActive
-                                  ? 'bg-brand-soft/60 border-l-2 border-l-brand'
-                                  : 'hover:bg-subtle/60 border-l-2 border-l-transparent'
-                              }`}
+                        <div className="flex items-center gap-1 shrink-0 text-[10px] tabular-nums">
+                          {grpRunning > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 font-medium">
+                              运行 {grpRunning}
+                            </span>
+                          )}
+                          {grpAlert > 0 && (
+                            <span
+                              className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium inline-flex items-center gap-0.5"
+                              title="该机器下存在待拍板、失败或无落地成果/验收异常任务"
                             >
-                              <input
-                                type="checkbox"
-                                aria-label={`选择 ${s.node_name} · ${s.task_name} #${s.task_id}`}
-                                className="mt-1 shrink-0 cursor-pointer"
-                                checked={isChecked}
-                                onClick={(e) => e.stopPropagation()}
-                                onChange={(e) => {
-                                  const checked = e.target.checked;
-                                  setCheckedTargets((prev) => {
-                                    const next = { ...prev };
-                                    if (checked) {
-                                      next[key] = {
-                                        nodeId: s.node_id,
-                                        taskId: s.task_id,
-                                        label: `${s.node_name} #${s.task_id}`,
-                                      };
-                                    } else {
-                                      delete next[key];
-                                    }
-                                    return next;
-                                  });
-                                }}
-                              />
-                              <div className="min-w-0 flex-1 space-y-1">
-                                <div className="flex items-center justify-between gap-1.5">
-                                  <div className="flex items-center gap-1.5 min-w-0">
-                                    <button type="button" className="truncate text-left font-semibold text-ink"
-                                      title={`${s.task_name} · #${s.task_id}`}>
-                                      {s.task_name || '未命名任务'}
-                                    </button>
-                                    {hasDraft && (
-                                      <span className="px-1 rounded bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px]">
-                                        草稿
+                              <AlertTriangle className="w-2.5 h-2.5" /> {grpAlert}
+                            </span>
+                          )}
+                          <span className="px-1.5 py-0.5 rounded bg-surface border border-line font-mono text-ink-muted">
+                            {group.items.length}
+                          </span>
+                        </div>
+                      </div>
+
+                      {isOpen && (
+                        <div className="divide-y divide-line/60 border-t border-line/60 bg-surface">
+                          {group.items.map((s) => {
+                            const key = `${s.node_id}:${s.task_id}`;
+                            const isActive =
+                              activeTask?.nodeId === s.node_id && activeTask?.taskId === s.task_id;
+                            const isChecked = Boolean(checkedTargets[key]);
+                            const hasDraft = Boolean((draftTextByTask[key] || '').trim());
+                            const flagged = hasTaskAttention(s);
+                            return (
+                              <div
+                                key={key}
+                                onClick={() =>
+                                  !isActive &&
+                                  setActiveTask({
+                                    nodeId: s.node_id,
+                                    taskId: s.task_id,
+                                    taskName: s.task_name,
+                                  })
+                                }
+                                title={`机器: ${s.node_name} · 任务 #${s.task_id} · 入 ${fmtTokens(s.input_tokens)} / 缓 ${fmtTokens(s.cache_read_tokens)} / 出 ${fmtTokens(s.output_tokens)} · W ${s.active_worker_count}/${s.worker_count}`}
+                                className={`pl-5 pr-2.5 py-2.5 cursor-pointer transition-colors flex items-start gap-2 text-xs ${
+                                  isActive
+                                    ? 'bg-brand-soft/60 border-l-2 border-l-brand'
+                                    : 'hover:bg-subtle/60 border-l-2 border-l-transparent'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  aria-label={`选择 ${s.node_name} · ${s.task_name} #${s.task_id}`}
+                                  className="mt-0.5 shrink-0 cursor-pointer"
+                                  checked={isChecked}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    setCheckedTargets((prev) => {
+                                      const next = { ...prev };
+                                      if (checked) {
+                                        next[key] = {
+                                          nodeId: s.node_id,
+                                          taskId: s.task_id,
+                                          label: `${s.node_name} #${s.task_id}`,
+                                        };
+                                      } else {
+                                        delete next[key];
+                                      }
+                                      return next;
+                                    });
+                                  }}
+                                />
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <div className="flex items-center gap-1 min-w-0">
+                                      <span className="truncate font-semibold text-ink">
+                                        {s.task_name || '未命名任务'}
                                       </span>
-                                    )}
+                                      {hasDraft && (
+                                        <span className="px-1 rounded bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px] shrink-0">
+                                          草稿
+                                        </span>
+                                      )}
+                                      {flagged && (
+                                        <span className="px-1 rounded bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[10px] shrink-0">
+                                          {s.needs_human_decision ? '待拍板' : '需关注'}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <StatusBadge status={s.task_status || 'unknown'} label={statusLabels[s.task_status]} />
                                   </div>
-                                  <StatusBadge status={s.task_status || 'unknown'} label={statusLabels[s.task_status]} />
-                                </div>
-                                <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-ink-secondary tabular-nums">
-                                  {sort !== 'node' && <span className="truncate max-w-28">{s.node_name}</span>}
-                                  <span title="创建时间">{formatTaskCreatedAt(s.task_created_at)}</span>
-                                  <span title="运行时长">{formatTaskRuntime(taskRuntimeSeconds(s, now))}</span>
-                                </div>
-                                <div className="flex flex-wrap items-center gap-x-2 text-[11px] font-mono text-ink-muted tabular-nums">
-                                  <span>入 {fmtTokens(s.input_tokens)}</span>
-                                  <span>缓 {fmtTokens(s.cache_read_tokens)}</span>
-                                  <span>出 {fmtTokens(s.output_tokens)}</span>
-                                  <span>段 {s.main_session_count || 1}</span>
-                                  <span>W {s.active_worker_count}/{s.worker_count}</span>
-                                  {s.archived_count > 0 && (
-                                    <span className="text-emerald-600 dark:text-emerald-400">
-                                      归 {s.archived_count}
+                                  <div className="flex items-center justify-between gap-1.5 text-[11px] text-ink-secondary tabular-nums">
+                                    <span className="truncate font-mono text-brand-fg/85 max-w-[110px]">
+                                      {s.node_name}
                                     </span>
+                                    <span className="shrink-0 text-ink-muted">
+                                      {formatTaskCreatedAt(s.task_created_at)} · {formatTaskRuntime(taskRuntimeSeconds(s, now))}
+                                    </span>
+                                  </div>
+                                  {s.last_activity_summary && (
+                                    <div
+                                      className={`text-[11px] truncate ${
+                                        flagged ? 'text-amber-700 dark:text-amber-300 font-medium' : 'text-ink-muted'
+                                      }`}
+                                    >
+                                      {s.last_activity_summary}
+                                    </div>
                                   )}
                                 </div>
-                                {s.last_activity_summary && (
-                                  <div className="text-[11px] text-ink-muted truncate">
-                                    {s.last_activity_summary}
-                                  </div>
-                                )}
                               </div>
-                            </div>
-                          );
-                        })}
-                      </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   );
                 })
               )}
             </div>
           </div>
+          )}
 
-          {/* Right Pane: Strictly Isolated Single-Task Workspace */}
-          <div className="md:col-span-8 lg:col-span-8 xl:col-span-9 flex flex-col min-w-0 min-h-0 max-md:h-[75vh] bg-canvas/30">
+          {/* Right Pane: Strictly Isolated Single-Task Workspace (Expanded Ratio + Standalone Zoom) */}
+          <div className="flex-1 flex flex-col min-w-0 min-h-0 max-md:h-[78vh] bg-canvas/30">
             {!activeTask ? (
               <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-xs text-ink-muted space-y-2">
                 <MessageSquare className="w-8 h-8 opacity-40" />
-                <div>从左侧选择独立任务查看其 Agent 会话、LLM 原始调用记录与专属模型配置</div>
+                <div>从左侧展开机器下拉栏选择任务查看其 Agent 会话、LLM 调用记录与专属模型配置</div>
+                {wideFocus && (
+                  <button
+                    type="button"
+                    onClick={() => toggleWideFocus(false)}
+                    className={`mt-2 px-3 py-1.5 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                  >
+                    <Minimize2 className="w-3.5 h-3.5" /> 显示左侧机器任务栏
+                  </button>
+                )}
               </div>
             ) : (
               <>
                 <div className="px-3 py-2 border-b border-line bg-surface space-y-2 shrink-0 text-xs">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="truncate max-w-32 text-brand-fg" title={activeNodeName}>{activeNodeName}</span>
+                    <button
+                      type="button"
+                      onClick={() => toggleWideFocus()}
+                      className={`px-2 py-1 inline-flex items-center gap-1 ${
+                        wideFocus ? BTN_ACCENT : BTN_SECONDARY
+                      }`}
+                      title={wideFocus ? '显示左侧机器下拉任务栏' : '收起左侧栏以单独放大右侧会话界面'}
+                    >
+                      {wideFocus ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                      <span className="hidden sm:inline">{wideFocus ? '显示侧栏' : '宽屏放大'}</span>
+                    </button>
+                    <span className="px-2 py-0.5 rounded bg-brand-soft/60 text-brand-fg font-mono font-medium truncate max-w-40" title={activeNodeName}>
+                      {activeNodeName}
+                    </span>
                     <strong className="min-w-20 flex-1 truncate text-ink"
                       title={`${activeIndex?.task_name || activeTask.taskName || '未命名任务'} · #${activeTask.taskId}`}>
                       {activeIndex?.task_name || activeTask.taskName || '未命名任务'}
@@ -3515,13 +4028,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {/* 3-State Read/Copied Segmented Capsule */}
+                {/* 3-State Read/Unread Segmented Capsule */}
                 <div className="inline-flex items-center rounded-lg bg-subtle border border-line p-0.5">
                   {(
                     [
-                      { key: 'unread', label: '未读新项', cnt: readStatusCounts.unread },
+                      { key: 'unread', label: '未读', cnt: readStatusCounts.unread },
                       { key: 'all', label: '全部', cnt: readStatusCounts.all },
-                      { key: 'read', label: '已复制/已读', cnt: readStatusCounts.read },
+                      { key: 'read', label: '已读', cnt: readStatusCounts.read },
                     ] as const
                   ).map((opt) => {
                     const active = credReadFilter === opt.key;
@@ -3541,6 +4054,24 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     );
                   })}
                 </div>
+
+                <label
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer select-none ${
+                    hideMockCredentials
+                      ? 'bg-subtle border-line text-ink'
+                      : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                  }`}
+                  title="自动隐藏目标源码中的单元测试假词（如 -test、MockTest、1234567890abcdef 等占位符）"
+                >
+                  <input
+                    type="checkbox"
+                    checked={hideMockCredentials}
+                    onChange={(e) => updateHideMockCredentials(e.target.checked)}
+                  />
+                  <span>
+                    过滤假 Key{hiddenMockCredCount > 0 ? ` (${hiddenMockCredCount})` : ''}
+                  </span>
+                </label>
 
                 <button
                   type="button"
@@ -3566,9 +4097,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                   disabled={markingHarvested || queryFilteredCredentials.every((c) => !c.is_harvested)}
                   onClick={() => void handleResetHarvested()}
                   className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
-                  title="清空全部已读/已复制标记，恢复为未读新项"
+                  title="清空全部已读标记，恢复为未读状态"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" /> 重置标记
+                  <RotateCcw className="w-3.5 h-3.5" /> 重置已读
                 </button>
 
                 <a
@@ -3590,9 +4121,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                 {loadingIntel
                   ? '正在加载全集群凭据池数据...'
                   : credReadFilter === 'read' && readStatusCounts.all > 0
-                    ? '当前还没有标记为「已复制/已读」的记录。'
+                    ? '当前还没有标记为「已读」的记录。'
                     : credReadFilter === 'unread' && readStatusCounts.all > 0
-                      ? `当前筛选下的 ${readStatusCounts.all} 条记录已全部标为已读！`
+                      ? `当前筛选下的 ${readStatusCounts.all} 条记录已全部读完！`
                       : '当前筛选条件下暂无记录（可点击右上角「收集全集群会话」同步最新会话内容）。'}
               </div>
               {!loadingIntel && credReadFilter !== 'all' && readStatusCounts.all > 0 && (
@@ -3618,7 +4149,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     </span>
                     <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-muted">
                       <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500" /> 未读
-                      <span className="ml-1">✓ 已复制/已读（标记不进入鼠标选区）</span>
+                      <span className="ml-1">✓ 已读（左侧小点点击可单条切换，不进入鼠标选区）</span>
                     </span>
                   </div>
 
@@ -3667,19 +4198,39 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
                     <label
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer select-none transition-colors ${
-                        promptMarkOnCopy
+                        autoMarkReadOnCopy
                           ? 'bg-brand-soft/60 border-brand-fg/30 text-brand-fg'
                           : 'bg-subtle border-line text-ink-secondary hover:text-ink'
                       }`}
-                      title="开启后，点击复制按钮或框选按 Ctrl+C 复制未读项时，会提示你确认是否标记为已复制/已读"
+                      title="开启后，点击复制按钮或框选按 Ctrl+C 复制时，直接静默标为已读（不再弹窗打断）"
                     >
                       <input
                         type="checkbox"
-                        checked={promptMarkOnCopy}
-                        onChange={(e) => updatePromptMarkOnCopy(e.target.checked)}
+                        checked={autoMarkReadOnCopy}
+                        onChange={(e) => updateAutoMarkReadOnCopy(e.target.checked)}
                       />
-                      <span>复制后确认标为已复制</span>
+                      <span>复制即标已读</span>
                     </label>
+
+                    {lastAutoMarked && (
+                      <button
+                        type="button"
+                        disabled={markingHarvested}
+                        onClick={() => {
+                          const undoSecrets = lastAutoMarked.secrets;
+                          setLastAutoMarked(null);
+                          void setCredentialsHarvestState(
+                            undoSecrets,
+                            false,
+                            `已撤销刚才自动标为已读的 ${undoSecrets.length} 条记录`,
+                          );
+                        }}
+                        className={`px-2 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_SECONDARY}`}
+                        title={`撤销刚才对「${lastAutoMarked.label}」的自动已读标记`}
+                      >
+                        <RotateCcw className="w-3 h-3" /> 撤销已读 ({lastAutoMarked.secrets.length})
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -3699,7 +4250,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                   </div>
                 )}
 
-                {/* Mouse Box-Selection Action Bar */}
+                {/* Mouse Box-Selection Action Bar (no nagging post-copy banner) */}
                 {dragSelectedCredentials.length > 0 && (
                   <div
                     onMouseDown={(e) => e.preventDefault()}
@@ -3781,53 +4332,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                   </div>
                 )}
 
-                {/* Post-Copy Confirmation Bar */}
-                {pendingCopiedMark && (
-                  <div
-                    onMouseDown={(e) => e.preventDefault()}
-                    className="px-4 py-2 border-t border-emerald-500/30 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-2"
-                  >
-                    <div className="flex flex-wrap items-center gap-1.5 text-ink">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                      <span>
-                        已复制 <strong>{pendingCopiedMark.label}</strong>（其中{' '}
-                        <strong>{pendingCopiedMark.secrets.length}</strong> 条未读）— 确认将它们标记为「已复制/已读」吗？
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={markingHarvested}
-                        onClick={() => {
-                          const toMark = pendingCopiedMark.secrets;
-                          setPendingCopiedMark(null);
-                          void setCredentialsHarvestState(
-                            toMark,
-                            true,
-                            `已将刚复制的 ${toMark.length} 条记录标为已复制/已读`,
-                          );
-                        }}
-                        className={`px-3 py-1 text-[11px] font-medium ${BTN_PRIMARY}`}
-                      >
-                        确认标记为已复制 ({pendingCopiedMark.secrets.length})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPendingCopiedMark(null)}
-                        className={`px-2.5 py-1 text-[11px] ${BTN_SECONDARY}`}
-                      >
-                        跳过本次
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => updatePromptMarkOnCopy(false)}
-                        className="px-2 py-1 text-[11px] text-ink-muted hover:text-ink"
-                      >
-                        关闭此提示
-                      </button>
-                    </div>
-                  </div>
-                )}
+                {/* Removed nagging post-copy confirmation banner; handled silently via autoMarkReadOnCopy + inline Undo */}
               </div>
 
               {/* Drag-Selectable Pure Text Stream with Non-Selectable Visual Read Markers */}
@@ -3870,13 +4375,13 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                               void setCredentialsHarvestState(
                                 [c.secret],
                                 !c.is_harvested,
-                                !c.is_harvested ? '已标为已复制/已读' : '已恢复为未读',
+                                !c.is_harvested ? '已设为已读' : '已恢复为未读',
                               )
                             }
                             title={
                               c.is_harvested
-                                ? '已复制/已读（点击恢复为未读）'
-                                : '未读新项（点击标记为已读）'
+                                ? '已读（点击恢复为未读）'
+                                : '未读（点击设为已读）'
                             }
                             className="select-none inline-flex items-center justify-center w-4 mr-1.5 cursor-pointer align-middle"
                             style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
@@ -3904,7 +4409,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                               className="select-none ml-2 px-1.5 py-0.5 rounded bg-subtle text-[10px] font-sans text-ink-muted/80 align-middle"
                               style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
                             >
-                              已复制
+                              已读
                             </span>
                           )}
                           {c.sources[0] && (
@@ -4005,53 +4510,20 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
                     <label
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer select-none ${
-                        promptMarkOnCopy
+                        autoMarkReadOnCopy
                           ? 'bg-brand-soft/60 border-brand-fg/30 text-brand-fg'
                           : 'bg-subtle border-line text-ink-secondary'
                       }`}
                     >
                       <input
                         type="checkbox"
-                        checked={promptMarkOnCopy}
-                        onChange={(e) => updatePromptMarkOnCopy(e.target.checked)}
+                        checked={autoMarkReadOnCopy}
+                        onChange={(e) => updateAutoMarkReadOnCopy(e.target.checked)}
                       />
-                      <span>复制后确认标为已复制</span>
+                      <span>复制即标已读</span>
                     </label>
                   </div>
                 </div>
-
-                {pendingCopiedMark && (
-                  <div className="pt-2 border-t border-emerald-500/30 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-ink">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                      <span>
-                        已复制 <strong>{pendingCopiedMark.label}</strong>（含{' '}
-                        <strong>{pendingCopiedMark.secrets.length}</strong> 条未读）— 确认标记为已复制吗？
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={markingHarvested}
-                        onClick={() => {
-                          const toMark = pendingCopiedMark.secrets;
-                          setPendingCopiedMark(null);
-                          void setCredentialsHarvestState(toMark, true);
-                        }}
-                        className={`px-3 py-1 text-[11px] font-medium ${BTN_PRIMARY}`}
-                      >
-                        确认标记 ({pendingCopiedMark.secrets.length})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPendingCopiedMark(null)}
-                        className={`px-2.5 py-1 text-[11px] ${BTN_SECONDARY}`}
-                      >
-                        跳过
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
 
               {groupedCredentials.map(({ group, items }) => (
@@ -4099,7 +4571,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             </span>
                             {c.is_harvested && (
                               <span className="px-1.5 py-0.5 rounded bg-subtle border border-line text-[10px] text-ink-muted shrink-0">
-                                已复制
+                                已读
                               </span>
                             )}
                           </div>

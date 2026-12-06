@@ -18,18 +18,119 @@ const TWO_LEVEL_TLDS = new Set([
   'org.uk',
   'gov.uk',
   'ac.uk',
+  'me.uk',
+  'net.uk',
   'com.cn',
   'net.cn',
   'org.cn',
   'gov.cn',
   'edu.cn',
+  'ac.cn',
   'co.jp',
   'ne.jp',
   'or.jp',
+  'ac.jp',
+  'go.jp',
   'com.au',
   'net.au',
+  'org.au',
+  'edu.au',
+  'gov.au',
   'com.hk',
+  'org.hk',
+  'edu.hk',
+  'gov.hk',
+  'net.hk',
   'com.tw',
+  'org.tw',
+  'edu.tw',
+  'gov.tw',
+  'net.tw',
+  'co.kr',
+  'or.kr',
+  'ac.kr',
+  'go.kr',
+  'com.br',
+  'net.br',
+  'org.br',
+  'gov.br',
+  'edu.br',
+  'com.sg',
+  'edu.sg',
+  'gov.sg',
+  'org.sg',
+  'co.nz',
+  'org.nz',
+  'ac.nz',
+  'govt.nz',
+  'com.mx',
+  'org.mx',
+  'gob.mx',
+  'edu.mx',
+  'co.in',
+  'net.in',
+  'org.in',
+  'ac.in',
+  'gov.in',
+  'com.tr',
+  'org.tr',
+  'edu.tr',
+  'gov.tr',
+  'com.ar',
+  'org.ar',
+  'gob.ar',
+  'co.za',
+  'org.za',
+  'ac.za',
+  'gov.za',
+  'com.my',
+  'org.my',
+  'edu.my',
+  'gov.my',
+  'com.ph',
+  'org.ph',
+  'gov.ph',
+  'com.vn',
+  'org.vn',
+  'gov.vn',
+  'co.id',
+  'or.id',
+  'ac.id',
+  'go.id',
+  'co.th',
+  'in.th',
+  'or.th',
+  'ac.th',
+  'go.th',
+  'com.ua',
+  'org.ua',
+  'gov.ua',
+  'com.pl',
+  'net.pl',
+  'org.pl',
+  'co.il',
+  'org.il',
+  'ac.il',
+  'gov.il',
+]);
+
+const REGISTRY_IGNORED_HOSTS = new Set([
+  'localhost',
+  'schemas.openxmlformats.org',
+  'schemas.microsoft.com',
+  'www.w3.org',
+  'purl.org',
+  'ns.adobe.com',
+  'open-xml.org',
+]);
+
+const REGISTRY_NON_TLD_EXT = new Set([
+  'xlsx', 'xlsm', 'xls', 'csv', 'tsv', 'pdf', 'doc', 'docx', 'ppt', 'pptx',
+  'txt', 'md', 'log', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico',
+  'zip', 'rar', '7z', 'tar', 'gz', 'xml', 'json', 'yaml', 'yml', 'toml',
+  'ini', 'conf', 'cfg', 'env', 'rels', 'js', 'mjs', 'cjs', 'jsx', 'ts',
+  'tsx', 'css', 'html', 'htm', 'php', 'jsp', 'asp', 'aspx', 'py', 'go',
+  'java', 'rb', 'rs', 'sh', 'bat', 'ps1', 'exe', 'dll', 'so', 'sql', 'db',
 ]);
 
 export function parseTargetsText(text: string): ParsedTarget[] {
@@ -51,7 +152,7 @@ export function parseTargetsText(text: string): ParsedTarget[] {
   return out;
 }
 
-function extractRootDomain(host: string): string {
+export function extractRootDomain(host: string): string {
   const labels = host.split('.').filter(Boolean);
   if (labels.length <= 2) return host;
   const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
@@ -59,6 +160,64 @@ function extractRootDomain(host: string): string {
     return `${labels[labels.length - 3]}.${lastTwo}`;
   }
   return lastTwo;
+}
+
+/**
+ * Normalize any target string into either a registrable root domain (eTLD+1)
+ * or a standalone pure IP / CIDR (dropping subdomains into their apex domain).
+ */
+export function normalizeRegistryRootOrIp(
+  rawInput: string,
+): { target_key: string; display_value: string; scope_kind: 'root_domain' | 'ip' | 'cidr' } | null {
+  let cleaned = (rawInput || '')
+    .trim()
+    .replace(/^(?:domain|url|ip|cidr):/i, '')
+    .replace(/[.,;:!?)\]}'"`，；。！？、]+$/g, '')
+    .trim();
+  if (!cleaned) return null;
+
+  const { host, isCidr } = extractHostOrCidr(cleaned);
+  if (!host || /\s/.test(host)) return null;
+
+  if (isCidr) {
+    const [ipPart, prefixPart] = host.split('/');
+    const prefixNum = Number(prefixPart);
+    if (ipPart && net.isIP(ipPart) !== 0 && Number.isInteger(prefixNum) && prefixNum >= 0 && prefixNum <= 128) {
+      return { target_key: `cidr:${host}`, display_value: host, scope_kind: 'cidr' };
+    }
+    return null;
+  }
+
+  if (net.isIP(host) !== 0) {
+    return { target_key: `ip:${host}`, display_value: host, scope_kind: 'ip' };
+  }
+
+  if (
+    REGISTRY_IGNORED_HOSTS.has(host) ||
+    host.endsWith('.in-addr.arpa') ||
+    host.endsWith('.ip6.arpa') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return null;
+  }
+
+  const labels = host.split('.').filter(Boolean);
+  if (labels.length < 2) return null;
+  if (
+    !labels.every(
+      (lbl) => lbl.length >= 1 && lbl.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(lbl),
+    )
+  ) {
+    return null;
+  }
+  const tld = labels[labels.length - 1];
+  if (REGISTRY_NON_TLD_EXT.has(tld)) return null;
+  if (!/^(?:[a-z]{2,18}|xn--[a-z0-9-]{2,59})$/.test(tld)) return null;
+
+  const root = extractRootDomain(host);
+  if (!root || REGISTRY_IGNORED_HOSTS.has(root)) return null;
+  return { target_key: `domain:${root}`, display_value: root, scope_kind: 'root_domain' };
 }
 
 export function extractHostOrCidr(rawTarget: string): { host: string; isCidr: boolean } {
@@ -112,7 +271,7 @@ export function inferTaskScope(
       const suffix = net.isIPv6(host) ? '/128' : '/32';
       return { kind: 'cidr', value: `${host}${suffix}` };
     }
-    if (mode === 'auto' || mode === 'ip') {
+    if (mode === 'auto' || mode === 'ip' || mode === 'root_domain') {
       return { kind: 'ip', value: host };
     }
     return null;

@@ -1119,6 +1119,9 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
               <div className="flex items-center gap-1.5">
                 <Database className="w-4 h-4 text-brand-fg" />
                 <h3 className="text-sm font-semibold text-ink">全局资产去重库 ({registryTotal})</h3>
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-subtle border border-line text-ink-muted">
+                  仅主域名 / 纯 IP
+                </span>
               </div>
               <div>
                 <input
@@ -1153,7 +1156,7 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void loadAll(registryQuery);
                 }}
-                placeholder="检索已登记去重域名或来源表格回车查询..."
+                placeholder="检索已登记主域名、纯 IP 或来源表格回车查询..."
                 className={`${INPUT_CLS} h-8 pl-8 text-xs`}
               />
             </div>
