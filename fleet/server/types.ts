@@ -427,6 +427,35 @@ export interface SessionHighlightItem {
   content: string;
 }
 
+export type CredentialAiTier = 'paid' | 'free' | 'invalid' | 'mock' | 'unverified';
+
+export interface CredentialAiTagSummary {
+  tier: CredentialAiTier;
+  sub_provider: string;
+  base_url: string;
+  summary: string;
+  model_used?: string;
+  updated_at?: string;
+}
+
+export interface CredentialAiTagRecord extends CredentialAiTagSummary {
+  cred_key_hash: string;
+  context_hash: string;
+  model_used: string;
+  updated_at: string;
+}
+
+export interface CredentialAiClassifyStatus {
+  running: boolean;
+  processed: number;
+  total: number;
+  classified: number;
+  pending_unclassified: number;
+  auto_enabled: boolean;
+  last_run_at: string;
+  last_error: string;
+}
+
 export interface AggregatedCredentialItem {
   id: string;
   source: 'task_credentials' | 'session_extract';
@@ -437,7 +466,9 @@ export interface AggregatedCredentialItem {
   username: string;
   secret: string;
   note: string;
+  context_snippet?: string;
   is_harvested?: boolean;
+  ai_tag?: CredentialAiTagSummary;
   sources: Array<{ node_id: string; node_name: string; task_id: string; task_name?: string; seq?: number }>;
 }
 

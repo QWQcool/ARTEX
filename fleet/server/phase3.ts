@@ -508,6 +508,52 @@ const SECRET_PATTERNS: Array<{ kind: string; provider_group: string; label: stri
   { kind: 'generic_sk', provider_group: 'sk', label: 'Generic API Key', regex: /\bsk-[A-Za-z0-9]{24,}\b/g },
 ];
 
+export function computeCredentialTagKey(item: {
+  secret?: string;
+  domain?: string;
+  username?: string;
+}): string {
+  const cleanSecret = (item.secret || '').trim();
+  const raw = cleanSecret
+    ? `sec:${cleanSecret}`
+    : `acct:${(item.domain || '').trim().toLowerCase()}:${(item.username || '').trim()}`;
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+const VERDICT_HINT_RE =
+  /付费|免费|余额|额度|可用|有效|失效|吊销|封禁|受限|欠费|白板|tier\s*\d|free[_\s-]?tier|is_free_tier|insufficient_quota|invalid_api_key|401|403|429|revoked|quota|credit|balance|base_url|api_base|https?:\/\/[^\s"'<>]+/i;
+
+function buildContextSnippetAroundMatch(fullText: string, matchIndex: number, secretVal: string): string {
+  // Check if the exact line containing the match already has verdict info (e.g. a Markdown summary table row)
+  const lineStart = fullText.lastIndexOf('\n', matchIndex);
+  const lineEnd = fullText.indexOf('\n', matchIndex + secretVal.length);
+  const exactLine = fullText.slice(lineStart + 1, lineEnd === -1 ? fullText.length : lineEnd).trim();
+  if (exactLine && VERDICT_HINT_RE.test(exactLine) && exactLine.length <= 420) {
+    return exactLine.split(secretVal).join('<<TARGET_KEY>>').replace(/\s+/g, ' ').trim();
+  }
+
+  const start = Math.max(0, matchIndex - 180);
+  const end = Math.min(fullText.length, matchIndex + secretVal.length + 220);
+  return fullText
+    .slice(start, end)
+    .split(secretVal)
+    .join('<<TARGET_KEY>>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 500);
+}
+
+function mergeContextSnippets(existing: string | undefined, incoming: string | undefined): string {
+  const cur = (existing || '').trim();
+  const next = (incoming || '').trim();
+  if (!next) return cur;
+  if (!cur) return next;
+  if (cur.includes(next.slice(0, Math.min(60, next.length)))) return cur;
+  const incomingHasVerdict = VERDICT_HINT_RE.test(next);
+  const combined = incomingHasVerdict ? `${next} | ${cur}` : `${cur} | ${next}`;
+  return combined.slice(0, 720);
+}
+
 export function extractCredentialsAndKeys(
   sessions: SessionIndexRecord[],
   activities: ArchivedActivityRecord[],
@@ -526,10 +572,11 @@ export function extractCredentialsAndKeys(
         ...item,
         sources: [src],
       });
-    } else if (
-      !existing.sources.some((s) => s.node_id === src.node_id && s.task_id === src.task_id)
-    ) {
-      existing.sources.push(src);
+    } else {
+      existing.context_snippet = mergeContextSnippets(existing.context_snippet, item.context_snippet);
+      if (!existing.sources.some((s) => s.node_id === src.node_id && s.task_id === src.task_id)) {
+        existing.sources.push(src);
+      }
     }
   };
 
@@ -540,6 +587,11 @@ export function extractCredentialsAndKeys(
       const username = String(rawCred.username || '').trim();
       const password = String(rawCred.password || '').trim();
       if (!domain && !username && !password) continue;
+      const rawNote = String(rawCred.note || '');
+      const taskCtx = [domain ? `domain=${domain}` : '', username ? `user=${username}` : '', rawNote]
+        .filter(Boolean)
+        .join(' · ')
+        .slice(0, 480);
       addEntry(
         {
           source: 'task_credentials',
@@ -549,7 +601,8 @@ export function extractCredentialsAndKeys(
           domain,
           username,
           secret: password,
-          note: String(rawCred.note || ''),
+          note: rawNote,
+          context_snippet: taskCtx,
         },
         { node_id: s.node_id, node_name: s.node_name, task_id: s.task_id, task_name: s.task_name },
       );
@@ -574,6 +627,7 @@ export function extractCredentialsAndKeys(
           continue;
         }
         const sMeta = sessions.find((s) => s.node_id === a.node_id && s.task_id === a.task_id);
+        const snippet = buildContextSnippetAroundMatch(text, match.index, val);
         addEntry(
           {
             source: 'session_extract',
@@ -584,9 +638,55 @@ export function extractCredentialsAndKeys(
             username: '',
             secret: val,
             note: `从 ${a.worker || 'agent'} 会话 #${a.seq} 自动提取`,
+            context_snippet: snippet,
           },
           { node_id: a.node_id, node_name: a.node_name, task_id: a.task_id, task_name: sMeta?.task_name, seq: a.seq },
         );
+      }
+    }
+  }
+
+  // 3. Enrich extracted keys with same-task summary tables citing a masked form (e.g. sk-9A8b...5Q4r)
+  if (map.size > 0 && activities.length > 0) {
+    const byTask = new Map<string, ArchivedActivityRecord[]>();
+    for (const a of activities) {
+      const k = `${a.node_id}:${a.task_id}`;
+      let arr = byTask.get(k);
+      if (!arr) {
+        arr = [];
+        byTask.set(k, arr);
+      }
+      arr.push(a);
+    }
+    for (const arr of byTask.values()) {
+      arr.sort((x, y) => x.seq - y.seq);
+    }
+
+    for (const item of map.values()) {
+      if (!item.secret || item.secret.length < 14) continue;
+      const src = item.sources[0];
+      if (!src) continue;
+      const taskActs = byTask.get(`${src.node_id}:${src.task_id}`);
+      if (!taskActs || taskActs.length === 0) continue;
+
+      const suffix4 = item.secret.slice(-4);
+      const prefix6 = item.secret.slice(0, Math.min(6, item.secret.length));
+      for (let i = taskActs.length - 1; i >= 0; i--) {
+        const act = taskActs[i];
+        if (src.seq !== undefined && act.seq === src.seq) continue;
+        const body = `${act.summary}\n${act.detail}`;
+        if (!body.includes(suffix4) || !body.includes(prefix6) || !VERDICT_HINT_RE.test(body)) {
+          continue;
+        }
+        // Extract the specific line mentioning prefix6...suffix4 to prevent cross-row bleed in tables
+        for (const rawLine of body.split(/\r?\n/)) {
+          if (rawLine.includes(suffix4) && rawLine.includes(prefix6) && VERDICT_HINT_RE.test(rawLine)) {
+            const cleanedLine = rawLine.split(item.secret).join('<<TARGET_KEY>>').trim().slice(0, 360);
+            item.context_snippet = mergeContextSnippets(item.context_snippet, cleanedLine);
+            break;
+          }
+        }
+        break;
       }
     }
   }
@@ -614,10 +714,25 @@ export function renderCredentialsExport(
     return JSON.stringify({ exported_at: new Date().toISOString(), count: items.length, credentials: items }, null, 2);
   }
   if (format === 'csv') {
-    const rows = ['source,kind,label,domain,username,secret,sources,note'];
+    const hasAiTags = items.some((it) => Boolean(it.ai_tag));
+    const rows = [
+      hasAiTags
+        ? 'source,kind,label,domain,username,secret,sources,note,ai_tier,ai_sub_provider,ai_base_url,ai_summary'
+        : 'source,kind,label,domain,username,secret,sources,note',
+    ];
     for (const it of items) {
       const srcs = it.sources.map((s) => `${s.node_name}#${s.task_id}`).join('; ');
-      rows.push([it.source, it.kind, it.label, it.domain, it.username, it.secret, srcs, it.note].map(csvEscape).join(','));
+      const baseCols = [it.source, it.kind, it.label, it.domain, it.username, it.secret, srcs, it.note];
+      const allCols = hasAiTags
+        ? [
+            ...baseCols,
+            it.ai_tag?.tier || '',
+            it.ai_tag?.sub_provider || '',
+            it.ai_tag?.base_url || '',
+            it.ai_tag?.summary || '',
+          ]
+        : baseCols;
+      rows.push(allCols.map(csvEscape).join(','));
     }
     return rows.join('\n');
   }

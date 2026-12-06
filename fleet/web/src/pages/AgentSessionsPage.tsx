@@ -13,6 +13,7 @@ import {
   EyeOff,
   FolderSync,
   GripVertical,
+  Loader2,
   Maximize2,
   Megaphone,
   MessageSquare,
@@ -23,6 +24,7 @@ import {
   RotateCcw,
   Search,
   Send,
+  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -352,6 +354,21 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     }
     return true;
   });
+  const [hideInvalidCredentials, setHideInvalidCredentials] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('artex_cred_hide_invalid_v1');
+      if (saved === '0') return false;
+      if (saved === '1') return true;
+    } catch {
+      // ignore storage access issues
+    }
+    return true;
+  });
+  const [credTierFilter, setCredTierFilter] = useState<'all' | 'paid' | 'free' | 'unverified' | 'invalid'>('all');
+  const [aiClassifyStatus, setAiClassifyStatus] = useState<ClusterHighlightsResponse['credential_ai_status'] | null>(
+    null,
+  );
+  const [triggeringAiClassify, setTriggeringAiClassify] = useState<boolean>(false);
   const [credSelectMode, setCredSelectMode] = useState<boolean>(false);
   const [credCopyWithHeaders, setCredCopyWithHeaders] = useState<boolean>(false);
   const [selectedCredIds, setSelectedCredIds] = useState<Record<string, boolean>>({});
@@ -542,6 +559,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       const hlRes = await apiFetch<ClusterHighlightsResponse>(`/api/sessions/highlights${qs}`);
       if (hubReqRef.current !== reqId) return;
       setIntel(hlRes);
+      if (hlRes.credential_ai_status) {
+        setAiClassifyStatus(hlRes.credential_ai_status);
+      }
     } catch {
       // preserve existing state on transient error
     } finally {
@@ -1470,6 +1490,68 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     return false;
   }, []);
 
+  const updateHideInvalidCredentials = (next: boolean) => {
+    setHideInvalidCredentials(next);
+    try {
+      window.localStorage.setItem('artex_cred_hide_invalid_v1', next ? '1' : '0');
+    } catch {
+      // ignore storage access issues
+    }
+  };
+
+  useEffect(() => {
+    if (!aiClassifyStatus?.running) return;
+    const t = window.setInterval(async () => {
+      try {
+        const qs = nodeFilter ? `?node_id=${encodeURIComponent(nodeFilter)}` : '';
+        const res = await apiFetch<{ status: NonNullable<ClusterHighlightsResponse['credential_ai_status']> }>(
+          `/api/sessions/credentials/ai-status${qs}`,
+        );
+        setAiClassifyStatus(res.status);
+        if (!res.status.running) {
+          void loadHubData();
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 2200);
+    return () => window.clearInterval(t);
+  }, [aiClassifyStatus?.running, loadHubData, nodeFilter]);
+
+  const handleRunAiClassify = async (opts?: { force?: boolean; autoEnabled?: boolean }) => {
+    setTriggeringAiClassify(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        started?: boolean;
+        completed?: boolean;
+        status: NonNullable<ClusterHighlightsResponse['credential_ai_status']>;
+      }>('/api/sessions/credentials/ai-classify', {
+        method: 'POST',
+        body: JSON.stringify({
+          force: opts?.force,
+          auto_enabled: opts?.autoEnabled,
+          node_id: nodeFilter || undefined,
+        }),
+      });
+      setAiClassifyStatus(res.status);
+      if (opts?.autoEnabled !== undefined && opts.force === undefined) {
+        notify('success', opts.autoEnabled ? '已开启新凭据自动 AI 识别归类' : '已关闭自动 AI 识别归类');
+      } else if (res.completed) {
+        notify('success', `AI 识别归类已完成（共更新 ${res.status.classified} 条）`);
+        await loadHubData();
+      } else if (res.started) {
+        notify('success', `已启动后台 AI 批量识别（共 ${res.status.total} 条），完成后将自动刷新`);
+      } else {
+        notify('success', '当前所有凭据均已完成归类');
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setTriggeringAiClassify(false);
+    }
+  };
+
   const rawSearchMatchedCredentials = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (intel?.credentials || []).filter((c) => {
@@ -1477,6 +1559,9 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       return (
         c.secret.toLowerCase().includes(q) ||
         c.label.toLowerCase().includes(q) ||
+        (c.ai_tag?.sub_provider || '').toLowerCase().includes(q) ||
+        (c.ai_tag?.summary || '').toLowerCase().includes(q) ||
+        (c.ai_tag?.base_url || '').toLowerCase().includes(q) ||
         c.domain.toLowerCase().includes(q) ||
         c.username.toLowerCase().includes(q) ||
         c.sources.some((s) => s.node_name.toLowerCase().includes(q) || (s.task_name || '').toLowerCase().includes(q))
@@ -1484,18 +1569,69 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
     });
   }, [intel?.credentials, search]);
 
-  const hiddenMockCredCount = useMemo(
-    () => rawSearchMatchedCredentials.filter((c) => isLikelyMockCredential(c.secret)).length,
-    [rawSearchMatchedCredentials, isLikelyMockCredential],
+  const isMockCredItem = useCallback(
+    (c: NonNullable<ClusterHighlightsResponse['credentials']>[number]) =>
+      isLikelyMockCredential(c.secret) || c.ai_tag?.tier === 'mock',
+    [isLikelyMockCredential],
   );
 
-  const queryFilteredCredentials = useMemo(
+  const getEffectiveCredTier = useCallback(
+    (c: NonNullable<ClusterHighlightsResponse['credentials']>[number]): 'paid' | 'free' | 'invalid' | 'unverified' => {
+      const t = c.ai_tag?.tier;
+      if (t === 'paid' || t === 'free' || t === 'invalid') return t;
+      return 'unverified';
+    },
+    [],
+  );
+
+  const hiddenMockCredCount = useMemo(
+    () => rawSearchMatchedCredentials.filter((c) => isMockCredItem(c)).length,
+    [rawSearchMatchedCredentials, isMockCredItem],
+  );
+
+  const mockFilteredCredentials = useMemo(
     () =>
       hideMockCredentials
-        ? rawSearchMatchedCredentials.filter((c) => !isLikelyMockCredential(c.secret))
+        ? rawSearchMatchedCredentials.filter((c) => !isMockCredItem(c))
         : rawSearchMatchedCredentials,
-    [rawSearchMatchedCredentials, hideMockCredentials, isLikelyMockCredential],
+    [rawSearchMatchedCredentials, hideMockCredentials, isMockCredItem],
   );
+
+  const hiddenInvalidCredCount = useMemo(
+    () => mockFilteredCredentials.filter((c) => getEffectiveCredTier(c) === 'invalid').length,
+    [mockFilteredCredentials, getEffectiveCredTier],
+  );
+
+  const credTierCounts = useMemo(() => {
+    const scoped = mockFilteredCredentials.filter((c) => {
+      if (credProviderFilter !== 'all' && inferProviderKey(c) !== credProviderFilter) return false;
+      if (credReadFilter === 'unread' && c.is_harvested) return false;
+      if (credReadFilter === 'read' && !c.is_harvested) return false;
+      return true;
+    });
+    const counts = { all: 0, paid: 0, free: 0, unverified: 0, invalid: 0 };
+    for (const c of scoped) {
+      const tier = getEffectiveCredTier(c);
+      counts[tier]++;
+      if (!hideInvalidCredentials || tier !== 'invalid') {
+        counts.all++;
+      }
+    }
+    return counts;
+  }, [mockFilteredCredentials, credProviderFilter, credReadFilter, getEffectiveCredTier, hideInvalidCredentials]);
+
+  const queryFilteredCredentials = useMemo(() => {
+    if (credTierFilter === 'invalid') {
+      return mockFilteredCredentials.filter((c) => getEffectiveCredTier(c) === 'invalid');
+    }
+    let list = hideInvalidCredentials
+      ? mockFilteredCredentials.filter((c) => getEffectiveCredTier(c) !== 'invalid')
+      : mockFilteredCredentials;
+    if (credTierFilter !== 'all') {
+      list = list.filter((c) => getEffectiveCredTier(c) === credTierFilter);
+    }
+    return list;
+  }, [mockFilteredCredentials, hideInvalidCredentials, credTierFilter, getEffectiveCredTier]);
 
   const totalProviderCounts = useMemo(() => {
     const counts: Record<string, number> = { all: queryFilteredCredentials.length };
@@ -3926,8 +4062,8 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
       {/* Tab 3: Grouped Plaintext Credential Pool (oai: / ant: / gemini: / or:) */}
       {tab === 'credentials' && (
         <div className="space-y-3 text-xs">
-          {/* Compact Top Filter Card (Provider Pills + 3-State Read Filter + Utilities) */}
-          <div className="bg-surface border border-line rounded-xl p-3">
+          {/* Compact Top Filter Card (Provider Pills + AI Tier Filter + 3-State Read Filter + Utilities) */}
+          <div className="bg-surface border border-line rounded-xl p-3 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 {(['all', ...PROVIDER_ORDER] as const).map((p) => {
@@ -4000,6 +4136,24 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                   </span>
                 </label>
 
+                <label
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer select-none ${
+                    hideInvalidCredentials
+                      ? 'bg-subtle border-line text-ink'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-600 dark:text-rose-300'
+                  }`}
+                  title="勾选后，在列表与一键复制时自动排除会话中已确认 401/吊销失效的废 Key"
+                >
+                  <input
+                    type="checkbox"
+                    checked={hideInvalidCredentials}
+                    onChange={(e) => updateHideInvalidCredentials(e.target.checked)}
+                  />
+                  <span>
+                    隐藏已失效{hiddenInvalidCredCount > 0 ? ` (${hiddenInvalidCredCount})` : ''}
+                  </span>
+                </label>
+
                 <button
                   type="button"
                   onClick={() => setCredSelectMode((v) => !v)}
@@ -4031,12 +4185,106 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
                 <a
                   href={withTokenQuery(
-                    `/api/sessions/credentials/export?format=csv${nodeFilter ? `&node_id=${encodeURIComponent(nodeFilter)}` : ''}`,
+                    `/api/sessions/credentials/export?format=csv${hideInvalidCredentials ? '&exclude_invalid=1' : ''}${nodeFilter ? `&node_id=${encodeURIComponent(nodeFilter)}` : ''}`,
                   )}
                   className={`px-2.5 py-1 inline-flex items-center gap-1 ${BTN_SECONDARY}`}
                 >
                   <Download className="w-3.5 h-3.5" /> 导出 CSV
                 </a>
+              </div>
+            </div>
+
+            {/* Row 2: AI Tier Classification Pills + Auto/Manual AI Classify Trigger */}
+            <div className="pt-2 border-t border-line/70 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-medium text-ink-secondary mr-0.5">AI 价值分级：</span>
+                {(
+                  [
+                    {
+                      id: 'all',
+                      label: hideInvalidCredentials ? '全部可用/待验' : '全部等级',
+                      cnt: credTierCounts.all,
+                      activeCls: 'bg-primary text-primary-ink border-primary',
+                    },
+                    {
+                      id: 'paid',
+                      label: '💎 付费/可用',
+                      cnt: credTierCounts.paid,
+                      activeCls: 'bg-emerald-600 text-white border-emerald-600',
+                    },
+                    {
+                      id: 'free',
+                      label: '🆓 免费/受限',
+                      cnt: credTierCounts.free,
+                      activeCls: 'bg-amber-600 text-white border-amber-600',
+                    },
+                    {
+                      id: 'unverified',
+                      label: '❓ 待核验',
+                      cnt: credTierCounts.unverified,
+                      activeCls: 'bg-slate-600 text-white border-slate-600',
+                    },
+                    {
+                      id: 'invalid',
+                      label: '💀 已失效',
+                      cnt: credTierCounts.invalid,
+                      activeCls: 'bg-rose-600 text-white border-rose-600',
+                    },
+                  ] as const
+                ).map((t) => {
+                  const active = credTierFilter === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setCredTierFilter(t.id)}
+                      className={`px-2.5 py-0.5 rounded-full border text-[11px] font-medium transition-colors tabular-nums ${
+                        active ? t.activeCls : 'bg-subtle border-line text-ink-secondary hover:text-ink'
+                      }`}
+                    >
+                      {t.label} ({t.cnt})
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  className="inline-flex items-center gap-1.5 text-[11px] text-ink-secondary cursor-pointer select-none"
+                  title="开启后，每次收集到新凭据会自动调用管理面板预设 AI 模型读取原会话上下文进行类型与免费/付费判定"
+                >
+                  <input
+                    type="checkbox"
+                    checked={aiClassifyStatus?.auto_enabled !== false}
+                    onChange={(e) => void handleRunAiClassify({ autoEnabled: e.target.checked })}
+                  />
+                  <span>新凭据自动 AI 归类</span>
+                </label>
+
+                <button
+                  type="button"
+                  disabled={Boolean(aiClassifyStatus?.running) || triggeringAiClassify || (intel?.credentials.length || 0) === 0}
+                  onClick={() =>
+                    void handleRunAiClassify({
+                      force: (aiClassifyStatus?.pending_unclassified || 0) === 0,
+                    })
+                  }
+                  className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 ${BTN_ACCENT}`}
+                  title="调用管理面板预设模型（结合子 Agent 原会话上下文）批量识别付费/免费/失效等级与中转接口地址"
+                >
+                  {aiClassifyStatus?.running || triggeringAiClassify ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {aiClassifyStatus?.running
+                      ? `AI 识别中 (${aiClassifyStatus.processed}/${aiClassifyStatus.total})…`
+                      : (aiClassifyStatus?.pending_unclassified || 0) > 0
+                        ? `AI 识别新凭据 (${aiClassifyStatus?.pending_unclassified})`
+                        : '重新全量 AI 归类'}
+                  </span>
+                </button>
               </div>
             </div>
           </div>
@@ -4387,13 +4635,17 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                           <span
                             data-cred-text="1"
                             className={`select-text font-mono break-all ${
-                              c.is_harvested ? 'text-ink-muted opacity-50' : 'text-ink'
+                              c.ai_tag?.tier === 'invalid'
+                                ? 'text-ink-muted line-through opacity-50'
+                                : c.is_harvested
+                                  ? 'text-ink-muted opacity-50'
+                                  : 'text-ink'
                             }`}
                           >
                             {formatCredentialLine(c)}
                           </span>
 
-                          {/* Non-selectable subtle right-side read badge, gateway hint & hover quick actions */}
+                          {/* Non-selectable subtle right-side read badge, AI tier tag, gateway hint & hover quick actions */}
                           {c.is_harvested && (
                             <span
                               className="select-none ml-2 px-1.5 py-0.5 rounded bg-subtle text-[10px] font-sans text-ink-muted/80 align-middle"
@@ -4402,7 +4654,64 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                               已读
                             </span>
                           )}
-                          {group === 'sk' && c.domain && (
+                          {c.ai_tag && (
+                            <span
+                              onMouseDown={(e) => e.preventDefault()}
+                              className="select-none ml-1.5 inline-flex items-center gap-1 align-middle font-sans"
+                              style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
+                            >
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                                  c.ai_tag.tier === 'paid'
+                                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                                    : c.ai_tag.tier === 'free'
+                                      ? 'bg-amber-500/15 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                                      : c.ai_tag.tier === 'invalid'
+                                        ? 'bg-rose-500/15 border-rose-500/30 text-rose-600 dark:text-rose-300'
+                                        : 'bg-subtle border-line text-ink-muted'
+                                }`}
+                                title={c.ai_tag.summary || ''}
+                              >
+                                {c.ai_tag.tier === 'paid'
+                                  ? '💎 付费'
+                                  : c.ai_tag.tier === 'free'
+                                    ? '🆓 免费/受限'
+                                    : c.ai_tag.tier === 'invalid'
+                                      ? '💀 已失效'
+                                      : c.ai_tag.tier === 'mock'
+                                        ? '🧪 假Key'
+                                        : '待核验'}
+                                {c.ai_tag.sub_provider &&
+                                (group === 'sk' ||
+                                  group === 'other' ||
+                                  !['OpenAI', 'Anthropic', 'Gemini', 'OpenRouter', 'Groq'].includes(
+                                    c.ai_tag.sub_provider,
+                                  ))
+                                  ? ` · ${c.ai_tag.sub_provider}`
+                                  : ''}
+                              </span>
+                              {c.ai_tag.summary && c.ai_tag.tier !== 'unverified' && (
+                                <span className="text-[10px] text-ink-muted max-w-[180px] truncate">
+                                  {c.ai_tag.summary}
+                                </span>
+                              )}
+                              {c.ai_tag.base_url && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void writeTextToClipboard(c.ai_tag!.base_url).then((ok) => {
+                                      if (ok) notify('success', `已复制接口地址：${c.ai_tag!.base_url}`);
+                                    });
+                                  }}
+                                  title={`点击复制配对接口地址：${c.ai_tag.base_url}`}
+                                  className="px-1.5 py-0.5 rounded bg-brand-soft/40 border border-brand/30 text-[10px] font-mono text-brand-fg hover:bg-brand-soft/70"
+                                >
+                                  {c.ai_tag.base_url}
+                                </button>
+                              )}
+                            </span>
+                          )}
+                          {group === 'sk' && c.domain && !c.ai_tag?.base_url && (
                             <span
                               className="select-none ml-1.5 px-1.5 py-0.5 rounded bg-brand-soft/40 text-[10px] font-mono text-brand-fg align-middle"
                               style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
@@ -4591,6 +4900,30 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             {c.is_harvested && (
                               <span className="px-1.5 py-0.5 rounded bg-subtle border border-line text-[10px] text-ink-muted shrink-0">
                                 已读
+                              </span>
+                            )}
+                            {c.ai_tag && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-medium border shrink-0 ${
+                                  c.ai_tag.tier === 'paid'
+                                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                                    : c.ai_tag.tier === 'free'
+                                      ? 'bg-amber-500/15 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                                      : c.ai_tag.tier === 'invalid'
+                                        ? 'bg-rose-500/15 border-rose-500/30 text-rose-600 dark:text-rose-300'
+                                        : 'bg-subtle border-line text-ink-muted'
+                                }`}
+                              >
+                                {c.ai_tag.tier === 'paid'
+                                  ? '💎 付费'
+                                  : c.ai_tag.tier === 'free'
+                                    ? '🆓 免费/受限'
+                                    : c.ai_tag.tier === 'invalid'
+                                      ? '💀 已失效'
+                                      : '待核验'}
+                                {c.ai_tag.sub_provider && (group === 'sk' || group === 'other')
+                                  ? ` · ${c.ai_tag.sub_provider}`
+                                  : ''}
                               </span>
                             )}
                           </div>

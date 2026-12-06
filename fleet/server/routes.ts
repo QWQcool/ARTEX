@@ -4,6 +4,7 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { normalizeArtexBaseUrl, probeDirectArtexUrl, type ArtexClient } from './artex-client.js';
 import type { FleetConfig } from './config.js';
+import { CredentialClassifierManager } from './credential-classifier.js';
 import { normalizeHeartbeatSeconds, normalizeTargetGatePair, type FleetDB } from './db.js';
 import { hydrateLazyActivityDetails, runWithConcurrency, type FleetOrchestrator } from './deployer.js';
 import {
@@ -197,11 +198,13 @@ export interface RouterDeps {
   orchestrator: FleetOrchestrator;
   scheduler?: AutoSyncScheduler;
   reconForge?: ReconForgeManager;
+  credentialClassifier?: CredentialClassifierManager;
 }
 
 export function createApiApp(deps: RouterDeps): express.Express {
   const { config, db, masterKey, tunnels, nodeProxies, artexClient, orchestrator, scheduler } = deps;
   const reconForge = deps.reconForge ?? new ReconForgeManager(db, config);
+  const credentialClassifier = deps.credentialClassifier ?? new CredentialClassifierManager(db);
   const app = express();
 
   const panelSecret = crypto
@@ -3005,7 +3008,11 @@ export function createApiApp(deps: RouterDeps): express.Express {
     });
   };
 
-  const queryAggregatedCredentials = async (nodeId?: string, taskId?: string) => {
+  const queryAggregatedCredentials = async (
+    nodeId?: string,
+    taskId?: string,
+    preloadedActivities?: ReturnType<typeof db.listRecentActivitiesForIntel>,
+  ) => {
     const sessions = db.listSessionIndex({ nodeId, taskId });
     if (nodeId && taskId && sessions.length === 1) {
       const node = db.getNode(nodeId);
@@ -3015,8 +3022,10 @@ export function createApiApp(deps: RouterDeps): express.Express {
           .catch(() => sessions[0].credentials);
       }
     }
-    const activities = db.listRecentActivitiesForIntel({ nodeId, taskId, limit: taskId ? 500 : 2500 });
-    return annotateHarvested(extractCredentialsAndKeys(sessions, activities));
+    const activities =
+      preloadedActivities ?? db.listRecentActivitiesForIntel({ nodeId, taskId, limit: taskId ? 500 : 4000 });
+    const harvested = annotateHarvested(extractCredentialsAndKeys(sessions, activities));
+    return credentialClassifier.annotateCredentials(harvested);
   };
 
   app.get('/api/sessions/highlights', async (req, res, next) => {
@@ -3025,12 +3034,16 @@ export function createApiApp(deps: RouterDeps): express.Express {
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
     const sessions = db.listSessionIndex({ nodeId, taskId });
     const sessionMetaMap = new Map(sessions.map((s) => [`${s.node_id}:${s.task_id}`, s]));
-    const activities = db.listRecentActivitiesForIntel({ nodeId, taskId, limit: taskId ? 500 : 2500 });
+    const activities = db.listRecentActivitiesForIntel({ nodeId, taskId, limit: taskId ? 500 : 4000 });
 
     let highlights = extractImportantHighlights(activities, sessionMetaMap);
     let credentials;
+    let pendingAiCount = 0;
     try {
-      credentials = await queryAggregatedCredentials(nodeId, taskId);
+      const credOut = await queryAggregatedCredentials(nodeId, taskId, activities);
+      credentials = credOut.items;
+      pendingAiCount = credOut.pendingCount;
+      credentialClassifier.maybeAutoClassify(credentials);
     } catch (err) {
       next(err);
       return;
@@ -3061,6 +3074,9 @@ export function createApiApp(deps: RouterDeps): express.Express {
         (c) =>
           c.label.toLowerCase().includes(q) ||
           (c.provider_group || '').toLowerCase().includes(q) ||
+          (c.ai_tag?.sub_provider || '').toLowerCase().includes(q) ||
+          (c.ai_tag?.summary || '').toLowerCase().includes(q) ||
+          (c.ai_tag?.base_url || '').toLowerCase().includes(q) ||
           c.domain.toLowerCase().includes(q) ||
           c.username.toLowerCase().includes(q) ||
           c.secret.toLowerCase().includes(q) ||
@@ -3068,17 +3084,107 @@ export function createApiApp(deps: RouterDeps): express.Express {
       );
     }
 
+    const slimCredentials = credentials.map(({ context_snippet: _ctx, ...rest }) => rest);
+
     res.json({
       highlights,
-      credentials,
+      credentials: slimCredentials,
+      credential_ai_status: credentialClassifier.getStatus(pendingAiCount),
       milestones: milestones.slice(0, 60),
       totals: {
         sessions: sessions.length,
         highlights: highlights.length,
-        credentials: credentials.length,
+        credentials: slimCredentials.length,
         milestones: milestones.length,
       },
     });
+  });
+
+  app.get('/api/sessions/credentials/ai-status', async (req, res, next) => {
+    try {
+      const nodeId = typeof req.query.node_id === 'string' && req.query.node_id ? req.query.node_id : undefined;
+      const credOut = await queryAggregatedCredentials(nodeId);
+      res.json({ status: credentialClassifier.getStatus(credOut.pendingCount) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/sessions/credentials/ai-classify', async (req, res, next) => {
+    try {
+      const body = (req.body || {}) as {
+        force?: boolean;
+        node_id?: string;
+        task_id?: string;
+        auto_enabled?: boolean;
+        sync?: boolean;
+        model?: string;
+      };
+      if (typeof body.auto_enabled === 'boolean') {
+        db.setCredentialAiAutoEnabled(body.auto_enabled);
+        if (
+          body.force === undefined &&
+          body.sync === undefined &&
+          !body.node_id &&
+          !body.task_id &&
+          !body.auto_enabled
+        ) {
+          const credOut = await queryAggregatedCredentials();
+          res.json({ ok: true, status: credentialClassifier.getStatus(credOut.pendingCount) });
+          return;
+        }
+      }
+
+      const credOut = await queryAggregatedCredentials(body.node_id, body.task_id);
+      const force = Boolean(body.force);
+      const targetCount = force ? credOut.items.length : credOut.pendingCount;
+      if (targetCount === 0) {
+        res.json({
+          ok: true,
+          started: false,
+          completed: true,
+          status: credentialClassifier.getStatus(0),
+        });
+        return;
+      }
+
+      if (!credentialClassifier.hasLlmConfigured()) {
+        res.status(400).json({ error: '尚未配置管理面板预设 LLM 模型（请先在「模型中心」或「New API」配置可用模型）' });
+        return;
+      }
+
+      if (body.sync === true || targetCount <= 30) {
+        await credentialClassifier.classifyCredentials(credOut.items, {
+          force,
+          modelOverride: body.model,
+        });
+        const refreshed = await queryAggregatedCredentials(body.node_id, body.task_id);
+        res.json({
+          ok: true,
+          started: true,
+          completed: true,
+          status: credentialClassifier.getStatus(refreshed.pendingCount),
+        });
+        return;
+      }
+
+      void credentialClassifier
+        .classifyCredentials(credOut.items, { force, modelOverride: body.model })
+        .catch(() => {});
+      res.status(202).json({
+        ok: true,
+        started: true,
+        completed: false,
+        status: credentialClassifier.getStatus(targetCount),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/sessions/credentials/ai-tags', (_req, res) => {
+    const cleared = db.clearCredentialAiTags();
+    res.json({ ok: true, cleared });
   });
 
   app.post('/api/sessions/credentials/harvest', (req, res) => {
@@ -3119,7 +3225,11 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
     let credentials;
     try {
-      credentials = await queryAggregatedCredentials(nodeId, taskId);
+      const credOut = await queryAggregatedCredentials(nodeId, taskId);
+      credentials = credOut.items;
+      if (req.query.exclude_invalid === '1') {
+        credentials = credentials.filter((c) => c.ai_tag?.tier !== 'invalid' && c.ai_tag?.tier !== 'mock');
+      }
     } catch (err) {
       next(err);
       return;

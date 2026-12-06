@@ -18,6 +18,8 @@ import type {
   BackupRecord,
   BroadcastTemplateRecord,
   CanonicalTaskStatus,
+  CredentialAiTagRecord,
+  CredentialAiTier,
   DeployMode,
   DispatchRecord,
   DispatchedAssetTargetRecord,
@@ -629,6 +631,17 @@ export class FleetDB {
       CREATE TABLE IF NOT EXISTS harvested_credentials (
         secret_hash TEXT PRIMARY KEY,
         harvested_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS credential_ai_tags (
+        cred_key_hash TEXT PRIMARY KEY,
+        tier TEXT NOT NULL DEFAULT 'unverified',
+        sub_provider TEXT NOT NULL DEFAULT '',
+        base_url TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '',
+        context_hash TEXT NOT NULL DEFAULT '',
+        model_used TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS task_status_baseline (
@@ -3940,6 +3953,89 @@ export class FleetDB {
 
   clearHarvestedCredentials(): number {
     const info = this.db.prepare('DELETE FROM harvested_credentials').run();
+    return Number(info.changes);
+  }
+
+  getCredentialAiAutoEnabled(): boolean {
+    const row = this.db
+      .prepare("SELECT value FROM settings WHERE key = 'credential_ai_auto_enabled'")
+      .get() as { value?: string } | undefined;
+    if (!row?.value) return true;
+    return row.value !== 'false' && row.value !== '0';
+  }
+
+  setCredentialAiAutoEnabled(enabled: boolean): boolean {
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES ('credential_ai_auto_enabled', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(enabled ? 'true' : 'false', nowIso());
+    return enabled;
+  }
+
+  getCredentialAiTagsMap(): Map<string, CredentialAiTagRecord> {
+    const rows = this.db
+      .prepare(
+        'SELECT cred_key_hash, tier, sub_provider, base_url, summary, context_hash, model_used, updated_at FROM credential_ai_tags',
+      )
+      .all() as Array<Record<string, unknown>>;
+    const map = new Map<string, CredentialAiTagRecord>();
+    const validTiers = new Set<CredentialAiTier>(['paid', 'free', 'invalid', 'mock', 'unverified']);
+    for (const r of rows) {
+      const hash = String(r.cred_key_hash || '');
+      if (!hash) continue;
+      const rawTier = String(r.tier || 'unverified') as CredentialAiTier;
+      map.set(hash, {
+        cred_key_hash: hash,
+        tier: validTiers.has(rawTier) ? rawTier : 'unverified',
+        sub_provider: String(r.sub_provider || ''),
+        base_url: String(r.base_url || ''),
+        summary: String(r.summary || ''),
+        context_hash: String(r.context_hash || ''),
+        model_used: String(r.model_used || ''),
+        updated_at: String(r.updated_at || ''),
+      });
+    }
+    return map;
+  }
+
+  upsertCredentialAiTags(records: CredentialAiTagRecord[]): number {
+    if (records.length === 0) return 0;
+    const stmt = this.db.prepare(
+      `INSERT INTO credential_ai_tags (cred_key_hash, tier, sub_provider, base_url, summary, context_hash, model_used, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(cred_key_hash) DO UPDATE SET
+         tier = excluded.tier,
+         sub_provider = excluded.sub_provider,
+         base_url = excluded.base_url,
+         summary = excluded.summary,
+         context_hash = excluded.context_hash,
+         model_used = excluded.model_used,
+         updated_at = excluded.updated_at`,
+    );
+    return this.withWriteTransaction(() => {
+      let count = 0;
+      for (const rec of records) {
+        if (!rec.cred_key_hash) continue;
+        stmt.run(
+          rec.cred_key_hash,
+          rec.tier,
+          rec.sub_provider,
+          rec.base_url,
+          rec.summary,
+          rec.context_hash,
+          rec.model_used,
+          rec.updated_at || nowIso(),
+        );
+        count++;
+      }
+      return count;
+    });
+  }
+
+  clearCredentialAiTags(): number {
+    const info = this.db.prepare('DELETE FROM credential_ai_tags').run();
     return Number(info.changes);
   }
 
