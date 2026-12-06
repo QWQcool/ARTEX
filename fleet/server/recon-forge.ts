@@ -833,7 +833,13 @@ export class ReconForgeManager {
     const presetId: ReconPresetId =
       rawReq.preset && rawReq.preset in RECON_PRESETS ? rawReq.preset : 'custom';
     const presetDef = RECON_PRESETS[presetId];
-    const promptRec = rawReq.prompt_id ? this.db.getReconPrompt(rawReq.prompt_id) : null;
+    const promptRec =
+      (rawReq.prompt_id ? this.db.getReconPrompt(rawReq.prompt_id) : null) ||
+      (!rawReq.preset && !rawReq.queries?.length && !rawReq.seed_domains_text
+        ? (secrets.default_prompt_id ? this.db.getReconPrompt(secrets.default_prompt_id) : null) ||
+          this.db.listReconPrompts()[0] ||
+          null
+        : null);
     const effectivePromptText = (rawReq.prompt_text ?? promptRec?.prompt_text ?? '').trim();
     const promptSignals = inferReconSignalsFromPrompt(effectivePromptText);
 
