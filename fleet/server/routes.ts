@@ -4433,6 +4433,14 @@ export function createApiApp(deps: RouterDeps): express.Express {
     }
   });
 
+  app.get('/api/recon/config/reveal-key', (_req, res) => {
+    const secrets = db.getReconSecrets();
+    res.json({
+      has_shodan_api_key: Boolean(secrets.shodan_api_key),
+      shodan_api_key: secrets.shodan_api_key || '',
+    });
+  });
+
   app.post('/api/recon/test-shodan', async (req, res) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;

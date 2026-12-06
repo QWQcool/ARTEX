@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUp,
   CheckCircle2,
+  Copy,
   Cpu,
   Database,
   Download,
   Eye,
+  EyeOff,
   FileSpreadsheet,
   Layers,
   Loader2,
@@ -67,6 +69,9 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
 
   // Form states
   const [shodanKeyInput, setShodanKeyInput] = useState('');
+  const [revealedSavedKey, setRevealedSavedKey] = useState('');
+  const [showSavedKey, setShowSavedKey] = useState(false);
+  const [revealingKey, setRevealingKey] = useState(false);
   const [shodanTestNote, setShodanTestNote] = useState('');
   const [testingShodan, setTestingShodan] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
@@ -232,7 +237,10 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
         body: JSON.stringify(payload),
       });
       setConfig(res.config);
-      if (shodanKeyInput.trim()) setShodanKeyInput('');
+      if (shodanKeyInput.trim()) {
+        setRevealedSavedKey(shodanKeyInput.trim());
+        setShodanKeyInput('');
+      }
       notify('success', '已保存工坊与堆栈配置');
       await loadAll();
     } catch (err) {
@@ -266,7 +274,10 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
         }),
       });
       if (res.config) setConfig(res.config);
-      if (typedKey) setShodanKeyInput('');
+      if (typedKey) {
+        setRevealedSavedKey(typedKey);
+        setShodanKeyInput('');
+      }
       setShodanTestNote(`连通正常（已自动保存 Key）· 套餐 ${res.plan || 'unknown'} · 剩余查询额度 ${res.query_credits ?? 0}`);
       notify('success', 'Shodan API 连通验证通过，Key 已自动保存');
     } catch (err) {
@@ -275,6 +286,81 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
       notify('error', msg);
     } finally {
       setTestingShodan(false);
+    }
+  };
+
+  const writeClipboardCompat = async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // fallback for HTTP origins
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'true');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const fetchSavedPlainKey = async (): Promise<string> => {
+    if (revealedSavedKey) return revealedSavedKey;
+    setRevealingKey(true);
+    try {
+      const res = await apiFetch<{ has_shodan_api_key: boolean; shodan_api_key: string }>(
+        '/api/recon/config/reveal-key',
+      );
+      const key = (res.shodan_api_key || '').trim();
+      setRevealedSavedKey(key);
+      return key;
+    } finally {
+      setRevealingKey(false);
+    }
+  };
+
+  const handleToggleRevealSavedKey = async () => {
+    if (showSavedKey) {
+      setShowSavedKey(false);
+      return;
+    }
+    try {
+      if (!shodanKeyInput.trim() && config?.has_shodan_api_key) {
+        await fetchSavedPlainKey();
+      }
+      setShowSavedKey(true);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCopySavedKey = async () => {
+    try {
+      const targetKey = shodanKeyInput.trim() || (await fetchSavedPlainKey());
+      if (!targetKey) {
+        notify('error', '当前尚未保存 Shodan API Key');
+        return;
+      }
+      const ok = await writeClipboardCompat(targetKey);
+      if (ok) {
+        notify('success', '已复制完整 Shodan API Key');
+      } else {
+        setShowSavedKey(true);
+        notify('error', '剪贴板写入受限，已为您展开明文供手动复制');
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -566,19 +652,53 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
             </div>
 
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
                 <label className="font-medium text-ink">Shodan API Key</label>
-                <span className="text-[11px] text-ink-muted">
-                  {config?.has_shodan_api_key ? `已保存 (${config.shodan_api_key_hint})` : '尚未保存'}
-                </span>
+                {config?.has_shodan_api_key ? (
+                  <div className="inline-flex items-center gap-1.5 text-[11px]">
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-mono font-medium">
+                      ● 已保存 ({config.shodan_api_key_hint})
+                    </span>
+                    <button
+                      type="button"
+                      disabled={revealingKey}
+                      onClick={() => void handleToggleRevealSavedKey()}
+                      className="px-2 py-0.5 rounded border border-line bg-subtle hover:bg-muted-bg text-ink-secondary hover:text-ink inline-flex items-center gap-1"
+                      title={showSavedKey ? '隐藏明文 Key' : '查看当前已保存的完整明文 Key'}
+                    >
+                      {showSavedKey ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                      <span>{showSavedKey ? '隐藏' : '查看已存'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={revealingKey}
+                      onClick={() => void handleCopySavedKey()}
+                      className="px-2 py-0.5 rounded border border-line bg-subtle hover:bg-muted-bg text-ink-secondary hover:text-ink inline-flex items-center gap-1"
+                      title="一键复制当前已保存的完整 Shodan API Key"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>复制</span>
+                    </button>
+                  </div>
+                ) : (
+                  <span className="text-[11px] text-amber-600 dark:text-amber-400">尚未保存</span>
+                )}
               </div>
               <div className="flex gap-1.5">
                 <input
-                  type="password"
-                  value={shodanKeyInput}
+                  type={showSavedKey ? 'text' : 'password'}
+                  value={shodanKeyInput !== '' ? shodanKeyInput : showSavedKey ? revealedSavedKey : ''}
                   onChange={(e) => setShodanKeyInput(e.target.value)}
-                  placeholder={config?.has_shodan_api_key ? '留空沿用已存 Key，输入可替换...' : '粘贴 Shodan API Key...'}
-                  className={`${INPUT_CLS} text-xs flex-1 font-mono`}
+                  placeholder={
+                    config?.has_shodan_api_key
+                      ? `已存 Key 生效中（${config.shodan_api_key_hint}），点右上角「查看已存」可看完整值，直接输入可替换...`
+                      : '粘贴 Shodan API Key...'
+                  }
+                  className={`${INPUT_CLS} text-xs flex-1 font-mono ${
+                    config?.has_shodan_api_key && !shodanKeyInput
+                      ? 'border-emerald-500/35 bg-emerald-500/5'
+                      : ''
+                  }`}
                 />
                 <button
                   type="button"

@@ -13,6 +13,7 @@
     "build:web": "npm --prefix web run build",
     "start": "node dist/server/index.js",
     "test": "npm run build:server && node --test dist/server/tests/*.test.js dist/server/__tests__/*.test.js",
+    "verify:all": "npm test && npm run build && node scripts/verify-dist-integrity.mjs",
     "sim:up": "docker compose -f sim/docker-compose.sim.yml up -d --build",
     "sim:down": "docker compose -f sim/docker-compose.sim.yml down",
     "sim:seed": "node sim/seed-sim-nodes.mjs"

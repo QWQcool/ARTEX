@@ -1,0 +1,323 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import zlib from 'node:zlib';
+import { ArtexClient } from '../artex-client.js';
+import type { FleetConfig } from '../config.js';
+import { FleetDB } from '../db.js';
+import { FleetOrchestrator } from '../deployer.js';
+import { NodeProxyManager } from '../node-proxy.js';
+import { ReconForgeManager, type ReconHttpOptions, type ReconHttpResponse } from '../recon-forge.js';
+import { createApiApp } from '../routes.js';
+import { TunnelManager } from '../tunnel.js';
+import { buildMultiSheetXlsxBuffer, inspectXlsxSheets } from '../xlsx-scope.js';
+
+test('Global end-to-end acceptance gate: auth -> test-shodan auto-save -> reveal-key -> custom template xlsx run -> pure root registry -> stack dispatch', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-global-gate-'));
+  const masterKey = crypto.randomBytes(32);
+  const db = new FleetDB(path.join(dir, 'fleet.db'), masterKey);
+  const config: FleetConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    fleetRoot: dir,
+    webDistDir: path.join(dir, 'nonexistent-dist'),
+    dataDir: dir,
+    backupsDir: path.join(dir, 'backups'),
+    attachmentsDir: path.join(dir, 'attachments'),
+    masterKey: '',
+    adminPassword: 'gate-admin-pass-2026',
+    defaultSkillsDir: '',
+    defaultImagePrefix: 'ghcr.io/qwqcool/artex',
+    defaultGitRepo: 'https://github.com/QWQcool/ARTEX.git',
+    defaultGitBranch: 'main',
+  };
+  fs.mkdirSync(config.attachmentsDir, { recursive: true });
+
+  // Strict mock Shodan server enforcing:
+  // 1) facets<=100 (edu subscription guard)
+  // 2) clean JSON API headers without browser-spoofing User-Agent or text/html Accept
+  // 3) gzip compressed JSON responses + cloud infra noise filtering
+  const mockShodan = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    const key = u.searchParams.get('key');
+    if (key !== 'DEMOKEY1234567890ABCDEF9999') {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid key' }));
+      return;
+    }
+    if (u.pathname === '/api-info') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ plan: 'edu', query_credits: 180000, scan_credits: 60000, unlocked: true }));
+      return;
+    }
+    if (u.pathname === '/shodan/host/count') {
+      const facets = u.searchParams.get('facets') || '';
+      const sizeMatch = /domain:(\d+)/.exec(facets);
+      if (sizeMatch && Number(sizeMatch[1]) > 100) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Facet size too big for current subscription (limit: 100)' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          total: 3,
+          facets: {
+            domain: [
+              { value: 'amazonaws.com', count: 500 },
+              { value: 'your-server.de', count: 200 },
+              { value: 'workflow-alpha.org', count: 4 },
+              { value: 'team-beta.co.uk', count: 2 },
+            ],
+          },
+        }),
+      );
+      return;
+    }
+    if (u.pathname === '/shodan/host/search') {
+      const ua = String(req.headers['user-agent'] || '');
+      const accept = String(req.headers.accept || '');
+      if (ua.includes('Mozilla/5.0') || accept.includes('text/html')) {
+        res.writeHead(403, { 'Content-Type': 'text/html' });
+        res.end('<!DOCTYPE html><title>Blocked</title>');
+        return;
+      }
+      const payload = JSON.stringify({
+        matches: [
+          {
+            ip_str: '203.0.113.10',
+            port: 443,
+            hostnames: ['n8n.workflow-alpha.org'],
+            domains: ['workflow-alpha.org'],
+            location: { country_code: 'US' },
+          },
+          {
+            ip_str: '203.0.113.20',
+            port: 443,
+            hostnames: ['ec2-203-0-113-20.compute-1.amazonaws.com'],
+            domains: ['amazonaws.com'],
+            ssl: { cert: { subject: { CN: '*.team-beta.co.uk' } } },
+            http: { host: 'litellm.team-beta.co.uk' },
+            location: { country_code: 'GB' },
+          },
+        ],
+      });
+      const gz = zlib.gzipSync(Buffer.from(payload, 'utf8'));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' });
+      res.end(gz);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => mockShodan.listen(0, '127.0.0.1', () => resolve()));
+  const shodanPort = (mockShodan.address() as { port: number }).port;
+  const shodanBaseUrl = `http://127.0.0.1:${shodanPort}`;
+  db.saveReconConfig({ shodan_base_url: shodanBaseUrl });
+
+  // Custom HTTP + DNS responder for target verification (fast, local-only, exercises wildcard DNS dedup)
+  let wildcardProbeCount = 0;
+  const mockReconHttp = async (url: string, opts?: ReconHttpOptions): Promise<ReconHttpResponse> => {
+    if (url.startsWith(shodanBaseUrl)) {
+      const { defaultReconHttpRequest } = await import('../recon-forge.js');
+      return defaultReconHttpRequest(url, opts);
+    }
+    const u = new URL(url);
+    if (u.hostname.endsWith('workflow-alpha.org')) {
+      if (!u.hostname.startsWith('n8n.') && u.hostname !== 'workflow-alpha.org') {
+        wildcardProbeCount++;
+      }
+      if (u.pathname === '/rest/settings') {
+        return {
+          status: 200,
+          headers: {},
+          finalUrl: url,
+          body: JSON.stringify({ data: { versionCli: '1.76.1', authenticationMethod: 'oidc' } }),
+        };
+      }
+      return {
+        status: 200,
+        headers: {},
+        finalUrl: url,
+        body: '<html><head><title>Alpha Automation</title></head><body>n8n-editor-ui ready</body></html>',
+      };
+    }
+    if (u.hostname.endsWith('team-beta.co.uk')) {
+      return {
+        status: 200,
+        headers: {},
+        finalUrl: url,
+        body: '<html><head><title>Beta LiteLLM Gateway</title></head><body>LiteLLM Swagger UI</body></html>',
+      };
+    }
+    return { status: 404, headers: {}, finalUrl: url, body: '' };
+  };
+
+  const mockDns = async (host: string): Promise<string[]> => {
+    // Simulate wildcard DNS on *.workflow-alpha.org all resolving to 203.0.113.10
+    if (host.endsWith('workflow-alpha.org')) return ['203.0.113.10'];
+    if (host === 'litellm.team-beta.co.uk' || host === 'team-beta.co.uk') return ['203.0.113.20'];
+    throw new Error('NXDOMAIN');
+  };
+
+  const tunnels = new TunnelManager(db);
+  const proxySecret = crypto.createHmac('sha256', masterKey).update('global-gate-proxy').digest('hex');
+  const nodeProxies = new NodeProxyManager('127.0.0.1', proxySecret);
+  const artexClient = new ArtexClient(db, tunnels);
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+  const reconForge = new ReconForgeManager(db, config, {
+    httpRequest: mockReconHttp,
+    dnsResolve4: mockDns,
+  });
+
+  const app = createApiApp({
+    config,
+    db,
+    masterKey,
+    tunnels,
+    nodeProxies,
+    artexClient,
+    orchestrator,
+    reconForge,
+  });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+  try {
+    // Step 1: Unauthenticated access to reveal-key must be rejected
+    const unauthReveal = await fetch(`${baseUrl}/api/recon/config/reveal-key`, {
+      headers: { 'X-Fleet-API': '1' },
+    });
+    assert.equal(unauthReveal.status, 401);
+
+    // Step 2: Panel admin login
+    const loginRes = await fetch(`${baseUrl}/api/panel-auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({ password: 'gate-admin-pass-2026' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const { token } = (await loginRes.json()) as { token: string };
+    assert.ok(token);
+    const authHeaders = {
+      Authorization: `Bearer ${token}`,
+      'X-Fleet-API': '1',
+    };
+
+    // Step 3: Frontend flow — click "测连通" WITHOUT clicking "保存配置", verify key is auto-saved & revealable!
+    const testKeyRes = await fetch(`${baseUrl}/api/recon/test-shodan`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shodan_api_key: 'DEMOKEY1234567890ABCDEF9999', save: true }),
+    });
+    assert.equal(testKeyRes.status, 200);
+    const testKeyJson = (await testKeyRes.json()) as { ok: boolean; saved: boolean; plan: string };
+    assert.equal(testKeyJson.ok, true);
+    assert.equal(testKeyJson.saved, true);
+    assert.equal(testKeyJson.plan, 'edu');
+
+    // Public config masks the key, while reveal-key returns the full saved plaintext key to authenticated admin
+    const pubCfgRes = await fetch(`${baseUrl}/api/recon/config`, { headers: authHeaders });
+    const pubCfgJson = (await pubCfgRes.json()) as { config: { has_shodan_api_key: boolean; shodan_api_key_hint: string } };
+    assert.equal(pubCfgJson.config.has_shodan_api_key, true);
+    assert.ok(!pubCfgJson.config.shodan_api_key_hint.includes('1234567890'));
+
+    const revealRes = await fetch(`${baseUrl}/api/recon/config/reveal-key`, { headers: authHeaders });
+    assert.equal(revealRes.status, 200);
+    const revealJson = (await revealRes.json()) as { has_shodan_api_key: boolean; shodan_api_key: string };
+    assert.equal(revealJson.has_shodan_api_key, true);
+    assert.equal(revealJson.shodan_api_key, 'DEMOKEY1234567890ABCDEF9999');
+
+    // Step 4: Upload a custom 3-Sheet .xlsx template and verify output strictly matches template sheets & headers
+    const customTplBuf = buildMultiSheetXlsxBuffer([
+      { name: '批次概览', headers: ['指标名', '统计结果'], rows: [['a', 'b']] },
+      { name: '精选Top5', headers: ['排名', '主域', '认证方式', '国家'], rows: [[1, 'demo.org', 'oidc', 'US']] },
+      { name: '实例清单', headers: ['主域', '访问地址', '版本', 'SSO'], rows: [['demo.org', 'https://demo.org/', '1.0', '是']] },
+    ]);
+    const upTplAtt = await (
+      await fetch(`${baseUrl}/api/attachments/upload?filename=custom_3sheet_tpl.xlsx`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+        body: new Uint8Array(customTplBuf),
+      })
+    ).json() as { attachment: { id: string } };
+
+    const impTplRes = await fetch(`${baseUrl}/api/recon/asset-templates/import-xlsx`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ attachment_id: upTplAtt.attachment.id, name: '自定义三表模板' }),
+    });
+    assert.equal(impTplRes.status, 201);
+    const impTplJson = (await impTplRes.json()) as { template: { id: string } };
+
+    // Step 5: Start run WITHOUT re-sending shodan_api_key (relies on auto-saved key from Step 3!)
+    const startRes = await fetch(`${baseUrl}/api/recon/runs`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '全局门禁批次',
+        prompt_text: '盘点 n8n 与 LiteLLM 服务实例',
+        asset_template_id: impTplJson.template.id,
+        shodan_pages: 1,
+        use_llm_scoring: false,
+        push_to_stack: true,
+      }),
+    });
+    assert.equal(startRes.status, 201);
+    const startJson = (await startRes.json()) as { run: { id: string } };
+
+    let finishedRun: { status: string; attachment_id: string; error: string } | null = null;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 80));
+      const poll = (await (
+        await fetch(`${baseUrl}/api/recon/runs/${startJson.run.id}`, { headers: authHeaders })
+      ).json()) as { run: { status: string; attachment_id: string; error: string } };
+      if (poll.run.status !== 'running') {
+        finishedRun = poll.run;
+        break;
+      }
+    }
+    assert.ok(finishedRun);
+    assert.equal(finishedRun.status, 'completed', `Run failed: ${finishedRun.error}`);
+    // Wildcard DNS dedup ensured synthetic prefixes on the same IP were collapsed to <= 1 synthetic probe
+    assert.ok(wildcardProbeCount <= 2, `Wildcard DNS probes were not deduplicated: ${wildcardProbeCount}`);
+
+    // Verify generated .xlsx strictly matches the uploaded 3-Sheet template structure!
+    const dlBuf = Buffer.from(
+      await (
+        await fetch(`${baseUrl}/api/attachments/${finishedRun.attachment_id}/download`, { headers: authHeaders })
+      ).arrayBuffer(),
+    );
+    const generatedSheets = inspectXlsxSheets('out.xlsx', dlBuf, 'auto');
+    assert.deepEqual(
+      generatedSheets.map((s) => s.name),
+      ['批次概览', '精选Top5', '实例清单'],
+    );
+    assert.deepEqual(generatedSheets[1].sample_headers, ['排名', '主域', '认证方式', '国家']);
+    assert.deepEqual(generatedSheets[2].sample_headers, ['主域', '访问地址', '版本', 'SSO']);
+    assert.ok(generatedSheets[2].row_count >= 3); // header + at least 2 verified instances
+
+    // Verify global asset registry contains ONLY pure root domains (no amazonaws.com, no subdomains, no IPs)
+    const regJson = (await (
+      await fetch(`${baseUrl}/api/recon/asset-registry`, { headers: authHeaders })
+    ).json()) as { total_unique_targets: number; items: Array<{ display_value: string }> };
+    assert.deepEqual(
+      regJson.items.map((i) => i.display_value).sort(),
+      ['team-beta.co.uk', 'workflow-alpha.org'],
+    );
+  } finally {
+    nodeProxies.closeAll();
+    tunnels.closeAll();
+    server.close();
+    server.closeAllConnections?.();
+    mockShodan.close();
+    mockShodan.closeAllConnections?.();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
