@@ -2,8 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUp,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Cpu,
   Database,
   Download,
@@ -16,7 +14,6 @@ import {
   RefreshCw,
   Search,
   Send,
-  Settings,
   Square,
   Trash2,
   Upload,
@@ -84,11 +81,11 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
 
   const [selectedAssetTplId, setSelectedAssetTplId] = useState('');
   const [runTitle, setRunTitle] = useState('');
-  const [seedDomainsText, setSeedDomainsText] = useState('');
+  const [seedDomainsText] = useState('');
   const [startingRun, setStartingRun] = useState(false);
+  const [autoRunAfterTplImport, setAutoRunAfterTplImport] = useState(false);
 
-  // Expandable parameter drawer (defaults strictly match n8n_assets_batch2_foreign_2026-12-01.xlsx)
-  const [paramsOpen, setParamsOpen] = useState(false);
+  // Template-aligned defaults (driven automatically by selected asset template)
   const [topN, setTopN] = useState(20);
   const [targetDomainsCap, setTargetDomainsCap] = useState(573);
   const [maxCandidates, setMaxCandidates] = useState(2231);
@@ -253,18 +250,25 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
     setTestingShodan(true);
     setShodanTestNote('');
     try {
-      const res = await apiFetch<{ ok: boolean; plan?: string; query_credits?: number; scan_credits?: number }>(
-        '/api/recon/test-shodan',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            shodan_api_key: shodanKeyInput.trim() || undefined,
-            proxy_url: proxyUrl || undefined,
-          }),
-        },
-      );
-      setShodanTestNote(`连通正常 · 套餐 ${res.plan || 'unknown'} · 剩余查询额度 ${res.query_credits ?? 0}`);
-      notify('success', 'Shodan API 连通性验证通过');
+      const typedKey = shodanKeyInput.trim();
+      const res = await apiFetch<{
+        ok: boolean;
+        plan?: string;
+        query_credits?: number;
+        scan_credits?: number;
+        config?: ReconConfigPublic;
+      }>('/api/recon/test-shodan', {
+        method: 'POST',
+        body: JSON.stringify({
+          shodan_api_key: typedKey || undefined,
+          proxy_url: proxyUrl || undefined,
+          save: true,
+        }),
+      });
+      if (res.config) setConfig(res.config);
+      if (typedKey) setShodanKeyInput('');
+      setShodanTestNote(`连通正常（已自动保存 Key）· 套餐 ${res.plan || 'unknown'} · 剩余查询额度 ${res.query_credits ?? 0}`);
+      notify('success', 'Shodan API 连通验证通过，Key 已自动保存');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setShodanTestNote(`连通失败：${msg}`);
@@ -312,9 +316,12 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
     }
   };
 
-  const handleStartRun = async () => {
+  const handleStartRun = async (tplIdOverride?: string) => {
     setStartingRun(true);
     try {
+      const typedKey = shodanKeyInput.trim();
+      const tplId = tplIdOverride || selectedAssetTplId || undefined;
+      const tplHit = assetTemplates.find((t) => t.id === tplId);
       const res = await apiFetch<{ run: ReconRunRecord }>('/api/recon/runs', {
         method: 'POST',
         body: JSON.stringify({
@@ -322,14 +329,13 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
           preset: 'n8n',
           prompt_id: selectedPromptId || undefined,
           prompt_text: promptTextEdit.trim(),
-          queries: queriesEdit.filter((q) => q.query.trim() !== ''),
           seed_domains_text: seedDomainsText.trim() || undefined,
-          asset_template_id: selectedAssetTplId || undefined,
+          asset_template_id: tplId,
           llm_model: selectedModel || defaultLlmModel,
           use_llm_scoring: useLlmScoring,
-          top_n: topN,
-          target_domains_per_bullet: targetDomainsCap,
-          max_candidates: maxCandidates,
+          top_n: tplHit?.default_top_n ?? topN,
+          target_domains_per_bullet: tplHit?.default_target_domains ?? targetDomainsCap,
+          max_candidates: tplHit?.default_max_candidates ?? maxCandidates,
           shodan_pages: shodanPages,
           probe_concurrency: probeConcurrency,
           exclude_cn_region: excludeCn,
@@ -337,9 +343,11 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
           exclude_ddns: excludeDdns,
           dedup_with_pool: dedupPool,
           push_to_stack: true,
+          ...(typedKey ? { shodan_api_key: typedKey } : {}),
         }),
       });
-      notify('success', `已启动生产任务「${res.run.title}」，完成后将自动去重并压入栈顶`);
+      if (typedKey) setShodanKeyInput('');
+      notify('success', `已按模板启动生产任务「${res.run.title}」，完成后将自动去重并压入栈顶`);
       setRunTitle('');
       await loadAll();
     } catch (err) {
@@ -386,6 +394,9 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
         setTargetDomainsCap(res.template.default_target_domains);
         setMaxCandidates(res.template.default_max_candidates);
         notify('success', `已导入资产表模板「${res.template.name}」(${res.template.sheets.length} 个工作表)`);
+        if (autoRunAfterTplImport && !activeRun) {
+          await handleStartRun(res.template.id);
+        }
       } else {
         const res = await apiFetch<{ parsed_targets: number; added_unique_targets: number; total_unique_targets: number }>(
           '/api/recon/asset-registry/import-xlsx',
@@ -643,58 +654,27 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
               rows={3}
               value={promptTextEdit}
               onChange={(e) => setPromptTextEdit(e.target.value)}
-              placeholder="输入给 New API 模型的资产筛选要求与目标特征描述..."
+              placeholder="输入给 New API 模型的资产筛选提示词（系统将结合提示词自动规划 Shodan 检索条件并按下方模板列结构输出）..."
               className={`${TEXTAREA_CLS} text-xs`}
             />
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] text-ink-secondary">
-                <span>基础 Shodan 检索指纹组（模型可在此基础上扩展或回退）</span>
-                <button
-                  type="button"
-                  onClick={() => setQueriesEdit((prev) => [...prev, { tag: `q${prev.length + 1}`, query: '' }])}
-                  className="text-brand-fg hover:underline inline-flex items-center gap-0.5"
-                >
-                  <Plus className="w-3 h-3" /> 添加指纹
-                </button>
-              </div>
-              {queriesEdit.map((q, idx) => (
-                <div key={idx} className="flex items-center gap-1.5">
-                  <input
-                    value={q.tag}
-                    onChange={(e) =>
-                      setQueriesEdit((prev) => prev.map((it, i) => (i === idx ? { ...it, tag: e.target.value } : it)))
-                    }
-                    placeholder="标签"
-                    className={`${INPUT_CLS} text-xs w-28 font-mono`}
-                  />
-                  <input
-                    value={q.query}
-                    onChange={(e) =>
-                      setQueriesEdit((prev) => prev.map((it, i) => (i === idx ? { ...it, query: e.target.value } : it)))
-                    }
-                    placeholder='例如 http.favicon.hash:-831756631 或 http.title:"LiteLLM"'
-                    className={`${INPUT_CLS} text-xs flex-1 font-mono`}
-                  />
-                  {queriesEdit.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => setQueriesEdit((prev) => prev.filter((_, i) => i !== idx))}
-                      className="p-1 text-ink-muted hover:text-rose-500"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
           </div>
 
           {/* 3. Asset Sheet Template Selector */}
           <div className="space-y-2 pt-2 border-t border-line/70">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="font-medium text-ink">输出资产表结构模板</label>
-              <div>
+              <label className="font-medium text-ink">输出资产表结构模板（完全按模板工作表与列结构生成）</label>
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  className="inline-flex items-center gap-1.5 text-[11px] text-ink-secondary cursor-pointer select-none"
+                  title="开启后，导入新的 .xlsx 模板文件时将立即按当前 Shodan Key 试产 1 份真表验证"
+                >
+                  <input
+                    type="checkbox"
+                    checked={autoRunAfterTplImport}
+                    onChange={(e) => setAutoRunAfterTplImport(e.target.checked)}
+                  />
+                  <span>导入模板后立即试产验证</span>
+                </label>
                 <input
                   ref={tplFileRef}
                   type="file"
@@ -743,6 +723,7 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
                   <span
                     key={s.name}
                     className="px-2 py-0.5 rounded bg-subtle border border-line text-[11px] text-ink-secondary"
+                    title={s.headers?.length ? `表头列：${s.headers.join(' | ')}` : s.name}
                   >
                     {s.name}
                     {s.sample_row_count !== undefined ? ` (${s.sample_row_count})` : ''}
@@ -752,138 +733,7 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
             )}
           </div>
 
-          {/* 4. Collapsible Parameter Tuning Drawer */}
-          <div className="pt-2 border-t border-line/70">
-            <button
-              type="button"
-              onClick={() => setParamsOpen((v) => !v)}
-              className="w-full flex flex-wrap items-center justify-between gap-2 text-left font-medium text-ink-secondary hover:text-ink"
-            >
-              <span className="inline-flex items-center gap-1.5">
-                {paramsOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                <Settings className="w-3.5 h-3.5 text-brand-fg" />
-                <span>扩展参数调节面板（初期默认对齐标准模板配比）</span>
-              </span>
-              {!paramsOpen && (
-                <span className="text-[11px] text-ink-muted tabular-nums">
-                  Top {topN} · 单表上限 {targetDomainsCap} 域名 · 候选 {maxCandidates} · 栈容量 {stackCapacity}
-                </span>
-              )}
-            </button>
-
-            {paramsOpen && (
-              <div className="mt-3 rounded-lg border border-line bg-subtle/40 p-3.5 space-y-3">
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-ink-secondary">单表有效域名上限</span>
-                    <input
-                      type="number"
-                      min={10}
-                      max={2000}
-                      value={targetDomainsCap}
-                      onChange={(e) => setTargetDomainsCap(Number(e.target.value) || 573)}
-                      className={`${INPUT_CLS} text-xs font-mono`}
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-ink-secondary">Top 精选表行数</span>
-                    <input
-                      type="number"
-                      min={5}
-                      max={100}
-                      value={topN}
-                      onChange={(e) => setTopN(Number(e.target.value) || 20)}
-                      className={`${INPUT_CLS} text-xs font-mono`}
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-ink-secondary">候选池扫描上限</span>
-                    <input
-                      type="number"
-                      min={50}
-                      max={5000}
-                      value={maxCandidates}
-                      onChange={(e) => setMaxCandidates(Number(e.target.value) || 2231)}
-                      className={`${INPUT_CLS} text-xs font-mono`}
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-ink-secondary">每条指纹翻页数</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={10}
-                      value={shodanPages}
-                      onChange={(e) => setShodanPages(Number(e.target.value) || 2)}
-                      className={`${INPUT_CLS} text-xs font-mono`}
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-ink-secondary">在线探活并发数</span>
-                    <input
-                      type="number"
-                      min={4}
-                      max={64}
-                      value={probeConcurrency}
-                      onChange={(e) => setProbeConcurrency(Number(e.target.value) || 16)}
-                      className={`${INPUT_CLS} text-xs font-mono`}
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-ink-secondary">定额堆栈容量</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={50}
-                      value={stackCapacity}
-                      onChange={(e) => setStackCapacity(Number(e.target.value) || 10)}
-                      className={`${INPUT_CLS} text-xs font-mono`}
-                    />
-                  </label>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <label className="inline-flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" checked={dedupPool} onChange={(e) => setDedupPool(e.target.checked)} />
-                    <span>自动跳过全局资产去重库中已有域名</span>
-                  </label>
-                  <label className="inline-flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" checked={excludeCn} onChange={(e) => setExcludeCn(e.target.checked)} />
-                    <span>排除 CN/HK/MO/TW 地区托管</span>
-                  </label>
-                  <label className="inline-flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={excludeCnEntities}
-                      onChange={(e) => setExcludeCnEntities(e.target.checked)}
-                    />
-                    <span>排除中文标题主体站点</span>
-                  </label>
-                  <label className="inline-flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" checked={excludeDdns} onChange={(e) => setExcludeDdns(e.target.checked)} />
-                    <span>排除免费动态域名 (DDNS)</span>
-                  </label>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <input
-                    value={proxyUrl}
-                    onChange={(e) => setProxyUrl(e.target.value)}
-                    placeholder="出站 HTTP 代理（可选，如 http://127.0.0.1:7890）"
-                    className={`${INPUT_CLS} text-xs font-mono`}
-                  />
-                  <input
-                    value={seedDomainsText}
-                    onChange={(e) => setSeedDomainsText(e.target.value)}
-                    placeholder="额外补充种子域名（可选，逗号或空格分隔）"
-                    className={`${INPUT_CLS} text-xs font-mono`}
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* 5. Launch Bar & Active Run Progress */}
+          {/* 4. Launch Bar & Active Run Progress */}
           <div className="pt-2 border-t border-line flex flex-wrap items-center gap-2">
             <input
               value={runTitle}
@@ -1120,7 +970,7 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
                 <Database className="w-4 h-4 text-brand-fg" />
                 <h3 className="text-sm font-semibold text-ink">全局资产去重库 ({registryTotal})</h3>
                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-subtle border border-line text-ink-muted">
-                  仅主域名 / 纯 IP
+                  仅保留主域名
                 </span>
               </div>
               <div>
@@ -1156,7 +1006,7 @@ export const ReconForgePage: React.FC<ReconForgePageProps> = ({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void loadAll(registryQuery);
                 }}
-                placeholder="检索已登记主域名、纯 IP 或来源表格回车查询..."
+                placeholder="检索已登记主域名或来源表格回车查询..."
                 className={`${INPUT_CLS} h-8 pl-8 text-xs`}
               />
             </div>

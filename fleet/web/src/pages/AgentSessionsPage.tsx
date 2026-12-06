@@ -268,7 +268,60 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
   const [pendingAction, setPendingAction] = useState<TaskAction | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
   const [onlyTables, setOnlyTables] = useState(false);
-  const [revealSecrets, setRevealSecrets] = useState(true);
+  const [revealSecrets, setRevealSecrets] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('artex_cred_reveal_secrets_v1') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [collapsedCredGroups, setCollapsedCredGroups] = useState<Record<string, boolean>>({});
+  const [highlightedCredGroup, setHighlightedCredGroup] = useState<string | null>(null);
+  const highlightGroupTimerRef = useRef<number>(0);
+
+  const updateRevealSecrets = useCallback((next?: boolean) => {
+    setRevealSecrets((prev) => {
+      const val = typeof next === 'boolean' ? next : !prev;
+      try {
+        window.localStorage.setItem('artex_cred_reveal_secrets_v1', val ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return val;
+    });
+  }, []);
+
+  const scrollToCredentialGroup = useCallback((groupKey: string) => {
+    setCollapsedCredGroups((prev) => (prev[groupKey] ? { ...prev, [groupKey]: false } : prev));
+    window.requestAnimationFrame(() => {
+      const el = document.getElementById(`cred-group-${groupKey}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      setHighlightedCredGroup(groupKey);
+      if (highlightGroupTimerRef.current) window.clearTimeout(highlightGroupTimerRef.current);
+      highlightGroupTimerRef.current = window.setTimeout(() => {
+        setHighlightedCredGroup((cur) => (cur === groupKey ? null : cur));
+      }, 1800);
+    });
+  }, []);
+
+  const jumpToCredentialSourceSession = useCallback(
+    (src: { node_id: string; task_id: string; task_name?: string }) => {
+      setTab('chat');
+      setExpandedMachines((prev) => ({ ...prev, [src.node_id]: true }));
+      if (nodeFilter && nodeFilter !== src.node_id) {
+        setNodeFilter('');
+      }
+      setActiveTask({
+        nodeId: src.node_id,
+        taskId: src.task_id,
+        taskName: src.task_name,
+      });
+      setTaskViewTab('chat');
+    },
+    [nodeFilter],
+  );
   const [credProviderFilter, setCredProviderFilter] = useState<string>('all');
   const [credReadFilter, setCredReadFilter] = useState<'all' | 'unread' | 'read'>(() => {
     try {
@@ -4083,7 +4136,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setRevealSecrets((v) => !v)}
+                  onClick={() => updateRevealSecrets()}
                   className={`px-2.5 py-1 inline-flex items-center gap-1 ${
                     revealSecrets ? BTN_SECONDARY : BTN_ACCENT
                   }`}
@@ -4174,13 +4227,15 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                       <button
                         key={group}
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          scrollToCredentialGroup(group);
                           void copyCredentialsBatch(
                             items,
                             `${group} 组 (${items.length} 条)`,
                             { withGroupHeaders: credCopyWithHeaders },
-                          )
-                        }
+                          );
+                        }}
+                        title={`复制 ${group} 组并自动跳转到页面中的 ${group}: 分组位置`}
                         className={`px-2 py-1 text-[11px] ${BTN_SECONDARY}`}
                       >
                         复制 {group} ({items.length})
@@ -4242,7 +4297,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={() => setRevealSecrets(true)}
+                      onClick={() => updateRevealSecrets(true)}
                       className="font-semibold underline hover:opacity-80"
                     >
                       立即切换为明文显示
@@ -4343,24 +4398,85 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
               >
                 {groupedCredentials.map(({ group, items }, groupIdx) => {
                   const unreadInGroup = items.filter((c) => !c.is_harvested).length;
+                  const isGroupCollapsed = Boolean(collapsedCredGroups[group]);
+                  const isHighlighted = highlightedCredGroup === group;
                   return (
-                    <div key={group} className={groupIdx > 0 ? 'mt-4' : ''}>
-                      <div className="leading-6">
-                        <span
-                          className="select-none inline-block w-4 mr-1.5"
-                          style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
-                          aria-hidden="true"
-                        />
-                        <span className="select-text font-mono font-semibold text-ink">{group}:</span>
-                        <span
-                          className="select-none ml-2 text-[11px] font-sans text-ink-muted"
+                    <div
+                      key={group}
+                      id={`cred-group-${group}`}
+                      className={`${groupIdx > 0 ? 'mt-4' : ''} scroll-mt-24 rounded-lg transition-all duration-300 ${
+                        isHighlighted ? 'ring-1 ring-brand/60 bg-brand-soft/25 p-1.5 -mx-1.5' : ''
+                      }`}
+                    >
+                      <div className="leading-6 flex flex-wrap items-center justify-between gap-2 py-0.5">
+                        <div className="inline-flex items-center">
+                          <span
+                            role="button"
+                            tabIndex={-1}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() =>
+                              setCollapsedCredGroups((prev) => ({ ...prev, [group]: !prev[group] }))
+                            }
+                            title={isGroupCollapsed ? `展开 ${group} 分组` : `折叠收起 ${group} 分组`}
+                            className="select-none inline-flex items-center justify-center w-4 mr-1.5 cursor-pointer text-ink-muted hover:text-ink"
+                            style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
+                          >
+                            {isGroupCollapsed ? (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </span>
+                          <span className="select-text font-mono font-semibold text-ink">{group}:</span>
+                          <span
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() =>
+                              setCollapsedCredGroups((prev) => ({ ...prev, [group]: !prev[group] }))
+                            }
+                            className="select-none ml-2 text-[11px] font-sans text-ink-muted cursor-pointer hover:text-ink"
+                            style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
+                          >
+                            ({items.length} 条 · 未读 {unreadInGroup}{isGroupCollapsed ? ' · 已折叠' : ''})
+                          </span>
+                        </div>
+
+                        <div
+                          onMouseDown={(e) => e.preventDefault()}
+                          className="select-none inline-flex items-center gap-1.5 text-[11px] font-sans"
                           style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
                         >
-                          ({items.length} 条 · 未读 {unreadInGroup})
-                        </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void copyCredentialsBatch(items, `${group} 组 (${items.length} 条)`, {
+                                withGroupHeaders: credCopyWithHeaders,
+                              })
+                            }
+                            className="px-2 py-0.5 rounded border border-line bg-subtle hover:bg-muted-bg text-ink-secondary hover:text-ink inline-flex items-center gap-1"
+                          >
+                            <Copy className="w-2.5 h-2.5" /> 复制本组 ({items.length})
+                          </button>
+                          {unreadInGroup > 0 && (
+                            <button
+                              type="button"
+                              disabled={markingHarvested}
+                              onClick={() =>
+                                void setCredentialsHarvestState(
+                                  items.filter((x) => !x.is_harvested).map((x) => x.secret),
+                                  true,
+                                  `已将 ${group} 组的 ${unreadInGroup} 条未读项标为已读`,
+                                )
+                              }
+                              className="px-2 py-0.5 rounded border border-line bg-subtle hover:bg-muted-bg text-ink-secondary hover:text-ink"
+                            >
+                              本组标已读
+                            </button>
+                          )}
+                        </div>
                       </div>
 
-                      {items.map((c) => (
+                      {!isGroupCollapsed &&
+                        items.map((c) => (
                         <div
                           key={c.id}
                           data-cred-id={c.id}
@@ -4403,7 +4519,7 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                             {formatCredentialLine(c)}
                           </span>
 
-                          {/* Non-selectable subtle right-side read badge & hover source */}
+                          {/* Non-selectable subtle right-side read badge, gateway hint & hover quick actions */}
                           {c.is_harvested && (
                             <span
                               className="select-none ml-2 px-1.5 py-0.5 rounded bg-subtle text-[10px] font-sans text-ink-muted/80 align-middle"
@@ -4412,14 +4528,43 @@ export const AgentSessionsPage: React.FC<AgentSessionsPageProps> = ({
                               已读
                             </span>
                           )}
-                          {c.sources[0] && (
+                          {group === 'sk' && c.domain && (
                             <span
-                              className="select-none ml-2 text-[10px] font-sans text-ink-muted opacity-0 group-hover:opacity-100 transition-opacity align-middle"
+                              className="select-none ml-1.5 px-1.5 py-0.5 rounded bg-brand-soft/40 text-[10px] font-mono text-brand-fg align-middle"
                               style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
+                              title="提取时关联的来源站点域名"
                             >
-                              {c.sources[0].node_name} · {c.sources[0].task_name || `#${c.sources[0].task_id}`}
+                              {c.domain}
                             </span>
                           )}
+                          <span
+                            onMouseDown={(e) => e.preventDefault()}
+                            className="select-none ml-2 inline-flex items-center gap-1.5 text-[10px] font-sans text-ink-muted opacity-0 group-hover:opacity-100 transition-opacity align-middle"
+                            style={{ userSelect: 'none', WebkitUserSelect: 'none' }}
+                          >
+                            {c.secret && (
+                              <button
+                                type="button"
+                                onClick={() => void copyCredentialsBatch([c], '单条记录')}
+                                className="px-1.5 py-0.5 rounded border border-line bg-surface hover:text-ink"
+                              >
+                                复制单条
+                              </button>
+                            )}
+                            {c.sources[0] && (
+                              <button
+                                type="button"
+                                onClick={() => jumpToCredentialSourceSession(c.sources[0])}
+                                title="跳转回产出该记录的原节点会话查看网关地址与上下文"
+                                className="px-1.5 py-0.5 rounded border border-line bg-surface text-brand-fg hover:underline inline-flex items-center gap-0.5"
+                              >
+                                <span>
+                                  {c.sources[0].node_name} · {c.sources[0].task_name || `#${c.sources[0].task_id}`}
+                                </span>
+                                <ExternalLink className="w-2.5 h-2.5" />
+                              </button>
+                            )}
+                          </span>
                         </div>
                       ))}
                     </div>

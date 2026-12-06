@@ -4458,7 +4458,14 @@ export function createApiApp(deps: RouterDeps): express.Express {
         res.status(400).json(result);
         return;
       }
-      res.json(result);
+      let savedConfig = db.getReconConfig();
+      if (typeof body.shodan_api_key === 'string' && body.shodan_api_key.trim() && body.save !== false) {
+        savedConfig = db.saveReconConfig({
+          shodan_api_key: apiKey,
+          ...(typeof body.proxy_url === 'string' ? { proxy_url: proxyUrl } : {}),
+        });
+      }
+      res.json({ ...result, saved: true, config: savedConfig });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -4705,7 +4712,12 @@ export function createApiApp(deps: RouterDeps): express.Express {
 
   app.post('/api/recon/runs', (req, res) => {
     try {
-      const run = reconForge.startRun((req.body || {}) as ReconRunRequest);
+      const rawBody = { ...((req.body || {}) as Record<string, unknown>) };
+      if (typeof rawBody.shodan_api_key === 'string' && rawBody.shodan_api_key.trim()) {
+        db.saveReconConfig({ shodan_api_key: rawBody.shodan_api_key.trim() });
+      }
+      delete rawBody.shodan_api_key;
+      const run = reconForge.startRun(rawBody as ReconRunRequest);
       res.status(201).json({ run });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });

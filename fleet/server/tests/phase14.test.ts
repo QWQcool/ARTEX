@@ -408,10 +408,9 @@ test('Recon API config masking, Shodan test endpoint, inspect-sheets and split-x
   }
 });
 
-test('Asset registry keeps only root domains (eTLD+1) and standalone pure IPs while migrating historical subdomains', () => {
+test('Asset registry keeps strictly root domains (eTLD+1) and drops subdomains and standalone pure IPs', () => {
   const { dir, db } = createTempEnv();
   try {
-    // Simulate legacy subdomain & URL entries alongside pure IPs
     db.recordAssetTargets([
       {
         target_key: 'domain:n8n.pipingrock.com',
@@ -457,24 +456,22 @@ test('Asset registry keeps only root domains (eTLD+1) and standalone pure IPs wh
 
     const stats = db.normalizeAssetRegistryInPlace();
     assert.equal(stats.before, 5);
-    assert.equal(stats.after, 4);
-    assert.equal(stats.removed, 1);
+    assert.equal(stats.after, 3);
+    assert.equal(stats.removed, 2);
 
     const reg = db.queryAssetRegistryRootItems(50);
-    assert.equal(reg.total_unique_targets, 4);
+    assert.equal(reg.total_unique_targets, 3);
     assert.deepEqual(
       reg.items.map((x) => x.display_value).sort(),
-      ['104.223.119.143', 'acme.co.uk', 'pipingrock.com', 'simple.biz'],
+      ['acme.co.uk', 'pipingrock.com', 'simple.biz'],
     );
 
-    // Also verify canonicalizeAssetTarget in root_domain mode keeps pure IP and collapses URLs/subdomains
     const subUrl = canonicalizeAssetTarget('https://automate.murfy.fr/login', 'root_domain');
     assert.equal(subUrl?.key, 'domain:murfy.fr');
     assert.equal(subUrl?.display, 'murfy.fr');
 
     const pureIp = canonicalizeAssetTarget('http://192.3.8.154:8080/', 'root_domain');
-    assert.equal(pureIp?.key, 'ip:192.3.8.154');
-    assert.equal(pureIp?.display, '192.3.8.154');
+    assert.equal(pureIp, null);
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -163,12 +163,13 @@ export function extractRootDomain(host: string): string {
 }
 
 /**
- * Normalize any target string into either a registrable root domain (eTLD+1)
- * or a standalone pure IP / CIDR (dropping subdomains into their apex domain).
+ * Normalize any target string strictly into a registrable root domain (eTLD+1).
+ * Subdomains are folded into their apex domain; standalone pure IPs and CIDRs
+ * are intentionally excluded from the global asset deduplication registry.
  */
 export function normalizeRegistryRootOrIp(
   rawInput: string,
-): { target_key: string; display_value: string; scope_kind: 'root_domain' | 'ip' | 'cidr' } | null {
+): { target_key: string; display_value: string; scope_kind: 'root_domain' } | null {
   let cleaned = (rawInput || '')
     .trim()
     .replace(/^(?:domain|url|ip|cidr):/i, '')
@@ -178,19 +179,7 @@ export function normalizeRegistryRootOrIp(
 
   const { host, isCidr } = extractHostOrCidr(cleaned);
   if (!host || /\s/.test(host)) return null;
-
-  if (isCidr) {
-    const [ipPart, prefixPart] = host.split('/');
-    const prefixNum = Number(prefixPart);
-    if (ipPart && net.isIP(ipPart) !== 0 && Number.isInteger(prefixNum) && prefixNum >= 0 && prefixNum <= 128) {
-      return { target_key: `cidr:${host}`, display_value: host, scope_kind: 'cidr' };
-    }
-    return null;
-  }
-
-  if (net.isIP(host) !== 0) {
-    return { target_key: `ip:${host}`, display_value: host, scope_kind: 'ip' };
-  }
+  if (isCidr || net.isIP(host) !== 0) return null;
 
   if (
     REGISTRY_IGNORED_HOSTS.has(host) ||
@@ -271,7 +260,7 @@ export function inferTaskScope(
       const suffix = net.isIPv6(host) ? '/128' : '/32';
       return { kind: 'cidr', value: `${host}${suffix}` };
     }
-    if (mode === 'auto' || mode === 'ip' || mode === 'root_domain') {
+    if (mode === 'auto' || mode === 'ip') {
       return { kind: 'ip', value: host };
     }
     return null;

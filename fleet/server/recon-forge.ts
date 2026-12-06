@@ -5,10 +5,13 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import type { FleetConfig } from './config.js';
 import type { FleetDB } from './db.js';
 import { runWithConcurrency } from './deployer.js';
 import type {
+  ReconAssetTemplateRecord,
+  ReconAssetTemplateSheetSpec,
   ReconCandidateItem,
   ReconConfigPublic,
   ReconDomainSummaryItem,
@@ -111,7 +114,148 @@ const FREE_DDNS_DOMAINS = new Set([
   'dynu.net', 'afraid.org', 'ngrok-free.app', 'ngrok.io', 'trycloudflare.com',
   'nip.io', 'sslip.io', 'xip.io', 'hopto.org', 'zapto.org', 'sytes.net',
   'serveo.net', 'loca.lt', 'localtunnel.me', 'myftp.org', 'ddnsfree.com',
+  'traefik.me', 'lvh.me', 'localtest.me',
 ]);
+
+const SHARED_CLOUD_INFRA_DOMAINS = new Set([
+  'amazonaws.com', 'amazonaws.com.cn', 'googleusercontent.com', '1e100.net',
+  'your-server.de', 'hetzner.de', 'hetzner.company', 'hetzner.cloud',
+  'contaboserver.net', 'hostry.com', 'digitalocean.com', 'ondigitalocean.app',
+  'linodeusercontent.com', 'linode.com', 'akamai.com', 'akamaitechnologies.com',
+  'vultrusercontent.com', 'choopa.net', 'ovh.net', 'ovh.ca', 'ovh.us',
+  'kimsufi.com', 'soyoustart.com', 'scaleway.com', 'online.net', 'scw.cloud',
+  'colocrossing.com', '16clouds.com', 'hostwindsdns.com', 'secureserver.net',
+  'cloudflare.com', 'cloudfront.net', 'pages.dev', 'workers.dev',
+  'azure.com', 'cloudapp.net', 'trafficmanager.net', 'azurewebsites.net',
+  'railway.app', 'onrender.com', 'render.com', 'vercel.app', 'netlify.app',
+  'herokuapp.com', 'fly.dev', 'run.app', 'appspot.com', 'myqcloud.com',
+  'aliyuncs.com', 'huaweicloud.com', 'amazonaws-us-gov.com', 'oraclecloud.com',
+  'vultur.com', 'timeweb.ru', 'reg.ru', 'beget.com', 'aeza.network',
+]);
+
+interface InferredPromptSignals {
+  queries: ReconQueryItem[];
+  subdomain_prefixes: string[];
+  probe_ports: number[];
+  probe_path: string;
+  match_keywords: string[];
+}
+
+function inferReconSignalsFromPrompt(promptText: string): InferredPromptSignals {
+  const lower = (promptText || '').toLowerCase();
+  const queries: ReconQueryItem[] = [];
+  const prefixes = new Set<string>(['app', 'ai', 'api']);
+  const ports = new Set<number>([443, 80]);
+  const keywords = new Set<string>();
+  let probePath = '/';
+
+  const addRule = (
+    matched: boolean,
+    qs: ReconQueryItem[],
+    subs: string[],
+    ps: number[],
+    kws: string[],
+    pPath?: string,
+  ) => {
+    if (!matched) return;
+    for (const q of qs) {
+      if (!queries.some((x) => x.query === q.query)) queries.push(q);
+    }
+    subs.forEach((s) => prefixes.add(s));
+    ps.forEach((p) => ports.add(p));
+    kws.forEach((k) => keywords.add(k));
+    if (pPath && probePath === '/') probePath = pPath;
+  };
+
+  addRule(
+    /\bn8n\b/.test(lower),
+    [
+      { tag: 'n8n_favicon', query: 'http.favicon.hash:-831756631' },
+      { tag: 'n8n_editor', query: 'http.html:"n8n-editor-ui"' },
+    ],
+    ['n8n', 'auto', 'automate', 'automation', 'flow', 'flows', 'workflow', 'workflows', 'webhook'],
+    [5678],
+    ['n8n', 'n8n-editor-ui', 'workflow automation', 'versioncli'],
+    '/rest/settings',
+  );
+  addRule(
+    /\blitellm\b/.test(lower),
+    [{ tag: 'litellm', query: 'http.title:"LiteLLM" OR http.html:"litellm"' }],
+    ['litellm', 'llm', 'proxy', 'gateway', 'openai'],
+    [4000],
+    ['litellm', 'swagger', 'openai'],
+  );
+  addRule(
+    /\blangflow\b/.test(lower),
+    [{ tag: 'langflow', query: 'http.title:"Langflow" OR http.html:"langflow"' }],
+    ['langflow', 'flow', 'agent', 'rag'],
+    [7860],
+    ['langflow'],
+  );
+  addRule(
+    /\bdify\b/.test(lower),
+    [{ tag: 'dify', query: 'http.title:"Dify" OR http.html:"dify-ai"' }],
+    ['dify', 'chat', 'studio', 'agent', 'bot'],
+    [5001],
+    ['dify', 'langgenius', 'sso_enforced'],
+    '/console/api/system-features',
+  );
+  addRule(
+    /open[\s-]?webui|\bollama\b/.test(lower),
+    [{ tag: 'openwebui', query: 'http.title:"Open WebUI" OR http.html:"open-webui"' }],
+    ['webui', 'openwebui', 'chat', 'ollama', 'gpt', 'llm'],
+    [8080, 3000],
+    ['open webui', 'open-webui', 'ollama'],
+    '/api/config',
+  );
+  addRule(
+    /\bgrafana\b/.test(lower),
+    [{ tag: 'grafana', query: 'http.title:"Grafana" OR product:"Grafana"' }],
+    ['grafana', 'monitor', 'metrics', 'dash', 'status'],
+    [3000],
+    ['grafana', 'database'],
+    '/api/health',
+  );
+  addRule(
+    /\bflowise\b/.test(lower),
+    [{ tag: 'flowise', query: 'http.title:"Flowise" OR http.html:"flowise"' }],
+    ['flowise', 'flow', 'ai'],
+    [3000],
+    ['flowise'],
+  );
+  addRule(
+    /\bvllm\b|\bcomfyui\b|\bmlflow\b|\bray\b/.test(lower),
+    [{ tag: 'ai_infra', query: 'http.title:"MLflow" OR http.title:"ComfyUI" OR http.title:"Ray Dashboard"' }],
+    ['mlflow', 'comfy', 'ray', 'vllm', 'gpu', 'inference'],
+    [8000, 8188, 8265, 5000],
+    ['mlflow', 'comfyui', 'ray', 'vllm'],
+  );
+  addRule(
+    /\bdokploy\b|\bcoolify\b/.test(lower),
+    [{ tag: 'paas_panel', query: 'http.title:"Dokploy" OR http.title:"Coolify"' }],
+    ['dokploy', 'coolify', 'deploy', 'panel', 'ops'],
+    [3000, 8000],
+    ['dokploy', 'coolify'],
+  );
+
+  if (queries.length === 0) {
+    return {
+      queries: RECON_PRESETS.n8n.queries,
+      subdomain_prefixes: RECON_PRESETS.n8n.subdomain_prefixes,
+      probe_ports: RECON_PRESETS.n8n.probe_ports,
+      probe_path: RECON_PRESETS.n8n.probe_path,
+      match_keywords: RECON_PRESETS.n8n.match_keywords,
+    };
+  }
+
+  return {
+    queries,
+    subdomain_prefixes: Array.from(prefixes),
+    probe_ports: Array.from(ports),
+    probe_path: probePath,
+    match_keywords: Array.from(keywords),
+  };
+}
 
 const CN_COUNTRY_CODES = new Set(['CN', 'HK', 'MO', 'TW']);
 
@@ -334,19 +478,42 @@ export async function defaultReconHttpRequest(
       else if (resVal) resolve(resVal);
     };
 
+    const isShodanApi = /(?:^|\.)shodan\.io$/i.test(parsed.hostname);
+    const reqHeaders: Record<string, string> = isShodanApi
+      ? {
+          Accept: 'application/json',
+          'Accept-Encoding': 'gzip, deflate',
+        }
+      : {
+          'User-Agent': 'Mozilla/5.0 (compatible; ArtexFleet-Recon/1.0)',
+          Accept: 'application/json, text/html;q=0.9, */*;q=0.8',
+        };
+
     const reqOpts: https.RequestOptions = {
       protocol: parsed.protocol,
       hostname: parsed.hostname,
       port,
       path: `${parsed.pathname || '/'}${parsed.search || ''}`,
       method: 'GET',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; ArtexFleet-Recon/1.0)',
-        Accept: 'application/json, text/html;q=0.9, */*;q=0.8',
-      },
+      headers: reqHeaders,
       timeout: timeoutMs,
       ...(tunnelSocket ? { createConnection: () => tunnelSocket! } : {}),
       ...(isHttps ? { rejectUnauthorized: !opts.insecureTls } : {}),
+    };
+
+    const decodeResponseBody = (rawBuf: Buffer, encodingHeader?: string): string => {
+      const enc = (encodingHeader || '').toLowerCase();
+      try {
+        if (enc.includes('gzip')) {
+          return zlib.gunzipSync(rawBuf, { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8');
+        }
+        if (enc.includes('deflate')) {
+          return zlib.inflateSync(rawBuf, { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8');
+        }
+      } catch {
+        // fallback to raw utf8 if server misreported encoding
+      }
+      return rawBuf.toString('utf8');
     };
 
     const transport = isHttps ? https : http;
@@ -390,7 +557,7 @@ export async function defaultReconHttpRequest(
         done(null, {
           status,
           headers,
-          body: Buffer.concat(chunks).toString('utf8'),
+          body: decodeResponseBody(Buffer.concat(chunks), headers['content-encoding']),
           finalUrl: rawUrl,
         });
       });
@@ -398,7 +565,7 @@ export async function defaultReconHttpRequest(
         done(null, {
           status,
           headers,
-          body: Buffer.concat(chunks).toString('utf8'),
+          body: decodeResponseBody(Buffer.concat(chunks), headers['content-encoding']),
           finalUrl: rawUrl,
         });
       });
@@ -662,17 +829,30 @@ export class ReconForgeManager {
   }
 
   startRun(rawReq: ReconRunRequest): ReconRunRecord {
+    const secrets = this.db.getReconSecrets();
     const presetId: ReconPresetId =
       rawReq.preset && rawReq.preset in RECON_PRESETS ? rawReq.preset : 'custom';
     const presetDef = RECON_PRESETS[presetId];
     const promptRec = rawReq.prompt_id ? this.db.getReconPrompt(rawReq.prompt_id) : null;
+    const effectivePromptText = (rawReq.prompt_text ?? promptRec?.prompt_text ?? '').trim();
+    const promptSignals = inferReconSignalsFromPrompt(effectivePromptText);
+
+    const tplId = rawReq.asset_template_id || secrets.default_asset_template_id || 'builtin-n8n-6sheet';
+    const tplRec =
+      this.db.getReconAssetTemplate(tplId) ||
+      this.db.listReconAssetTemplates()[0] ||
+      null;
 
     const baseQueries =
       rawReq.queries && rawReq.queries.length > 0
         ? rawReq.queries
-        : promptRec && promptRec.queries.length > 0
-          ? promptRec.queries
-          : presetDef.queries;
+        : effectivePromptText && (!promptRec || effectivePromptText !== promptRec.prompt_text)
+          ? promptSignals.queries
+          : promptRec && promptRec.queries.length > 0
+            ? promptRec.queries
+            : effectivePromptText
+              ? promptSignals.queries
+              : presetDef.queries;
 
     const queries: ReconQueryItem[] = baseQueries
       .map((q, idx) => ({
@@ -683,42 +863,50 @@ export class ReconForgeManager {
 
     const prefixes = (rawReq.subdomain_prefixes && rawReq.subdomain_prefixes.length > 0
       ? rawReq.subdomain_prefixes
-      : presetDef.subdomain_prefixes
+      : effectivePromptText
+        ? promptSignals.subdomain_prefixes
+        : presetDef.subdomain_prefixes
     )
       .map((s) => s.trim().toLowerCase().replace(/^\.+|\.+$/g, ''))
       .filter(Boolean);
 
     const probePorts = (rawReq.probe_ports && rawReq.probe_ports.length > 0
       ? rawReq.probe_ports
-      : presetDef.probe_ports
+      : effectivePromptText
+        ? promptSignals.probe_ports
+        : presetDef.probe_ports
     )
       .map((n) => Math.round(Number(n)))
       .filter((n) => Number.isFinite(n) && n >= 1 && n <= 65535);
 
     const seedText = (rawReq.seed_domains_text || '').trim();
-    const secrets = this.db.getReconSecrets();
 
-    if (queries.length === 0 && !seedText && !(rawReq.prompt_text || promptRec?.prompt_text)) {
-      throw new Error('请至少提供 1 条 Shodan 查询指纹、提示词模板，或在种子域名框填入待测域名');
+    if (queries.length === 0 && !seedText && !effectivePromptText) {
+      throw new Error('请填写生成提示词模板或 Shodan 检索条件');
     }
     if (!secrets.shodan_api_key && !seedText) {
-      throw new Error('尚未配置 Shodan API Key：请先配置 Key，或在「种子域名列表」填入域名进行无 Key 模式测绘');
+      throw new Error('尚未配置 Shodan API Key：请先在上方粘贴 Shodan API Key');
     }
 
+    const effectiveMatchKeywords = (
+      rawReq.match_keywords && rawReq.match_keywords.length > 0
+        ? rawReq.match_keywords
+        : effectivePromptText
+          ? promptSignals.match_keywords
+          : presetDef.match_keywords
+    )
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean);
+
     const sanitizedReq: ReconRunRequest = {
-      title: (rawReq.title || `${promptRec?.name || presetDef.label.split('（')[0]} ${nowIso().slice(0, 10)}`).trim(),
+      title: (rawReq.title || `${promptRec?.name || tplRec?.name || presetDef.label.split('（')[0]} ${nowIso().slice(0, 10)}`).trim(),
       preset: presetId,
       queries,
       seed_domains_text: seedText,
       subdomain_prefixes: prefixes,
       probe_ports: probePorts.length > 0 ? probePorts : [443, 80],
-      probe_path: (rawReq.probe_path ?? presetDef.probe_path ?? '/').trim() || '/',
-      match_keywords: (rawReq.match_keywords && rawReq.match_keywords.length > 0
-        ? rawReq.match_keywords
-        : presetDef.match_keywords
-      )
-        .map((k) => k.trim().toLowerCase())
-        .filter(Boolean),
+      probe_path: (rawReq.probe_path ?? (effectivePromptText ? promptSignals.probe_path : presetDef.probe_path) ?? '/').trim() || '/',
+      match_keywords: effectiveMatchKeywords,
       exclude_cn_region: rawReq.exclude_cn_region ?? secrets.default_exclude_cn,
       exclude_ddns: rawReq.exclude_ddns ?? secrets.default_exclude_ddns,
       exclude_cn_entities: rawReq.exclude_cn_entities ?? secrets.default_exclude_cn_entities,
@@ -729,15 +917,35 @@ export class ReconForgeManager {
         .map((t) => t.trim().toLowerCase().replace(/^\.+/, ''))
         .filter(Boolean),
       dedup_with_pool: rawReq.dedup_with_pool ?? secrets.default_dedup_pool,
-      max_candidates: Math.max(10, Math.min(5000, Math.round(Number(rawReq.max_candidates) || secrets.max_candidates || 2231))),
+      max_candidates: Math.max(
+        10,
+        Math.min(
+          5000,
+          Math.round(Number(rawReq.max_candidates) || tplRec?.default_max_candidates || secrets.max_candidates || 2231),
+        ),
+      ),
       shodan_pages: Math.max(0, Math.min(10, Math.round(Number(rawReq.shodan_pages ?? secrets.shodan_pages ?? 2)))),
       prompt_id: rawReq.prompt_id || promptRec?.id || '',
-      prompt_text: (rawReq.prompt_text ?? promptRec?.prompt_text ?? '').trim(),
-      asset_template_id: rawReq.asset_template_id || secrets.default_asset_template_id || 'builtin-n8n-6sheet',
+      prompt_text: effectivePromptText,
+      asset_template_id: tplRec?.id || tplId,
       llm_model: rawReq.llm_model ?? secrets.llm_model ?? '',
       use_llm_scoring: rawReq.use_llm_scoring ?? secrets.use_llm_scoring,
-      target_domains_per_bullet: Math.max(10, Math.min(2000, Math.round(Number(rawReq.target_domains_per_bullet) || secrets.target_domains_per_bullet || 573))),
-      top_n: Math.max(5, Math.min(100, Math.round(Number(rawReq.top_n) || secrets.top_n || 20))),
+      target_domains_per_bullet: Math.max(
+        10,
+        Math.min(
+          2000,
+          Math.round(
+            Number(rawReq.target_domains_per_bullet) ||
+              tplRec?.default_target_domains ||
+              secrets.target_domains_per_bullet ||
+              573,
+          ),
+        ),
+      ),
+      top_n: Math.max(
+        5,
+        Math.min(100, Math.round(Number(rawReq.top_n) || tplRec?.default_top_n || secrets.top_n || 20)),
+      ),
       probe_concurrency: Math.max(4, Math.min(64, Math.round(Number(rawReq.probe_concurrency) || secrets.probe_concurrency || 16))),
       push_to_stack: rawReq.push_to_stack !== false,
     };
@@ -874,10 +1082,10 @@ export class ReconForgeManager {
           });
 
           try {
-            const countUrl = `${shodanBase}/shodan/host/count?key=${encodeURIComponent(shodanKey)}&query=${encodeURIComponent(effectiveQuery)}&facets=domain:1000`;
+            const countUrl = `${shodanBase}/shodan/host/count?key=${encodeURIComponent(shodanKey)}&query=${encodeURIComponent(effectiveQuery)}&facets=domain:100`;
             const countRes = await this.httpRequest(countUrl, {
               timeoutMs: 12000,
-              maxBytes: 4 * 1024 * 1024,
+              maxBytes: 8 * 1024 * 1024,
               proxyUrl,
               signal,
             });
@@ -891,7 +1099,7 @@ export class ReconForgeManager {
               for (const f of domainFacets) {
                 const rawDom = String(f.value || '').trim().toLowerCase();
                 const apex = extractApexDomain(rawDom);
-                if (!apex) continue;
+                if (!apex || SHARED_CLOUD_INFRA_DOMAINS.has(apex)) continue;
                 const bucket = getOrCreateBucket(apex);
                 bucket.shodanHosts += Number(f.count || 1);
                 bucket.querySources.add(qItem.tag);
@@ -909,8 +1117,8 @@ export class ReconForgeManager {
             try {
               const searchUrl = `${shodanBase}/shodan/host/search?key=${encodeURIComponent(shodanKey)}&query=${encodeURIComponent(effectiveQuery)}&page=${page}`;
               const searchRes = await this.httpRequest(searchUrl, {
-                timeoutMs: 15000,
-                maxBytes: 4 * 1024 * 1024,
+                timeoutMs: 18000,
+                maxBytes: 16 * 1024 * 1024,
                 proxyUrl,
                 signal,
               });
@@ -931,6 +1139,8 @@ export class ReconForgeManager {
                   port?: number;
                   hostnames?: string[];
                   domains?: string[];
+                  http?: { host?: string };
+                  ssl?: { cert?: { subject?: { CN?: string } } };
                   location?: { country_code?: string };
                 }>;
               };
@@ -938,11 +1148,17 @@ export class ReconForgeManager {
               if (matches.length === 0) break;
               for (const m of matches) {
                 const cc = String(m.location?.country_code || '').toUpperCase();
-                const matchDomains = new Set<string>();
-                for (const h of [...(m.hostnames || []), ...(m.domains || [])]) {
+                const rawHostCandidates: string[] = [...(m.hostnames || []), ...(m.domains || [])];
+                if (typeof m.http?.host === 'string' && m.http.host.trim()) {
+                  rawHostCandidates.push(m.http.host.trim().split(':')[0]);
+                }
+                if (typeof m.ssl?.cert?.subject?.CN === 'string') {
+                  const cn = m.ssl.cert.subject.CN.trim().replace(/^\*\./, '');
+                  if (cn.includes('.')) rawHostCandidates.push(cn);
+                }
+                for (const h of rawHostCandidates) {
                   const apex = extractApexDomain(h);
-                  if (!apex) continue;
-                  matchDomains.add(apex);
+                  if (!apex || SHARED_CLOUD_INFRA_DOMAINS.has(apex)) continue;
                   const bucket = getOrCreateBucket(apex);
                   bucket.querySources.add(qItem.tag);
                   if (bucket.shodanHosts === 0) bucket.shodanHosts = 1;
@@ -1030,13 +1246,16 @@ export class ReconForgeManager {
           funnel.excluded_tld_count++;
           continue;
         }
-        if (req.exclude_ddns !== false && FREE_DDNS_DOMAINS.has(b.domain)) {
+        if (
+          req.exclude_ddns !== false &&
+          (FREE_DDNS_DOMAINS.has(b.domain) || SHARED_CLOUD_INFRA_DOMAINS.has(b.domain))
+        ) {
           funnel.excluded_ddns_count++;
           excluded.push({
             domain: b.domain,
-            reason: '免费 DDNS 域名',
+            reason: SHARED_CLOUD_INFRA_DOMAINS.has(b.domain) ? '云基础设施泛解析后缀' : '免费 DDNS 域名',
             country: cc || '未知',
-            note: '共享动态域名，排除高噪音资产',
+            note: '共享基础设施或动态域名，自动排除噪音',
           });
           continue;
         }
@@ -1410,72 +1629,187 @@ export class ReconForgeManager {
         ],
       ];
 
-      const xlsxBuf = buildMultiSheetXlsxBuffer([
-        {
-          name: '概览',
-          headers: ['维度', '详情与指标'],
-          rows: overviewRows,
-        },
+      const tplForExport: ReconAssetTemplateRecord | null =
+        (req.asset_template_id ? this.db.getReconAssetTemplate(req.asset_template_id) : null) ||
+        this.db.listReconAssetTemplates()[0] ||
+        null;
+
+      const firstInstByDomain = new Map<string, ReconInstanceItem>();
+      for (const inst of finalInstances) {
+        if (!firstInstByDomain.has(inst.domain)) firstInstByDomain.set(inst.domain, inst);
+      }
+
+      const mapDomainRowToHeaders = (
+        d: ReconDomainSummaryItem,
+        headers: string[],
+      ): Array<string | number> => {
+        const firstInst = firstInstByDomain.get(d.domain);
+        return headers.map((rawH, colIdx) => {
+          const h = rawH.trim().toLowerCase();
+          if (h === '#' || /^(?:序号|排名|rank|no\.?|id)$/.test(h)) return d.rank;
+          if (/访问地址|url|链接|link|endpoint/.test(h)) {
+            return firstInst?.url || `https://${d.primary_host}/`;
+          }
+          if (/主实例|实例主机|n8n\s*实例|n8n\s*主机|主机|子域|host|primary/.test(h)) {
+            return d.primary_host;
+          }
+          if (/域名|主域|根域|domain/.test(h)) return d.domain;
+          if (/托管|国家|地区|country|region/.test(h)) return d.country;
+          if (/业务定位|站点标题|标题|title/.test(h)) return d.site_title;
+          if (/版本|version/.test(h)) return d.version;
+          if (/认证|鉴权|auth/.test(h)) return d.auth_summary;
+          if (/sso|单点/.test(h)) return d.sso;
+          if (/实例数|instances/.test(h)) return d.instance_count;
+          if (/独立\s*ip|unique/.test(h)) return d.unique_ips;
+          if (/\bip\b/.test(h)) return firstInst?.ips.join(', ') || d.unique_ips;
+          if (/词数|字数|word/.test(h)) return d.word_count;
+          if (/量化分|评分|得分|权重|score/.test(h)) return d.score;
+          if (colIdx === 0) return d.domain;
+          return '';
+        });
+      };
+
+      const mapInstanceRowToHeaders = (
+        inst: ReconInstanceItem,
+        rowIdx: number,
+        headers: string[],
+      ): Array<string | number> =>
+        headers.map((rawH, colIdx) => {
+          const h = rawH.trim().toLowerCase();
+          if (h === '#' || /^(?:序号|rank|no\.?)$/.test(h)) return rowIdx + 1;
+          if (/访问地址|地址|url|链接|link|endpoint/.test(h)) return inst.url;
+          if (/实例主机|n8n\s*主机|n8n\s*实例|主机|子域|host/.test(h)) return inst.host;
+          if (/域名|主域|根域|domain/.test(h)) return inst.domain;
+          if (/端口|port/.test(h)) return inst.port;
+          if (/\bip\b/.test(h)) return inst.ips.join(', ');
+          if (/settings\s*版本|接口版本/.test(h)) return inst.settings_version;
+          if (/页面版本|前端版本/.test(h)) return inst.page_version;
+          if (/版本|version/.test(h)) return inst.settings_version || inst.page_version;
+          if (/认证|鉴权|auth/.test(h)) return inst.auth_method;
+          if (/sso|单点/.test(h)) return inst.sso;
+          if (/状态码|status/.test(h)) return inst.status_code;
+          if (/标题|title/.test(h)) return inst.title;
+          if (colIdx === 0) return inst.domain;
+          if (colIdx === 1) return inst.url;
+          return '';
+        });
+
+      const defaultSheetSpecs: ReconAssetTemplateSheetSpec[] = [
+        { name: '概览', headers: ['维度', '详情与指标'], sample_row_count: 10 },
         {
           name: 'Top20新资产',
           headers: ['#', '域名', '托管', '业务定位（站点标题）', '主实例', '版本', '认证', '独立IP', '站点词数', '量化分'],
-          rows: top20.map((d) => [
-            d.rank,
-            d.domain,
-            d.country,
-            d.site_title,
-            d.primary_host,
-            d.version,
-            d.auth_summary,
-            d.unique_ips,
-            d.word_count,
-            d.score,
-          ]),
+          sample_row_count: topNLimit,
         },
         {
           name: '域名汇总_新批',
           headers: ['#', '域名', '托管', '主实例主机', '实例数', '独立IP', '版本', '认证', 'SSO', '站点标题', '词数', '量化分'],
-          rows: cappedDomainSummaries.map((d) => [
-            d.rank,
-            d.domain,
-            d.country,
-            d.primary_host,
-            d.instance_count,
-            d.unique_ips,
-            d.version,
-            d.auth_summary,
-            d.sso,
-            d.site_title,
-            d.word_count,
-            d.score,
-          ]),
+          sample_row_count: targetDomainsCap,
         },
         {
           name: '实例明细_新批',
           headers: ['域名', '实例主机', 'IP', '页面版本', 'settings版本', '认证', 'SSO', '访问地址', '标题'],
-          rows: finalInstances.map((i) => [
-            i.domain,
-            i.host,
-            i.ips.join(', '),
-            i.page_version,
-            i.settings_version,
-            i.auth_method,
-            i.sso,
-            i.url,
-            i.title,
-          ]),
         },
-        {
-          name: '排除清单',
-          headers: ['域名', '排除原因', '托管', '备注'],
-          rows: excluded.map((e) => [e.domain, e.reason, e.country, e.note]),
-        },
-        {
-          name: '全量候选域名',
-          headers: ['域名', 'Shodan佐证主机数', '查询来源', '是否在线验证'],
-          rows: allCandidates.map((c) => [c.domain, c.shodan_hosts, c.query_sources, c.verified_live]),
-        },
-      ]);
+        { name: '排除清单', headers: ['域名', '排除原因', '托管', '备注'] },
+        { name: '全量候选域名', headers: ['域名', 'Shodan佐证主机数', '查询来源', '是否在线验证'] },
+      ];
+
+      const activeSpecs =
+        tplForExport && Array.isArray(tplForExport.sheets) && tplForExport.sheets.length > 0
+          ? tplForExport.sheets
+          : defaultSheetSpecs;
+
+      const renderedSheets = activeSpecs.map((spec) => {
+        const sName = spec.name.trim() || 'Sheet1';
+        const lowerName = sName.toLowerCase();
+        const headers =
+          spec.headers && spec.headers.length > 0
+            ? spec.headers
+            : ['域名', '主实例主机', '访问地址', '版本', '认证', '站点标题'];
+
+        if (/(?:概览|overview|summary|说明|统计|readme)/i.test(lowerName)) {
+          return {
+            name: sName,
+            headers,
+            rows: overviewRows.map((pair) => {
+              if (headers.length <= 1) return [`${pair[0]}: ${pair[1]}`];
+              const padded: Array<string | number> = [pair[0], pair[1]];
+              while (padded.length < headers.length) padded.push('');
+              return padded.slice(0, headers.length);
+            }),
+          };
+        }
+
+        if (/(?:排除|exclude|blacklist|ignore|skip)/i.test(lowerName)) {
+          return {
+            name: sName,
+            headers,
+            rows: excluded.map((e) =>
+              headers.map((rawH, idx) => {
+                const h = rawH.trim().toLowerCase();
+                if (/域名|domain/.test(h)) return e.domain;
+                if (/原因|reason/.test(h)) return e.reason;
+                if (/托管|国家|country/.test(h)) return e.country;
+                if (/备注|说明|note/.test(h)) return e.note;
+                return [e.domain, e.reason, e.country, e.note][idx] ?? '';
+              }),
+            ),
+          };
+        }
+
+        if (/(?:全量候选|候选|candidate)/i.test(lowerName)) {
+          return {
+            name: sName,
+            headers,
+            rows: allCandidates.map((c) =>
+              headers.map((rawH, idx) => {
+                const h = rawH.trim().toLowerCase();
+                if (/域名|domain/.test(h)) return c.domain;
+                if (/主机数|shodan|count/.test(h)) return c.shodan_hosts;
+                if (/来源|source|query/.test(h)) return c.query_sources;
+                if (/在线|验证|verified|live/.test(h)) return c.verified_live;
+                if (/托管|国家|country/.test(h)) return c.country;
+                return [c.domain, c.shodan_hosts, c.query_sources, c.verified_live][idx] ?? '';
+              }),
+            ),
+          };
+        }
+
+        if (/top\s*\d*|精选/i.test(lowerName)) {
+          const cap = spec.sample_row_count && spec.sample_row_count >= 3 ? spec.sample_row_count : topNLimit;
+          const topSlice = domainSummaries.slice(0, cap);
+          return {
+            name: sName,
+            headers,
+            rows: topSlice.map((d) => mapDomainRowToHeaders(d, headers)),
+          };
+        }
+
+        const headerJoined = headers.join('|').toLowerCase();
+        const looksLikeInstances =
+          /(?:实例|明细|detail|instance|endpoint)/i.test(lowerName) ||
+          (/settings|页面版本|端口|port/.test(headerJoined) && !/实例数|量化分/.test(headerJoined));
+
+        if (looksLikeInstances) {
+          return {
+            name: sName,
+            headers,
+            rows: finalInstances.map((inst, idx) => mapInstanceRowToHeaders(inst, idx, headers)),
+          };
+        }
+
+        const domCap =
+          spec.sample_row_count && spec.sample_row_count >= 10
+            ? Math.min(cappedDomainSummaries.length, spec.sample_row_count)
+            : cappedDomainSummaries.length;
+        return {
+          name: sName,
+          headers,
+          rows: cappedDomainSummaries.slice(0, domCap).map((d) => mapDomainRowToHeaders(d, headers)),
+        };
+      });
+
+      const xlsxBuf = buildMultiSheetXlsxBuffer(renderedSheets);
 
       const attId = crypto.randomUUID();
       const basePart = sanitizeAttachmentFilePart(`${req.preset || 'recon'}_${req.title || 'assets'}_${todayStr}`);
