@@ -767,6 +767,7 @@ export class ReconForgeManager {
       newApiTpls.find((t) => t.is_default) ||
       tpls.find((t) => t.is_default) ||
       newApiTpls[0] ||
+      tpls[0] ||
       null;
 
     if (pickedTpl) {
@@ -798,59 +799,78 @@ export class ReconForgeManager {
         return null;
       }
     }
-    const ep = this.resolveNewApiEndpoint(modelOverride);
-    if (!ep) return null;
-    try {
-      const url = `${ep.baseUrl}/chat/completions`;
-      const parsed = new URL(url);
-      const isHttps = parsed.protocol === 'https:';
-      const payload = JSON.stringify({
-        model: ep.model,
-        temperature: 0.2,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
+    const epPrimary = this.resolveNewApiEndpoint(modelOverride);
+    const fallbackTpls = this.db
+      .listLLMTemplates()
+      .map((t) => this.db.getLLMTemplate(t.id))
+      .filter((f): f is NonNullable<typeof f> => Boolean(f && f.base_url && f.api_key))
+      .map((f) => {
+        const cleanBase = f.base_url.replace(/\/+$/, '');
+        return {
+          baseUrl: cleanBase.endsWith('/v1') ? cleanBase : `${cleanBase}/v1`,
+          apiKey: f.api_key,
+          model: f.model,
+        };
       });
-      const body = await new Promise<string>((resolve, reject) => {
-        const reqFn = isHttps ? https.request : http.request;
-        const r = reqFn(
-          {
-            hostname: parsed.hostname,
-            port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
-            path: `${parsed.pathname}${parsed.search}`,
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${ep.apiKey}`,
-              'Content-Length': Buffer.byteLength(payload),
+    const candidates = epPrimary ? [epPrimary, ...fallbackTpls] : fallbackTpls;
+    if (candidates.length === 0) return null;
+
+    for (const ep of candidates) {
+      if (/\/anthropic/i.test(ep.baseUrl)) continue;
+      try {
+        const url = `${ep.baseUrl}/chat/completions`;
+        const parsed = new URL(url);
+        const isHttps = parsed.protocol === 'https:';
+        const payload = JSON.stringify({
+          model: ep.model,
+          temperature: 0.2,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+        });
+        const body = await new Promise<string>((resolve, reject) => {
+          const reqFn = isHttps ? https.request : http.request;
+          const r = reqFn(
+            {
+              hostname: parsed.hostname,
+              port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
+              path: `${parsed.pathname}${parsed.search}`,
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${ep.apiKey}`,
+                'Content-Length': Buffer.byteLength(payload),
+              },
+              timeout: 25_000,
+              rejectUnauthorized: false,
             },
-            timeout: 25_000,
-            rejectUnauthorized: false,
-          },
-          (res) => {
-            const chunks: Buffer[] = [];
-            res.on('data', (c: Buffer) => chunks.push(c));
-            res.on('end', () => {
-              const txt = Buffer.concat(chunks).toString('utf8');
-              if ((res.statusCode || 500) >= 400) {
-                reject(new Error(`HTTP ${res.statusCode}: ${txt.slice(0, 200)}`));
-              } else {
-                resolve(txt);
-              }
-            });
-          },
-        );
-        r.on('timeout', () => r.destroy(new Error('New API LLM timeout')));
-        r.on('error', reject);
-        r.write(payload);
-        r.end();
-      });
-      const json = JSON.parse(body) as { choices?: Array<{ message?: { content?: string } }> };
-      return json.choices?.[0]?.message?.content?.trim() || null;
-    } catch {
-      return null;
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on('data', (c: Buffer) => chunks.push(c));
+              res.on('end', () => {
+                const txt = Buffer.concat(chunks).toString('utf8');
+                if ((res.statusCode || 500) >= 400) {
+                  reject(new Error(`HTTP ${res.statusCode}: ${txt.slice(0, 200)}`));
+                } else {
+                  resolve(txt);
+                }
+              });
+            },
+          );
+          r.on('timeout', () => r.destroy(new Error('New API LLM timeout')));
+          r.on('error', reject);
+          r.write(payload);
+          r.end();
+        });
+        const json = JSON.parse(body) as { choices?: Array<{ message?: { content?: string } }> };
+        const text = json.choices?.[0]?.message?.content?.trim() || null;
+        if (text) return text;
+      } catch {
+        // try next fallback LLM template
+      }
     }
+    return null;
   }
 
   startRun(rawReq: ReconRunRequest): ReconRunRecord {

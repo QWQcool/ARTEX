@@ -149,6 +149,7 @@ export class CredentialClassifierManager {
   private classified = 0;
   private lastRunAt = '';
   private lastError = '';
+  private preferredEndpointId = '';
   private activePromise: Promise<{ processed: number; classified: number }> | null = null;
 
   constructor(
@@ -156,57 +157,70 @@ export class CredentialClassifierManager {
     private readonly llmChat?: CredentialLlmChatFn,
   ) {}
 
-  resolveLlmEndpoint(modelOverride?: string): { baseUrl: string; apiKey: string; model: string } | null {
-    const sub = this.db.getSub2ApiSecrets();
-    let newApiOrigin = '';
-    if (sub.base_url && sub.base_url.trim()) {
-      try {
-        newApiOrigin = normalizeSub2ApiOrigin(sub.base_url);
-      } catch {
-        newApiOrigin = '';
-      }
-    }
+  resolveLlmCandidates(
+    modelOverride?: string,
+  ): Array<{ id: string; name: string; baseUrl: string; apiKey: string; model: string; isAnthropic: boolean }> {
+    const out: Array<{ id: string; name: string; baseUrl: string; apiKey: string; model: string; isAnthropic: boolean }> =
+      [];
+    const seen = new Set<string>();
     const tpls = this.db.listLLMTemplates();
 
-    const newApiTpls = tpls.filter((t) => {
-      if (!newApiOrigin) return true;
-      try {
-        return normalizeSub2ApiOrigin(t.base_url) === newApiOrigin;
-      } catch {
-        return false;
-      }
+    // Order: preferred healthy endpoint -> explicit model match -> is_default -> remaining templates
+    const ordered = [...tpls].sort((a, b) => {
+      const score = (x: typeof a) => {
+        if (this.preferredEndpointId && x.id === this.preferredEndpointId) return 0;
+        if (modelOverride && x.model.toLowerCase() === modelOverride.toLowerCase()) return 1;
+        if (x.is_default) return 2;
+        return 3;
+      };
+      return score(a) - score(b);
     });
 
-    const pickedTpl =
-      (modelOverride
-        ? newApiTpls.find((t) => t.model.toLowerCase() === modelOverride.toLowerCase()) ||
-          tpls.find((t) => t.model.toLowerCase() === modelOverride.toLowerCase())
-        : null) ||
-      newApiTpls.find((t) => t.is_default) ||
-      tpls.find((t) => t.is_default) ||
-      newApiTpls[0] ||
-      tpls[0] ||
-      null;
+    for (const t of ordered) {
+      const full = this.db.getLLMTemplate(t.id);
+      if (!full || !full.base_url || !full.api_key) continue;
+      const cleanBase = full.base_url.replace(/\/+$/, '');
+      const isAnthropic = full.format === 'anthropic' || /\/anthropic(?:\/|$)/i.test(cleanBase);
+      const dedup = `${cleanBase}|${full.model}|${full.api_key.slice(-6)}`;
+      if (seen.has(dedup)) continue;
+      seen.add(dedup);
+      out.push({
+        id: full.id,
+        name: full.name,
+        baseUrl: cleanBase,
+        apiKey: full.api_key,
+        model: modelOverride || full.model,
+        isAnthropic,
+      });
+    }
 
-    if (pickedTpl) {
-      const full = this.db.getLLMTemplate(pickedTpl.id);
-      if (full && full.base_url && full.api_key) {
-        const cleanBase = full.base_url.replace(/\/+$/, '');
-        return {
-          baseUrl: cleanBase.endsWith('/v1') ? cleanBase : `${cleanBase}/v1`,
-          apiKey: full.api_key,
-          model: modelOverride || full.model,
-        };
+    const sub = this.db.getSub2ApiSecrets();
+    if (sub.base_url && sub.base_url.trim() && (sub.client_api_key || sub.admin_api_key)) {
+      try {
+        const origin = normalizeSub2ApiOrigin(sub.base_url);
+        const apiKey = sub.client_api_key || sub.admin_api_key;
+        const dedup = `${origin}/v1|${modelOverride || 'deepseek-v4.1-flash'}|${apiKey.slice(-6)}`;
+        if (origin && !seen.has(dedup)) {
+          out.push({
+            id: '__sub2api__',
+            name: 'NewAPI',
+            baseUrl: `${origin}/v1`,
+            apiKey,
+            model: modelOverride || 'deepseek-v4.1-flash',
+            isAnthropic: false,
+          });
+        }
+      } catch {
+        // ignore invalid sub2api url
       }
     }
-    if (newApiOrigin && (sub.client_api_key || sub.admin_api_key)) {
-      return {
-        baseUrl: `${newApiOrigin}/v1`,
-        apiKey: sub.client_api_key || sub.admin_api_key,
-        model: modelOverride || 'deepseek-v4.1-flash',
-      };
-    }
-    return null;
+
+    return out;
+  }
+
+  resolveLlmEndpoint(modelOverride?: string): { baseUrl: string; apiKey: string; model: string } | null {
+    const first = this.resolveLlmCandidates(modelOverride)[0];
+    return first ? { baseUrl: first.baseUrl, apiKey: first.apiKey, model: first.model } : null;
   }
 
   hasLlmConfigured(): boolean {
@@ -408,12 +422,14 @@ export class CredentialClassifierManager {
     }));
 
     const userPrompt = `请对以下 ${promptItems.length} 条凭据逐条归类并返回 JSON 数组：\n${JSON.stringify(promptItems)}`;
-    const rawReply = await this.callLlm(CLASSIFIER_SYSTEM_PROMPT, userPrompt, modelName, modelOverride);
+    const llmRes = await this.callLlm(CLASSIFIER_SYSTEM_PROMPT, userPrompt, modelName, modelOverride);
+    const rawReply = llmRes?.content || null;
+    const actualModel = llmRes?.usedModel || modelName;
     const ts = new Date().toISOString();
 
     const parsedArr = rawReply ? parseJsonArrayFromLlm(rawReply) : null;
     if (!parsedArr) {
-      if (!rawReply) {
+      if (!rawReply && !this.lastError) {
         this.lastError = '模型调用未返回有效内容';
       }
       return 0;
@@ -464,7 +480,7 @@ export class CredentialClassifierManager {
         base_url: baseUrl,
         summary,
         context_hash: this.computeContextHash(item),
-        model_used: modelName,
+        model_used: actualModel,
         updated_at: ts,
       });
     });
@@ -477,63 +493,112 @@ export class CredentialClassifierManager {
     userPrompt: string,
     modelName: string,
     modelOverride?: string,
-  ): Promise<string | null> {
+  ): Promise<{ content: string; usedModel: string } | null> {
     if (this.llmChat) {
-      return await this.llmChat(systemPrompt, userPrompt, modelName);
+      const txt = await this.llmChat(systemPrompt, userPrompt, modelName);
+      return txt ? { content: txt, usedModel: modelName } : null;
     }
-    const ep = this.resolveLlmEndpoint(modelOverride);
-    if (!ep) return null;
-    try {
-      const url = `${ep.baseUrl}/chat/completions`;
-      const parsed = new URL(url);
-      const isHttps = parsed.protocol === 'https:';
-      const payload = JSON.stringify({
-        model: ep.model,
-        temperature: 0.1,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-      });
-      const body = await new Promise<string>((resolve, reject) => {
-        const reqFn = isHttps ? https.request : http.request;
-        const r = reqFn(
-          {
-            hostname: parsed.hostname,
-            port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
-            path: `${parsed.pathname}${parsed.search}`,
-            method: 'POST',
-            headers: {
+    const candidates = this.resolveLlmCandidates(modelOverride);
+    if (candidates.length === 0) return null;
+
+    let lastErrMsg = '';
+    for (const ep of candidates) {
+      try {
+        const endpointUrl = ep.isAnthropic
+          ? ep.baseUrl.endsWith('/v1')
+            ? `${ep.baseUrl}/messages`
+            : `${ep.baseUrl}/v1/messages`
+          : ep.baseUrl.endsWith('/v1')
+            ? `${ep.baseUrl}/chat/completions`
+            : `${ep.baseUrl}/v1/chat/completions`;
+        const parsed = new URL(endpointUrl);
+        const isHttps = parsed.protocol === 'https:';
+        const payload = ep.isAnthropic
+          ? JSON.stringify({
+              model: ep.model,
+              max_tokens: 4096,
+              temperature: 0.1,
+              system: systemPrompt,
+              messages: [{ role: 'user', content: userPrompt }],
+            })
+          : JSON.stringify({
+              model: ep.model,
+              temperature: 0.1,
+              messages: [
+                { role: 'system', content: systemPrompt },
+                { role: 'user', content: userPrompt },
+              ],
+            });
+        const headers: Record<string, string | number> = ep.isAnthropic
+          ? {
+              'Content-Type': 'application/json',
+              'x-api-key': ep.apiKey,
+              Authorization: `Bearer ${ep.apiKey}`,
+              'anthropic-version': '2023-06-01',
+              'Content-Length': Buffer.byteLength(payload),
+            }
+          : {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${ep.apiKey}`,
               'Content-Length': Buffer.byteLength(payload),
+            };
+
+        const body = await new Promise<string>((resolve, reject) => {
+          const reqFn = isHttps ? https.request : http.request;
+          const r = reqFn(
+            {
+              hostname: parsed.hostname,
+              port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
+              path: `${parsed.pathname}${parsed.search}`,
+              method: 'POST',
+              headers,
+              timeout: 40_000,
+              rejectUnauthorized: false,
             },
-            timeout: 40_000,
-            rejectUnauthorized: false,
-          },
-          (res) => {
-            const chunks: Buffer[] = [];
-            res.on('data', (c: Buffer) => chunks.push(c));
-            res.on('end', () => {
-              const txt = Buffer.concat(chunks).toString('utf8');
-              if ((res.statusCode || 500) >= 400) {
-                reject(new Error(`HTTP ${res.statusCode}: ${txt.slice(0, 200)}`));
-              } else {
-                resolve(txt);
-              }
-            });
-          },
-        );
-        r.on('timeout', () => r.destroy(new Error('Fleet AI classify timeout')));
-        r.on('error', reject);
-        r.write(payload);
-        r.end();
-      });
-      const json = JSON.parse(body) as { choices?: Array<{ message?: { content?: string } }> };
-      return json.choices?.[0]?.message?.content?.trim() || null;
-    } catch (err) {
-      this.lastError = err instanceof Error ? err.message : String(err);
-      return null;
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on('data', (c: Buffer) => chunks.push(c));
+              res.on('end', () => {
+                const txt = Buffer.concat(chunks).toString('utf8');
+                if ((res.statusCode || 500) >= 400) {
+                  reject(new Error(`[${ep.name}] HTTP ${res.statusCode}: ${txt.slice(0, 160)}`));
+                } else {
+                  resolve(txt);
+                }
+              });
+            },
+          );
+          r.on('timeout', () => r.destroy(new Error(`[${ep.name}] LLM timeout`)));
+          r.on('error', reject);
+          r.write(payload);
+          r.end();
+        });
+
+        let content = '';
+        if (ep.isAnthropic) {
+          const json = JSON.parse(body) as { content?: Array<{ type?: string; text?: string }> };
+          content = (json.content || [])
+            .map((b) => b.text || '')
+            .join('')
+            .trim();
+        } else {
+          const json = JSON.parse(body) as { choices?: Array<{ message?: { content?: string } }> };
+          content = json.choices?.[0]?.message?.content?.trim() || '';
+        }
+
+        if (content) {
+          this.preferredEndpointId = ep.id;
+          this.lastError = '';
+          return { content, usedModel: `${ep.name}:${ep.model}` };
+        }
+      } catch (err) {
+        lastErrMsg = err instanceof Error ? err.message : String(err);
+      }
     }
+
+    if (lastErrMsg) {
+      this.lastError = lastErrMsg;
+    }
+    return null;
   }
 }
