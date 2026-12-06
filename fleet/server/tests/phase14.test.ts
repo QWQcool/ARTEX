@@ -477,3 +477,228 @@ test('Asset registry keeps strictly root domains (eTLD+1) and drops subdomains a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('End-to-end simulated fire-stack dispatch: 6-sheet workbook -> ammo stack -> gate-cookie idle node (s2/s4 -> S5) -> upload & smart scopes', async () => {
+  const { dir, masterKey, db, config } = createTempEnv();
+  const tunnels = new TunnelManager(db);
+  const proxySecret = crypto.createHmac('sha256', masterKey).update('test-sim-fire').digest('hex');
+  const nodeProxies = new NodeProxyManager('127.0.0.1', proxySecret);
+  const artexClient = new ArtexClient(db, tunnels);
+  const orchestrator = new FleetOrchestrator(db, config, tunnels, artexClient);
+
+  let uploadedFilesCount = 0;
+  let uploadedBytes = 0;
+  const createdTaskBodies: Array<Record<string, unknown>> = [];
+  const receivedScopes: Array<{ kind: string; value: string }> = [];
+
+  // Simulated subpath-gated ARTEX node (root API requires Cookie: artex_gate=sim_gate_123)
+  const simNodeServer = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    const cookieHdr = String(req.headers.cookie || '');
+    // Subpath /sim_gate_123/api/health returns 404 so client exercises artex_gate root fallback
+    if (u.pathname.startsWith('/sim_gate_123/')) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('Not Found');
+      return;
+    }
+    if (!cookieHdr.includes('artex_gate=sim_gate_123')) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'missing gate cookie' }));
+      return;
+    }
+    if (u.pathname === '/api/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, version: 'sim-1.0' }));
+      return;
+    }
+    if (u.pathname === '/api/auth/login' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: 'sim-jwt-token' }));
+      return;
+    }
+    if (u.pathname === '/api/tasks' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify([
+          { id: 1, name: 'legacy-manual-job', status: 'done' },
+          { id: 2, name: 's2', status: 'paused' },
+          { id: 3, name: 'S4-prev_batch', status: 'done' },
+        ]),
+      );
+      return;
+    }
+    if (u.pathname === '/api/llm-profiles' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 1, name: 'default-deepseek', model: 'deepseek-v4.1-flash', is_default: true }]));
+      return;
+    }
+    if (u.pathname === '/api/chat/upload' && req.method === 'POST') {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const total = Buffer.concat(chunks);
+        uploadedFilesCount++;
+        uploadedBytes = total.length;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            attachments: [
+              {
+                name: 'n8n_sim_batch_2026-12-06.xlsx',
+                path: 'uploads/n8n_sim_batch_2026-12-06.xlsx',
+                abs: '/opt/artex/data/uploads/n8n_sim_batch_2026-12-06.xlsx',
+                size: total.length,
+              },
+            ],
+          }),
+        );
+      });
+      return;
+    }
+    if (u.pathname === '/api/tasks' && req.method === 'POST') {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const parsedBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        createdTaskBodies.push(parsedBody);
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 5, name: parsedBody.name, status: 'running' }));
+      });
+      return;
+    }
+    if (/^\/api\/tasks\/\d+\/scope$/.test(u.pathname) && req.method === 'POST') {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const b = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { kind: string; value: string };
+        receivedScopes.push({ kind: b.kind, value: b.value });
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  await new Promise<void>((resolve) => simNodeServer.listen(0, '127.0.0.1', () => resolve()));
+  const simPort = (simNodeServer.address() as { port: number }).port;
+
+  const app = createApiApp({ config, db, masterKey, tunnels, nodeProxies, artexClient, orchestrator });
+  const apiServer = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => apiServer.once('listening', resolve));
+  const apiPort = (apiServer.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${apiPort}`;
+
+  try {
+    // 1. Onboard the simulated subpath-gated ARTEX node via batch-connect-url
+    const connRes = await fetch(`${baseUrl}/api/nodes/batch-connect-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({
+        urls_text: `http://127.0.0.1:${simPort}/sim_gate_123/`,
+        artex_password: 'sim-password',
+      }),
+    });
+    assert.equal(connRes.status, 200);
+    const connJson = (await connRes.json()) as { results: Array<{ ok: boolean; node?: { id: string } }> };
+    assert.equal(connJson.results[0]?.ok, true);
+    const simNodeId = connJson.results[0].node!.id;
+
+    // 2. Build a 6-sheet workbook and push it onto the ammo stack
+    const xlsxBuf = buildMultiSheetXlsxBuffer([
+      { name: '概览', headers: ['项目', '说明'], rows: [['说明', 'ignore-overview.example']] },
+      { name: 'Top20新资产', headers: ['#', '域名'], rows: [[1, 'pipingrock.com']] },
+      { name: '域名汇总_新批', headers: ['#', '域名'], rows: [[1, 'pipingrock.com'], [2, 'murfy.fr']] },
+      {
+        name: '实例明细_新批',
+        headers: ['域名', '实例主机', '访问地址'],
+        rows: [
+          ['pipingrock.com', 'n8n.pipingrock.com', 'https://n8n.pipingrock.com/'],
+          ['murfy.fr', 'automate.murfy.fr', 'https://automate.murfy.fr/'],
+        ],
+      },
+      { name: '排除清单', headers: ['域名', '排除原因'], rows: [['blocked-cn.cn', '大中华区']] },
+      { name: '全量候选域名', headers: ['域名', '在线'], rows: [['unverified-cand.org', '否']] },
+    ]);
+
+    const upRes = await fetch(`${baseUrl}/api/attachments/upload?filename=n8n_sim_batch_2026-12-06.xlsx`, {
+      method: 'POST',
+      headers: { 'X-Fleet-API': '1', 'Content-Type': 'application/octet-stream' },
+      body: new Uint8Array(xlsxBuf),
+    });
+    const upJson = (await upRes.json()) as { attachment: { id: string } };
+
+    const stkUpRes = await fetch(`${baseUrl}/api/recon/stack/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({ attachment_id: upJson.attachment.id }),
+    });
+    assert.equal(stkUpRes.status, 201);
+
+    // 3. Probe idle status (node has paused s2 + done S4 -> is_idle=true, next_seq=5)
+    const idleRes = await fetch(`${baseUrl}/api/dispatch/idle-status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({ paused_as_idle: true }),
+    });
+    const idleJson = (await idleRes.json()) as {
+      nodes: Array<{ node_id: string; is_idle: boolean; paused_count: number; next_seq: number }>;
+    };
+    const hitIdle = idleJson.nodes.find((n) => n.node_id === simNodeId)!;
+    assert.equal(hitIdle.is_idle, true);
+    assert.equal(hitIdle.paused_count, 1);
+    assert.equal(hitIdle.next_seq, 5);
+
+    // 4. Create task Template & Fire from stack (simulating clicking "创建并下发给空闲机器")
+    const tpl = db.createTaskTemplate({
+      name: '标准盘点模板',
+      category: 'AI网关核查',
+      description: '请读取附件 {file_path} 开展核查。',
+      goal: '围绕 {target} 与清单 {file_path} 输出结构化结论。',
+    });
+
+    const fireRes = await fetch(`${baseUrl}/api/dispatch/fire-stack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Fleet-API': '1' },
+      body: JSON.stringify({
+        template_id: tpl.id,
+        name: 'n8n_sim_batch_2026-12-06',
+        use_seq_rule: true,
+        max_count: 1,
+      }),
+    });
+    assert.equal(fireRes.status, 201);
+    const fireJson = (await fireRes.json()) as {
+      dispatched: Array<{ task_name: string; remote_task_id: string; scopes_count: number }>;
+    };
+    assert.equal(fireJson.dispatched.length, 1);
+    assert.equal(fireJson.dispatched[0].task_name, 'S5-n8n_sim_batch_2026-12-06');
+    assert.equal(uploadedFilesCount, 1);
+    assert.ok(uploadedBytes > 500);
+    assert.equal(createdTaskBodies[0]?.name, 'S5-n8n_sim_batch_2026-12-06');
+    assert.match(String(createdTaskBodies[0]?.description || ''), /\/opt\/artex\/data\/uploads\/n8n_sim_batch_2026-12-06\.xlsx/);
+
+    // Verify smart sheet exclusion: blocked-cn.cn / unverified-cand.org / ignore-overview.example never entered scopes
+    const scopeVals = receivedScopes.map((s) => s.value);
+    assert.ok(scopeVals.includes('pipingrock.com'));
+    assert.ok(scopeVals.includes('n8n.pipingrock.com'));
+    assert.ok(!scopeVals.includes('blocked-cn.cn'));
+    assert.ok(!scopeVals.includes('unverified-cand.org'));
+    assert.ok(!scopeVals.includes('ignore-overview.example'));
+
+    // Verify stack item popped to dispatched
+    assert.equal(db.countReadyAmmoStack(), 0);
+    const dispList = db.listAmmoStack({ status: 'dispatched', limit: 5 });
+    assert.equal(dispList[0].dispatched_task_name, 'S5-n8n_sim_batch_2026-12-06');
+  } finally {
+    nodeProxies.closeAll();
+    tunnels.closeAll();
+    apiServer.close();
+    apiServer.closeAllConnections?.();
+    simNodeServer.close();
+    simNodeServer.closeAllConnections?.();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
