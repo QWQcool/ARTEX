@@ -1,0 +1,112 @@
+name: Build & Publish Hinln ARTEX v0.3.15 GHCR Image
+
+on:
+  push:
+    branches:
+      - "hinln-v0.3.15"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "GHCR image tag to publish (must NOT be latest)"
+        required: false
+        default: "v0.3.15"
+        type: string
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - run: npm run build:static
+        working-directory: web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/out
+
+  binary:
+    needs: frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: server/webui/dist
+      - name: Build embedded Linux amd64 binary
+        run: |
+          TAG="${{ inputs.tag || 'v0.3.15' }}"
+          chmod +x ./build.sh
+          ARTEX_TARGET_OS=linux \
+          ARTEX_TARGET_ARCH=amd64 \
+          ARTEX_BUILD_VERSION="${TAG}" \
+          ARTEX_SKIP_FRONTEND=1 \
+          ARTEX_SKIP_NPM_CI=1 \
+          ARTEX_COMPRESS=0 \
+          ARTEX_PACKAGE=0 \
+          ./build.sh --target linux/amd64
+          chmod +x dist/artex-linux-amd64/artex
+          dist/artex-linux-amd64/artex -h
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-linux-amd64
+          path: dist/artex-linux-amd64/artex
+
+  docker:
+    needs: binary
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-linux-amd64
+          path: dist/amd64
+      - name: Verify binary permissions
+        run: |
+          chmod +x dist/amd64/artex start.sh
+          dist/amd64/artex -h
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: image-tags
+        run: |
+          OWNER_LC="${GITHUB_REPOSITORY_OWNER,,}"
+          TAG="${{ inputs.tag || 'v0.3.15' }}"
+          if [ "${TAG}" = "latest" ] || [ -z "${TAG}" ]; then
+            echo "::error::Refusing to touch :latest from hinln-v0.3.15 workflow"
+            exit 1
+          fi
+          BASE="ghcr.io/${OWNER_LC}/artex"
+          SHORT_SHA="${GITHUB_SHA::8}"
+          {
+            echo "tags<<EOF"
+            echo "${BASE}:${TAG}"
+            echo "${BASE}:${TAG}-${SHORT_SHA}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.image-tags.outputs.tags }}
+          cache-from: type=gha,scope=hinln-v03
+          cache-to: type=gha,mode=max,scope=hinln-v03

@@ -29,6 +29,47 @@ RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@late
     && playwright-cli --help \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
+# 预装实战常用侦察/漏洞扫描工具、数据库客户端与 Python 数据解析库（含 .xlsx 工作簿读取支持）
+RUN set -eux; \
+    apt-get update && apt-get install -y --no-install-recommends \
+      procps openssh-client file openssl sqlite3 postgresql-client redis-tools \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir \
+      sqlmap openpyxl requests pyyaml beautifulsoup4 lxml \
+    && ARCH="${TARGETARCH:-amd64}" \
+    && case "${ARCH}" in \
+         amd64) DALFOX_ARCH="x86_64" ;; \
+         arm64) DALFOX_ARCH="aarch64" ;; \
+         *) echo "Unsupported TARGETARCH: ${ARCH}" >&2; exit 1 ;; \
+       esac \
+    && tmp="$(mktemp -d)" \
+    && install_zip_bin() { \
+         name="$1"; url="$2"; \
+         curl -fsSL --retry 3 -o "${tmp}/${name}.zip" "${url}"; \
+         mkdir -p "${tmp}/${name}"; \
+         unzip -q "${tmp}/${name}.zip" -d "${tmp}/${name}"; \
+         install -m 0755 "${tmp}/${name}/${name}" "/usr/local/bin/${name}"; \
+       } \
+    && install_zip_bin nuclei "https://github.com/projectdiscovery/nuclei/releases/download/v3.11.1/nuclei_3.11.1_linux_${ARCH}.zip" \
+    && install_zip_bin httpx "https://github.com/projectdiscovery/httpx/releases/download/v1.13.0/httpx_1.13.0_linux_${ARCH}.zip" \
+    && install_zip_bin subfinder "https://github.com/projectdiscovery/subfinder/releases/download/v2.17.0/subfinder_2.17.0_linux_${ARCH}.zip" \
+    && install_zip_bin katana "https://github.com/projectdiscovery/katana/releases/download/v1.9.0/katana_1.9.0_linux_${ARCH}.zip" \
+    && curl -fsSL --retry 3 -o "${tmp}/ffuf.tar.gz" "https://github.com/ffuf/ffuf/releases/download/v2.3.0/ffuf_2.3.0_linux_${ARCH}.tar.gz" \
+    && mkdir -p "${tmp}/ffuf" && tar -xzf "${tmp}/ffuf.tar.gz" -C "${tmp}/ffuf" \
+    && install -m 0755 "${tmp}/ffuf/ffuf" /usr/local/bin/ffuf \
+    && curl -fsSL --retry 3 -o "${tmp}/dalfox.tar.gz" "https://github.com/hahwul/dalfox/releases/download/v3.3.0/dalfox-v3.3.0-linux-${DALFOX_ARCH}-musl.tar.gz" \
+    && mkdir -p "${tmp}/dalfox" && tar -xzf "${tmp}/dalfox.tar.gz" -C "${tmp}/dalfox" \
+    && dalfox_bin="$(find "${tmp}/dalfox" -type f -name 'dalfox*' | head -n 1)" \
+    && install -m 0755 "${dalfox_bin}" /usr/local/bin/dalfox \
+    && rm -rf "${tmp}" \
+    && nuclei -version \
+    && httpx -version \
+    && subfinder -version \
+    && katana -version \
+    && ffuf -V \
+    && dalfox version \
+    && sqlmap --version \
+    && python3 -c "import openpyxl, requests, yaml, bs4, lxml"
 WORKDIR /app
 # 预编译好的对应架构二进制（dist/amd64/artex 或 dist/arm64/artex）
 COPY dist/${TARGETARCH}/artex /app/artex
