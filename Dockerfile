@@ -67,7 +67,7 @@ RUN set -eux; \
     && subfinder -version \
     && katana -version \
     && ffuf -V \
-    && dalfox version \
+    && dalfox --version \
     && sqlmap --version \
     && python3 -c "import openpyxl, requests, yaml, bs4, lxml"
 WORKDIR /app
